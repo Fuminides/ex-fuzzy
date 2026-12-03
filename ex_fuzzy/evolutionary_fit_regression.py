@@ -101,6 +101,66 @@ def _validate_unique_antecedents(unique_antecedents) -> bool:
     return bool(unique_antecedents)
 
 
+def _slot_conditions(
+    chosen_features: np.ndarray, chosen_terms: np.ndarray, valid: np.ndarray, n_features: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Each rule's conditions from its antecedent slots, as :meth:`FitRuleBaseRegression._rule_term_matrix` writes them.
+
+    The slots of a rule are written left to right and only valid ones (a term of the chosen feature) are
+    written, so a feature chosen in several valid slots keeps the last one and an invalid slot changes nothing.
+    Moving the invalid slots past every feature, sorting the slots of each rule by feature (stably) and keeping
+    the last slot of each feature reproduces that. Returns ``(features, codes)`` of shape ``(rules, width)``: each
+    row lists its rule's features in increasing order with their terms, then -1 in both arrays (the layout of
+    ``rules._ConditionRows``), so two rules with the same conditions have equal rows.
+    """
+    features = np.where(valid, chosen_features, n_features)
+    order = np.argsort(features, axis=-1, kind="stable")
+    features = np.take_along_axis(features, order, axis=-1)
+    codes = np.take_along_axis(chosen_terms, order, axis=-1)
+    kept = features < n_features
+    kept[..., :-1] &= features[..., :-1] != features[..., 1:]
+    # Kept slots first, still in feature order; -1 after them.
+    packing = np.argsort(~kept, axis=-1, kind="stable")
+    kept = np.take_along_axis(kept, packing, axis=-1)
+    features = np.where(kept, np.take_along_axis(features, packing, axis=-1), -1)
+    codes = np.where(kept, np.take_along_axis(codes, packing, axis=-1), -1)
+    width = max(int(kept.sum(axis=-1).max(initial=0)), 1)
+    return (np.ascontiguousarray(features[..., :width], dtype=np.int64),
+            np.ascontiguousarray(codes[..., :width], dtype=np.int64))
+
+
+#: Largest rows x rows x columns that :func:`_repeated_rows` compares pairwise.
+_PAIRWISE_ROW_ELEMENTS = 2 ** 14
+
+
+def _repeated_rows(rows: np.ndarray) -> np.ndarray:
+    """
+    Which rows of a 2-D integer array equal an earlier row.
+
+    A stable sort of the rows finds them in time and memory proportional to the array, where comparing every
+    pair of rows takes rows x rows x columns; only small arrays, for which that is quicker, compare the pairs.
+    """
+    if rows.shape[0] ** 2 * rows.shape[1] <= _PAIRWISE_ROW_ELEMENTS:
+        same = np.all(rows[:, None, :] == rows[None, :, :], axis=2)
+        return np.tril(same, -1).any(axis=1)
+    repeated = np.ones(rows.shape[0], dtype=bool)
+    if rows.shape[0]:
+        # return_index sorts stably, so each group of equal rows gives its first occurrence.
+        _, first = np.unique(rows, axis=0, return_index=True)
+        repeated[first] = False
+    return repeated
+
+
+def _conditions_of(rule) -> tuple:
+    """``(features, terms)`` of the conditions of a rule (the codes >= 0, by feature) in either rule format."""
+    if isinstance(rule, rules.SparseRule):
+        return rule.used_antecedents()
+    antecedents = np.asarray(rule.antecedents)
+    features = np.flatnonzero(antecedents >= 0)
+    return features, antecedents[features]
+
+
 def _validate_linguistic_variables(
     linguistic_variables: list[fs.fuzzyVariable], n_features: int
 ) -> None:
@@ -124,6 +184,8 @@ class _RegressionRuleBase:
     Antecedent machinery shared by the scalar and Mamdani regression bases.
 
     Subclasses supply the consequent representation and :meth:`inference`.
+    The rules may be dense (``rules.RuleSimple``) or sparse (``rules.SparseRule``): validation, firing and
+    printing visit only a sparse rule's conditions, and prediction fuzzifies only the inputs some rule reads.
     """
 
     def __init__(
@@ -146,14 +208,35 @@ class _RegressionRuleBase:
         self.tnorm = tnorm
 
         n_features = len(self.antecedents)
+        counts = [fs.condition_count(variable) for variable in self.antecedents]
         for ix, rule in enumerate(self.rules):
-            if len(rule.antecedents) != n_features:
+            sparse = isinstance(rule, rules.SparseRule)
+            # A sparse rule is as long as its dense form; its codes are already known to be >= 0.
+            length = len(rule) if sparse else len(rule.antecedents)
+            if length != n_features:
                 raise ValueError(
-                    f"Rule {ix} has {len(rule.antecedents)} antecedents; expected {n_features}."
+                    f"Rule {ix} has {length} antecedents; expected {n_features}."
                 )
-            for feature, term in enumerate(rule.antecedents):
-                if term < -1 or term >= fs.condition_count(self.antecedents[feature]):
+            terms = zip(*rule.used_antecedents()) if sparse else enumerate(rule.antecedents)
+            for feature, term in terms:
+                if term < -1 or term >= counts[feature]:
                     raise ValueError(f"Rule {ix} contains invalid term index {term} for feature {feature}.")
+
+    @property
+    def rule_format(self) -> str:
+        """How the rules store their antecedents: ``'dense'``, ``'sparse'`` or ``'mixed'`` (``rules.rule_format_of``)."""
+        return rules.rule_format_of(self.rules)
+
+    def set_rule_format(self, rule_format: str) -> str:
+        """
+        Convert every rule to ``rule_format`` in place (``'dense'``, ``'sparse'`` or ``'auto'``, as
+        ``rules.resolve_rule_format`` decides for these rules and inputs) and return the format used.
+
+        The rules stay equal to what they were, so the predictions do not change.
+        """
+        chosen = rules.resolve_rule_format(rule_format, len(self.rules), len(self.antecedents))
+        self.rules = [rule.as_sparse() if chosen == "sparse" else rule.as_dense() for rule in self.rules]
+        return chosen
 
     def fuzzy_type(self) -> fs.FUZZY_SETS:
         """Return the fuzzy-set type used by this rule base."""
@@ -173,21 +256,24 @@ class _RegressionRuleBase:
     ) -> np.ndarray:
         """Return the firing strength of each rule for each sample."""
         X = _as_2d_float_array(X, expected_features=len(self.antecedents))
+        conditions = [_conditions_of(rule) for rule in self.rules]
         if cached is None:
-            cached = self.compute_antecedents_memberships(X)
+            # Only the inputs some rule reads: a rule base over thousands of inputs uses few of them.
+            used = np.zeros(len(self.antecedents), dtype=bool)
+            for features, _ in conditions:
+                used[np.asarray(features, dtype=np.intp)] = True
+            cached = rules._used_antecedents_memberships(self.antecedents, X, used)
         if len(cached) != len(self.antecedents):
             raise ValueError("cached memberships must contain one entry per feature.")
 
         firing = np.zeros((X.shape[0], len(self.rules)), dtype=float)
-        for rule_ix, rule in enumerate(self.rules):
-            active = np.flatnonzero(np.asarray(rule.antecedents) >= 0)
-            if active.size == 0:
+        for rule_ix, (rule, (active, terms)) in enumerate(zip(self.rules, conditions)):
+            if len(active) == 0:
                 continue
-            membership = np.ones((X.shape[0], active.size), dtype=float)
-            for column, feature in enumerate(active):
-                term = rule.antecedents[feature]
+            membership = np.ones((X.shape[0], len(active)), dtype=float)
+            modifiers = getattr(rule, "modifiers", None)
+            for column, (feature, term) in enumerate(zip(active, terms)):
                 values = np.asarray(cached[feature][term], dtype=float)
-                modifiers = getattr(rule, "modifiers", None)
                 if modifiers is not None and modifiers[feature] not in (-1, 1):
                     values = values ** modifiers[feature]
                 membership[:, column] = values
@@ -196,10 +282,10 @@ class _RegressionRuleBase:
 
     def _antecedent_string(self, rule: rules.RuleSimple) -> str:
         """Render the IF part of a rule."""
+        features, terms = _conditions_of(rule)
         return " AND ".join(
-            f"{variable.name} IS {fs.condition_label(variable, rule[feature])}"
-            for feature, variable in enumerate(self.antecedents)
-            if rule[feature] >= 0
+            f"{self.antecedents[feature].name} IS {fs.condition_label(self.antecedents[feature], term)}"
+            for feature, term in zip(features, terms)
         )
 
     def predict(self, X) -> np.ndarray:
@@ -434,7 +520,23 @@ class FitRuleBaseRegression(Problem):
     ``compound_terms`` maps a feature to ``[(name, [terms])...]``, named
     conditions whose membership is the bounded sum of the listed terms, coded
     after the ordinal ones.  Off by default, which changes nothing.
+
+    ``rule_format`` is ``'dense'``, ``'sparse'`` or ``'auto'`` (``rules.resolve_rule_format`` for ``nRules``
+    rules over the inputs), kept resolved in ``rule_format``.  It sets the rules of the fitted rule base
+    (``rules.RuleSimple`` or ``rules.SparseRule``) and how the PyTorch population objective holds them.  The
+    NumPy objective decodes each rule into its conditions, at most ``nAnts``, in either format (as ``(rules,
+    features)`` term matrices on narrow data), and gives the same values either way.  The PyTorch objective
+    holds ``(population, rules, features)`` term matrices in the dense format and only the conditions in the
+    sparse one; the two agree up to float32 rounding.
     """
+
+    #: 'dense' or 'sparse' (set by the constructor from its ``rule_format``).
+    rule_format = "dense"
+    #: The NumPy objective gathers the memberships of each rule's conditions (at most ``nAnts``) when the rules
+    #: are sparse or the inputs beyond ``nAnts`` would add more than this many gathered memberships
+    #: (samples x rules x (inputs - nAnts)), and of every input otherwise: decoding the conditions costs more
+    #: than it saves on small problems.  Both give the same values.
+    condition_gather_elements = 2 ** 15
 
     def __init__(
         self,
@@ -454,6 +556,7 @@ class FitRuleBaseRegression(Problem):
         unique_antecedents: bool = False,
         ordinal_conditions=False,
         compound_terms: Optional[dict] = None,
+        rule_format: str = "auto",
     ) -> None:
         """Initialize the vectorized regression optimization problem."""
         self.X = _as_2d_float_array(X)
@@ -486,6 +589,7 @@ class FitRuleBaseRegression(Problem):
             self.lvs = linguistic_variables
         self.nRules = int(nRules)
         self.nAnts = int(nAnts)
+        self.rule_format = rules.resolve_rule_format(rule_format, self.nRules, self.X.shape[1])
         # Term codes per feature: the terms, and with ordinal conditions the extra conditions after them.
         self.n_lv = np.array(
             [fs.condition_count(variable) for variable in self.lvs], dtype=int
@@ -582,9 +686,58 @@ class FitRuleBaseRegression(Problem):
         """Return which rules take part: not all don't-care and, if requested, not a repeat."""
         active_rules = np.any(rule_terms != self._dont_care, axis=1)
         if self.unique_antecedents:
-            same = np.all(rule_terms[:, None, :] == rule_terms[None, :, :], axis=2)
-            active_rules &= ~np.tril(same, -1).any(axis=1)
+            active_rules &= ~_repeated_rows(rule_terms)
         return active_rules
+
+    def _rule_conditions(self, chromosome: np.ndarray) -> rules._ConditionRows:
+        """
+        Decode antecedent genes into each rule's conditions, sorted by feature (``rules._ConditionRows``).
+
+        The same rules as :meth:`_rule_term_matrix`, holding at most ``nAnts`` conditions per rule instead of
+        a term per feature.
+        """
+        chromosome = np.rint(np.asarray(chromosome)).astype(int)
+        if chromosome.ndim != 1 or chromosome.shape[0] != self.n_var:
+            raise ValueError(f"chromosome must have shape ({self.n_var},).")
+
+        n_rules, n_ants, n_features = self.nRules, self.nAnts, self.X.shape[1]
+        slot_count = n_rules * n_ants
+        chosen_features = np.clip(
+            chromosome[:slot_count].reshape(n_rules, n_ants), 0, n_features - 1
+        )
+        chosen_terms = chromosome[slot_count : 2 * slot_count].reshape(n_rules, n_ants)
+        valid = (chosen_terms >= 0) & (chosen_terms < self.n_lv[chosen_features])
+        features, codes = _slot_conditions(chosen_features, chosen_terms, valid, n_features)
+        return rules._ConditionRows(features, codes, n_features)
+
+    def _condition_active_mask(self, conditions: rules._ConditionRows) -> np.ndarray:
+        """:meth:`_active_rule_mask` for decoded conditions: equal rules have equal condition rows."""
+        active_rules = conditions.features[:, 0] >= 0
+        if self.unique_antecedents:
+            active_rules &= ~_repeated_rows(np.concatenate((conditions.features, conditions.codes), axis=1))
+        return active_rules
+
+    def _condition_firing(self, conditions: rules._ConditionRows) -> np.ndarray:
+        """
+        Firing strength of every decoded rule on every training sample, ``(samples, rules)``.
+
+        The memberships of the conditions are multiplied slot by slot, in increasing feature order, which is
+        the order ``np.prod`` multiplies a row of the dense term matrix; the don't-cares it also multiplies
+        are exact ones, and so are the empty slots here, so the values are the same.
+        """
+        present = conditions.features >= 0
+        features = np.where(present, conditions.features, 0)
+        codes = np.where(present, conditions.codes, self._dont_care)
+        firing = self._membership_array[:, features[:, 0], codes[:, 0]]
+        for slot in range(1, features.shape[1]):
+            firing *= self._membership_array[:, features[:, slot], codes[:, slot]]
+        return firing
+
+    def _gathers_conditions(self) -> bool:
+        """Whether the NumPy objective gathers memberships per condition (see ``condition_gather_elements``)."""
+        n_samples, n_features = self.X.shape
+        return (self.rule_format == "sparse"
+                or n_samples * self.nRules * (n_features - self.nAnts) > self.condition_gather_elements)
 
     def _decode_consequents(self, chromosome: np.ndarray) -> np.ndarray:
         """Decode consequent genes into the target range."""
@@ -621,11 +774,15 @@ class FitRuleBaseRegression(Problem):
     def _fast_predict(self, chromosome: np.ndarray) -> np.ndarray:
         """Predict all training samples without constructing rule objects."""
         chromosome = np.rint(np.asarray(chromosome)).astype(int)
-        rule_terms = self._rule_term_matrix(chromosome)
-        active_rules = self._active_rule_mask(rule_terms)
-
-        gathered = self._membership_array[:, self._feature_gather_index, rule_terms]
-        firing = np.prod(gathered, axis=2)
+        if self._gathers_conditions():
+            conditions = self._rule_conditions(chromosome)
+            active_rules = self._condition_active_mask(conditions)
+            firing = self._condition_firing(conditions)
+        else:
+            rule_terms = self._rule_term_matrix(chromosome)
+            active_rules = self._active_rule_mask(rule_terms)
+            gathered = self._membership_array[:, self._feature_gather_index, rule_terms]
+            firing = np.prod(gathered, axis=2)
         firing[:, ~active_rules] = 0.0
         firing = _apply_rule_mode(firing, self.rule_mode, self.tolerance)
 
@@ -677,8 +834,14 @@ class FitRuleBaseRegression(Problem):
         n_samples, n_features = self.X.shape
         # The largest temporary tensors are antecedent memberships and, for
         # Mamdani inference, clipped output curves.  Include a generous factor
-        # for reductions and allocator workspace.
-        floats_per_population_sample = self.nRules * (n_features + 2)
+        # for reductions and allocator workspace.  Dense rules gather a
+        # membership per rule and feature; sparse ones multiply one condition
+        # slot at a time into a running product, next to the masked and
+        # selected firing strengths.
+        if self.rule_format == "sparse":
+            floats_per_population_sample = self.nRules * 8
+        else:
+            floats_per_population_sample = self.nRules * (n_features + 2)
         if self.consequent_type == "fuzzy":
             floats_per_population_sample += self.n_output_lvs * (
                 self.n_universe_points + 1
@@ -731,6 +894,34 @@ class FitRuleBaseRegression(Problem):
                 valid_rows, valid_rules, slot
             ]
         return rule_terms
+
+    def _torch_rule_conditions(self, population, torch):
+        """
+        Decode a population into each rule's conditions on its device: ``(kept, features, codes)``.
+
+        Three ``(population, nRules, nAnts)`` tensors: the conditions of a rule
+        come first, in increasing feature order, and ``kept`` marks them (the
+        other slots hold feature and code 0).  The same rules as
+        :meth:`_torch_rule_terms`, as :func:`_slot_conditions` decodes them.
+        """
+        from ._torch_fitness import _condition_slots
+
+        population = torch.round(population).long()
+        population_size = population.shape[0]
+        n_features = self.X.shape[1]
+        slot_count = self.nRules * self.nAnts
+        chosen_features = population[:, :slot_count].reshape(
+            population_size, self.nRules, self.nAnts
+        ).clamp(0, n_features - 1)
+        chosen_terms = population[:, slot_count : 2 * slot_count].reshape(
+            population_size, self.nRules, self.nAnts
+        )
+        n_lv = torch.as_tensor(self.n_lv, dtype=torch.long, device=population.device)
+        valid = (chosen_terms >= 0) & (chosen_terms < n_lv[chosen_features])
+        # Invalid slots write nothing: past every feature and coded -1, none is kept.
+        return _condition_slots(
+            torch.where(valid, chosen_features, n_features), torch.where(valid, chosen_terms, -1)
+        )
 
     def _torch_tensors(self, device, torch):
         """Cache immutable training tensors on each evaluation device."""
@@ -794,7 +985,9 @@ class FitRuleBaseRegression(Problem):
         objective computation happen on ``device``.  Both the population and
         samples are chunked, so the same implementation works on modest GPUs
         and large datasets without materializing the full four-dimensional
-        inference tensor at once.
+        inference tensor at once.  Dense rules gather a membership per rule
+        and feature; sparse ones (``rule_format``) only those of their
+        conditions, so nothing grows with rules x features.
         """
         try:
             import torch
@@ -834,6 +1027,7 @@ class FitRuleBaseRegression(Problem):
         target = cached["target"]
         universe = cached["universe"]
         feature_indices = cached["feature_indices"]
+        sparse = self.rule_format == "sparse"
         objective_batches = []
 
         for population_start in range(0, population.shape[0], population_batch_size):
@@ -842,17 +1036,23 @@ class FitRuleBaseRegression(Problem):
             )
             batch = torch.round(population[population_start:population_end]).long()
             batch_size = batch.shape[0]
-            rule_terms = self._torch_rule_terms(batch, torch)
-            active_rules = torch.any(rule_terms != self._dont_care, dim=2)
+            kept, slot_features, slot_codes = self._torch_rule_conditions(batch, torch)
+            active_rules = kept.any(dim=2)
             if self.unique_antecedents:
-                same = (rule_terms[:, :, None, :] == rule_terms[:, None, :, :]).all(dim=3)
-                earlier = torch.ones(
-                    self.nRules, self.nRules, dtype=torch.bool, device=device
-                ).tril(-1)
-                active_rules = active_rules & ~(same & earlier).any(dim=2)
-            expanded_features = feature_indices.expand(
-                batch_size, self.nRules, self.X.shape[1]
-            )
+                # Equal rules have equal condition rows: a sort finds the repeats.
+                from ._torch_fitness import _repeated_rules
+
+                active_rules = active_rules & ~_repeated_rules(
+                    kept, slot_features, slot_codes,
+                    torch.zeros_like(active_rules, dtype=torch.long), self._dont_care,
+                )
+            if sparse:
+                slot_codes = torch.where(kept, slot_codes, self._dont_care)
+            else:
+                rule_terms = self._torch_rule_terms(batch, torch)
+                expanded_features = feature_indices.expand(
+                    batch_size, self.nRules, self.X.shape[1]
+                )
 
             consequent_start = 2 * self.nRules * self.nAnts
             if self.consequent_type == "fuzzy":
@@ -877,8 +1077,18 @@ class FitRuleBaseRegression(Problem):
             for sample_start in range(0, self.X.shape[0], sample_batch_size):
                 sample_end = min(sample_start + sample_batch_size, self.X.shape[0])
                 membership_slice = membership[sample_start:sample_end].permute(1, 2, 0)
-                gathered = membership_slice[expanded_features, rule_terms]
-                firing = gathered.prod(dim=2).permute(0, 2, 1)
+                if sparse:
+                    # One condition slot at a time, in feature order; empty
+                    # slots read the don't-care column of ones.
+                    product = membership_slice[slot_features[:, :, 0], slot_codes[:, :, 0]]
+                    for slot in range(1, slot_features.shape[2]):
+                        product = product * membership_slice[
+                            slot_features[:, :, slot], slot_codes[:, :, slot]
+                        ]
+                    firing = product.permute(0, 2, 1)
+                else:
+                    gathered = membership_slice[expanded_features, rule_terms]
+                    firing = gathered.prod(dim=2).permute(0, 2, 1)
                 firing = torch.where(active_rules[:, None, :], firing, 0.0)
 
                 if self.rule_mode == "sufficient":
@@ -937,9 +1147,25 @@ class FitRuleBaseRegression(Problem):
     def _construct_ruleBase(self, chromosome: np.ndarray) -> _RegressionRuleBase:
         """Decode a chromosome into a prediction-equivalent concrete rule base."""
         chromosome = np.rint(np.asarray(chromosome)).astype(int)
-        rule_terms = self._rule_term_matrix(chromosome)
-        active_rules = self._active_rule_mask(rule_terms)
-        decoded_terms = np.where(rule_terms == self._dont_care, -1, rule_terms)
+        if self.rule_format == "sparse":
+            conditions = self._rule_conditions(chromosome)
+            active_rules = self._condition_active_mask(conditions)
+            n_features = self.X.shape[1]
+
+            def make_rule(ix: int, consequent: int) -> rules.RuleSimple:
+                present = conditions.features[ix] >= 0
+                return rules.SparseRule(
+                    dict(zip(conditions.features[ix, present].tolist(),
+                             conditions.codes[ix, present].tolist())),
+                    consequent=consequent, n_features=n_features,
+                )
+        else:
+            rule_terms = self._rule_term_matrix(chromosome)
+            active_rules = self._active_rule_mask(rule_terms)
+            decoded_terms = np.where(rule_terms == self._dont_care, -1, rule_terms)
+
+            def make_rule(ix: int, consequent: int) -> rules.RuleSimple:
+                return rules.RuleSimple(decoded_terms[ix].tolist(), consequent=consequent)
 
         if self.consequent_type == "fuzzy":
             params = self._decode_output_sets(chromosome)
@@ -951,7 +1177,7 @@ class FitRuleBaseRegression(Problem):
             return RuleBaseT1MamdaniRegression(
                 self.lvs,
                 [
-                    rules.RuleSimple(decoded_terms[ix].tolist(), consequent=int(consequent_ix[ix]))
+                    make_rule(ix, int(consequent_ix[ix]))
                     for ix in range(self.nRules)
                     if active_rules[ix]
                 ],
@@ -963,11 +1189,7 @@ class FitRuleBaseRegression(Problem):
             )
 
         consequents = self._decode_consequents(chromosome)
-        rule_list = [
-            rules.RuleSimple(decoded_terms[ix].tolist(), consequent=0)
-            for ix in range(self.nRules)
-            if active_rules[ix]
-        ]
+        rule_list = [make_rule(ix, 0) for ix in range(self.nRules) if active_rules[ix]]
         active_consequents = consequents[active_rules]
         return RuleBaseT1Regression(
             self.lvs,
@@ -1030,11 +1252,23 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
     built from the data. It is ignored when ``linguistic_variables`` is given:
     the term counts are then read from those variables, and they may differ
     between features.
+
+    ``rule_format`` sets how the search and the fitted rule base hold the
+    rules: ``'dense'`` (``rules.RuleSimple``, a term per input), ``'sparse'``
+    (``rules.SparseRule``, only the conditions, at most ``nAnts`` per rule) or
+    ``'auto'`` (default): sparse when ``nRules`` dense rules over the inputs
+    would take more than ``rules.DENSE_RULES_MAX_BYTES``
+    (``rules.resolve_rule_format``), so that thousands of rules over thousands
+    of inputs fit in memory.  With ``backend="pymoo"`` both formats give the
+    same fit and predictions; with ``backend="evox"`` the PyTorch objective of
+    the two formats agrees up to float32 rounding.
     """
 
     # Regressors pickled before ordinal conditions existed searched single terms only.
     ordinal_conditions = False
     compound_terms = None
+    # Regressors pickled before rule_format existed fit again with 'auto'.
+    rule_format = "auto"
 
     def __init__(
         self,
@@ -1053,6 +1287,7 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
         unique_antecedents: bool = False,
         ordinal_conditions=False,
         compound_terms: Optional[dict] = None,
+        rule_format: str = "auto",
     ) -> None:
         """Configure the regressor; optimization is performed in :meth:`fit`."""
         self.nRules = nRules
@@ -1070,6 +1305,7 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
         self.unique_antecedents = unique_antecedents
         self.ordinal_conditions = ordinal_conditions
         self.compound_terms = compound_terms
+        self.rule_format = rule_format
 
     def _validate_parameters(self) -> None:
         """Validate estimator hyperparameters without mutating them."""
@@ -1089,6 +1325,7 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
         _validate_rule_mode(self.rule_mode, self.tolerance)
         _validate_unique_antecedents(self.unique_antecedents)
         fs.check_condition_options(self.ordinal_conditions, self.compound_terms)
+        rules.resolve_rule_format(self.rule_format, 0, 0)  # fit resolves 'auto' for the data
         if self.consequent_type == "fuzzy":
             if not isinstance(self.n_output_lvs, (int, np.integer)) or self.n_output_lvs < 2:
                 raise ValueError("n_output_lvs must be an integer of at least two.")
@@ -1161,6 +1398,7 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
             rule_mode=self.rule_mode,
             tolerance=float(self.tolerance),
             unique_antecedents=self.unique_antecedents,
+            rule_format=self.rule_format,
             **({"ordinal_conditions": self.ordinal_conditions}
                if fs.conditions_requested(self.ordinal_conditions, None) else {}),
             **({"compound_terms": self.compound_terms} if self.compound_terms else {}),

@@ -122,10 +122,21 @@ kernels in `rules.py`, read [SPEED_UP.md](performance/SPEED_UP.md) and
   by the importers' limit). Sparse candidates decode into `SparseRule` objects, and
   the array route decodes them into `rules._ConditionRows` (each rule's conditions,
   by feature, padded with -1): no structure grows with rules x features, and the
-  batched and device routes, which hold dense rule arrays, are off. The array route
+  CPU batched route, which holds dense rule arrays, is off. The array route
   also gathers conditions for dense rules on wide data (`condition_gather_ratio`),
-  with the memberships of the used features only. Every route must keep scoring a
-  chromosome bit for bit as the dense gather does (`tests/test_sparse_genetic.py`).
+  with the memberships of the used features only. The PyTorch device objective
+  (`_torch_fitness`) holds each rule's conditions for both formats (`_condition_slots`,
+  repeats found by a sort in `_repeated_rules`) and multiplies them slot by slot in
+  feature order, so it serves sparse fits too. Every route must keep scoring a
+  chromosome bit for bit as the dense gather does (`tests/test_sparse_genetic.py`,
+  `tests/test_sparse_regression_torch.py`).
+- The genetic regressor (`evolutionary_fit_regression`) has the same `rule_format`. Its
+  NumPy objective decodes conditions (`_rule_conditions`; an invalid slot writes nothing
+  there, unlike the classifier's -1) and gathers them slot by slot when that saves work
+  (`condition_gather_elements`), bit for bit as the dense gather; `unique_antecedents`
+  finds repeats with a sort. Its float32 PyTorch objective keeps the dense gather and
+  `.prod` for dense rules, so seeded EvoX fits stay as they were on every device, and
+  holds conditions only for sparse rules (equal up to float32 rounding).
 - A condition of a rule is an integer code of its variable (`fuzzyVariable.condition`): the term index
   or, with `ordinal_conditions`, a code past the terms for `at least` / `at most`. The extra conditions
   are extra rows of `fuzzyVariable.compute_memberships` (and columns of the packed table), and the term

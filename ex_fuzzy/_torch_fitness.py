@@ -6,8 +6,11 @@ population on that device while reproducing the CPU objective bit for bit, so
 a fit follows the same search whichever device scored it.
 
 Elementwise IEEE operations give identical results on any conforming device;
-reductions are what differ between libraries.  Products over the feature axis
-are written as the left-to-right loop ``np.prod`` performs, and every float sum
+reductions are what differ between libraries.  Each rule is held as its
+conditions, at most ``nAnts`` in increasing feature order (``_condition_slots``),
+so nothing grows with rules x features; products over them are written as the
+left-to-right loop ``np.prod`` performs over the feature axis, whose don't-cares
+are exact ones, and every float sum
 reproduces NumPy's pairwise summation tree (:class:`_PairwisePlan`).  The
 per-class label counts, covered classes and condition counts are exact
 integers; the macro F1 and the penalties are computed from them in NumPy on
@@ -180,6 +183,58 @@ def _membership_rows(truth, variables, n_samples: int) -> Optional[np.ndarray]:
     return table if np.all(np.isfinite(table)) else None
 
 
+def _condition_slots(features, codes) -> tuple:
+    """
+    Each rule's conditions from its slots, as the dense decoder writes them: ``(kept, features, codes)``.
+
+    ``features`` and ``codes`` are ``(..., rules, slots)``. The decoder writes a rule's slots left to right into a
+    code per feature, so a feature chosen twice keeps its last slot and a slot coded -1 leaves it a don't-care.
+    The slots are sorted by feature, stably, and only the last slot of each feature is kept if its code is a
+    term; the kept slots come first, in feature order, and ``kept`` marks them (the others hold feature and code
+    0). Codes below -1 (genes outside the bounds, whose candidates are declined) are not kept. The slot count stays
+    as given, so that nothing waits for the device to know how many conditions a rule has.
+    """
+    torch = _torch()
+    features, order = torch.sort(features, dim=-1, stable=True)
+    codes = codes.gather(-1, order)
+    last = torch.ones_like(features, dtype=torch.bool)
+    last[..., :-1] = features[..., :-1] != features[..., 1:]
+    kept = last & (codes >= 0)
+    packing = torch.argsort((~kept).to(torch.int8), dim=-1, stable=True)
+    kept = kept.gather(-1, packing)
+    features = torch.where(kept, features.gather(-1, packing), 0)
+    codes = torch.where(kept, codes.gather(-1, packing), 0)
+    return kept, features, codes
+
+
+def _repeated_rules(kept, features, codes, consequents, max_codes: int):
+    """
+    The rules that repeat an earlier rule of their candidate: the same consequent and the same conditions.
+
+    A stable lexicographic sort of every candidate's rules by ``(consequent, conditions)`` puts repeats next to
+    the first rule like them, which comes first; marking each rule equal to its predecessor in that order gives
+    the rules the pairwise comparison with every earlier rule finds, in time and memory proportional to the
+    rules and their conditions.
+    """
+    torch = _torch()
+    population, n_rules, _ = kept.shape
+    # One integer per condition slot, 0 for an empty slot; codes are below ``max_codes``.
+    pairs = torch.where(kept, features * (max_codes + 1) + codes + 1, 0)
+    columns = [consequents] + [pairs[:, :, slot] for slot in range(pairs.shape[2])]
+    order = torch.arange(n_rules, device=kept.device).expand(population, n_rules)
+    for column in reversed(columns):
+        step = torch.argsort(column.gather(1, order), dim=1, stable=True)
+        order = order.gather(1, step)
+    same = torch.ones((population, n_rules), dtype=torch.bool, device=kept.device)
+    for column in columns:
+        ranked = column.gather(1, order)
+        same[:, 1:] &= ranked[:, 1:] == ranked[:, :-1]
+    same[:, 0] = False
+    repeated = torch.zeros_like(same)
+    repeated.scatter_(1, order, same)
+    return repeated
+
+
 class TorchObjective:
     """
     Device copy of one problem's immutable scoring context.
@@ -231,11 +286,13 @@ class TorchObjective:
         n_rules = problem.nRules
         # Firing, association and pairwise-sum scratch grow with the rules. An
         # optimized partition adds its membership table and the trapezoid
-        # temporaries of one feature at a time.
+        # temporaries of one feature at a time. The rules are held as their
+        # conditions, a few integer arrays of nAnts per rule, whatever the
+        # number of features.
         floats = 16 * n_rules
         if table is None:
             floats += int(counts.sum()) + 1 + 6 * int(counts.max())
-        per_candidate = 8 * n_samples * floats + 2 * n_rules * n_rules * n_features
+        per_candidate = 8 * n_samples * floats + 8 * n_rules * (6 * problem.nAnts + 16)
         if device.type == 'cuda':
             free, _ = torch.cuda.mem_get_info(device)
             budget = int(free * _CUDA_FREE_FRACTION)
@@ -340,45 +397,37 @@ class TorchObjective:
         features = features.clamp(0, n_features - 1)
         consequents = consequents.clamp(-1, n_classes - 1)
 
-        effective = torch.full((population, n_rules, n_features), -1, dtype=torch.int64,
-                               device=self.device)
-        for slot in range(n_ants):
-            # Later slots overwrite earlier ones, as in the reference decoder.
-            chosen = features[:, :, slot]
-            # The proportional term map of ``_fitness.remap_term``.
-            counts = self.term_counts[chosen]
-            chosen_terms = torch.where(
-                terms[:, :, slot] < 0, terms[:, :, slot],
-                torch.minimum((terms[:, :, slot] * counts) // self.max_terms, counts - 1))
-            effective.scatter_(2, chosen.unsqueeze(2), chosen_terms.unsqueeze(2))
-        active = (consequents != -1) & (effective != -1).any(dim=2)
-        for source in range(1, n_rules):
-            same = (effective[:, :source] == effective[:, source:source + 1]).all(dim=2)
-            duplicate = (active[:, :source]
-                         & (consequents[:, :source] == consequents[:, source:source + 1])
-                         & same)
-            active[:, source] &= ~duplicate.any(dim=1)
+        # The proportional term map of ``_fitness.remap_term``.
+        counts = self.term_counts[features]
+        codes = torch.where(terms < 0, terms, torch.minimum((terms * counts) // self.max_terms, counts - 1))
+        kept, features, codes = _condition_slots(features, codes)
+        active = (consequents != -1) & kept.any(dim=2)
+        active &= ~_repeated_rules(kept, features, codes, consequents, self.max_terms)
 
         rule_ids = torch.arange(n_rules, device=self.device)
         # A unique composite key gives the stable class-major order.
         order = torch.argsort(torch.where(active, consequents, n_classes) * n_rules + rule_ids,
                               dim=1)
-        effective = effective.gather(1, order.unsqueeze(2).expand(-1, -1, n_features))
+        width = kept.shape[2]
+        kept = kept.gather(1, order.unsqueeze(2).expand(-1, -1, width))
+        features = features.gather(1, order.unsqueeze(2).expand(-1, -1, width))
+        codes = codes.gather(1, order.unsqueeze(2).expand(-1, -1, width))
         consequents = consequents.gather(1, order)
         active = active.gather(1, order)
 
         if self.table is None:
             table, degenerate = self._partition_table(genes)
             declined |= degenerate
-        index = torch.where(effective >= 0, effective + self.offsets, self.n_terms)
+        index = torch.where(kept, self.offsets[features] + codes, self.n_terms)
         firing = None
-        for feature in range(n_features):
-            column = index[:, :, feature]
+        for slot in range(width):
+            column = index[:, :, slot]
             if self.table is None:
                 values = table.gather(1, column.unsqueeze(2).expand(-1, -1, n_samples))
             else:
                 values = self.table[column]
-            # np.prod multiplies the feature axis from left to right.
+            # np.prod multiplies the feature axis from left to right; the conditions come in feature order
+            # and the don't-cares it multiplies are exact ones, so this is the same product.
             firing = values if firing is None else firing * values
         firing = torch.where(active.unsqueeze(2), firing, zero)
         # argmax treats NaN differently from NumPy, so NaN firing stays on the CPU.
@@ -400,7 +449,7 @@ class TorchObjective:
 
         order = torch.argsort((~keep).long() * n_rules + rule_ids, dim=1)
         firing = firing.gather(1, order.unsqueeze(2).expand(-1, -1, n_samples))
-        effective = effective.gather(1, order.unsqueeze(2).expand(-1, -1, n_features))
+        kept = kept.gather(1, order.unsqueeze(2).expand(-1, -1, width))
         consequents = consequents.gather(1, order)
         survivors = keep.sum(dim=1)
         active = rule_ids.unsqueeze(0) < survivors.unsqueeze(1)
@@ -413,7 +462,7 @@ class TorchObjective:
         maxima = association.gather(1, winners.unsqueeze(1)).squeeze(1)
         prediction = torch.where(maxima == 0.0, -1 if self.allow_unknown else self.majority, prediction)
         return (list(self._class_counts(prediction)) + [survivors, declined]
-                + self._size_counts(effective, consequents, active))
+                + self._size_counts(kept, consequents, active))
 
     def _partition_table(self, genes) -> tuple:
         """
@@ -523,13 +572,13 @@ class TorchObjective:
         return (true_positive.reshape(population, size)[:, 1:],
                 predicted.reshape(population, size)[:, 1:])
 
-    def _size_counts(self, effective, consequents, active) -> list:
+    def _size_counts(self, kept, consequents, active) -> list:
         """Classes that keep a rule, and the conditions of the kept rules, per candidate."""
         torch = _torch()
         class_ids = torch.arange(self.n_classes, device=self.device)
         covered = (active.unsqueeze(2) & (consequents.unsqueeze(2) == class_ids)).any(
             dim=1).sum(dim=1)
-        conditions = torch.where(active, (effective != -1).sum(dim=2), 0).sum(dim=1)
+        conditions = torch.where(active, kept.sum(dim=2), 0).sum(dim=1)
         return [covered, conditions]
 
 
