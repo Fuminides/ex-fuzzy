@@ -1,7 +1,8 @@
 # Ex-Fuzzy speedup validation
 
 > Accuracy and model size across the KEEL collection are documented separately in
-> [KEEL.md](KEEL.md).
+> [keel.md](keel.md), with its protocol in
+> [keel_protocol.md](keel_protocol.md).
 
 The figure compares **Ex-Fuzzy 2.0** (the preserved full object reference
 objective) with **Ex-Fuzzy 3.0** (the current default evaluator) in the same

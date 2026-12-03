@@ -195,11 +195,6 @@ def write_table(report: dict, destination: Path) -> None:
     methods = report['methods']
     lines = ['# KEEL benchmark results',
              '',
-             f'Generated {report["created_utc"]} from '
-             f'`benchmarks/results/keel/`. {report["n_datasets_compared"]} datasets have a '
-             f'result for every method and are the ones the figure compares. '
-             f'See [the methodology](KEEL.md) for the protocol.',
-             '',
              '## Summary',
              '',
              '| Method | Mean accuracy | Mean rank | Best on | Median rules | Median conditions | Median fit (s) |',
@@ -240,6 +235,7 @@ def write_table(report: dict, destination: Path) -> None:
             lines.append(f'- `{name}`: missing at least one method.')
         for failure in report['failures']:
             lines.append(f'- `{failure["dataset"]}` / `{failure["method"]}`: {failure["error"]}')
+    lines += ['', 'Protocol and method configurations: [keel_protocol.md](keel_protocol.md).']
     destination.write_text('\n'.join(lines) + '\n')
 
 
