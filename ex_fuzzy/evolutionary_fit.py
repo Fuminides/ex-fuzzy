@@ -125,6 +125,14 @@ def _fit_scoped_thread_runner(fit_method):
     return wrapped
 
 
+def _partition_genes(n_terms: int, fuzzy_type: fs.FUZZY_SETS) -> int:
+    """Genes a variable with ``n_terms`` linguistic terms takes in a chromosome that optimizes the partitions:
+    trapezoids sharing their borders, 4 per term but the last (3) for T1, 6 per term but the last (2) for T2."""
+    if fuzzy_type == fs.FUZZY_SETS.t1:
+        return (n_terms - 1) * 4 + 3
+    return (n_terms - 1) * 6 + 2
+
+
 def _class_beliefs(degrees: np.ndarray, consequents, n_classes: int) -> np.ndarray:
     """Belief in each class, the largest association degree of its rules: ``(n_samples, n_classes)``."""
     beliefs = np.zeros((degrees.shape[0], n_classes))
@@ -1511,13 +1519,10 @@ class FitRuleBase(Problem):
         if self.lvs is None:
             self.feature_domain_bounds = np.array(
                 [[0, 99] for ix in range(self.X.shape[1])])
-            if self.fuzzy_type == fs.FUZZY_SETS.t1:
-                correct_size = [(self.n_lv_possible[ixx]-1) * 4 + 3 for ixx in range(len(self.n_lv_possible))]
-            elif self.fuzzy_type == fs.FUZZY_SETS.t2:
-                correct_size = [(self.n_lv_possible[ixx]-1) * 6 + 2 for ixx in range(len(self.n_lv_possible))]
-            else:
+            if self.fuzzy_type not in (fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2):
                 raise ValueError(f"Fuzzy type {self.fuzzy_type} not supported for dynamic membership optimization. "
                                "Please provide precomputed linguistic_variables.")
+            correct_size = [_partition_genes(n_terms, self.fuzzy_type) for n_terms in self.n_lv_possible]
             membership_bounds = np.concatenate(
                 [[self.feature_domain_bounds[ixx]] * correct_size[ixx] for ixx in range(len(self.n_lv_possible))])
             
@@ -1638,13 +1643,15 @@ class FitRuleBase(Problem):
             linguistic_variables = []
             lv_FS = []
 
-            if (fuzzy_type == fs.FUZZY_SETS.t2 and self.categorical_boolean_mask is not None
-                    and self.categorical_boolean_mask[fuzzy_variable]):
-                # A categorical variable keeps its crisp partition, so its genes are skipped: the (n - 1) * 6 + 2
-                # the chromosome holds for it, which is what decoding them reads for n >= 2 categories. A single
-                # category (a constant column) has 2 genes, and decoding read 6, so every later variable was read
-                # from the wrong genes, up to the consequents (or past the chromosome's end).
-                aux_pointer += (self.n_lv_possible[fuzzy_variable] - 1) * 6 + 2
+            # Each variable takes exactly the genes the chromosome holds for it. Decoding a variable with a single
+            # term (a constant column, which becomes a one-category categorical variable) reads more genes than
+            # that (4 instead of 3 for T1, 6 instead of 2 for T2); advancing by what was read shifted every later
+            # variable onto the wrong genes, up to the consequents or past the chromosome's end.
+            variable_start = aux_pointer
+            variable_genes = _partition_genes(self.n_lv_possible[fuzzy_variable], fuzzy_type)
+            if self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
+                # A categorical variable keeps its crisp partition, so its genes are skipped.
+                aux_pointer = variable_start + variable_genes
                 antecedents.append(self.categorical_variables[fuzzy_variable])
                 continue
 
@@ -1764,19 +1771,17 @@ class FitRuleBase(Problem):
                         aux_pointer += 6
 
                     lv_FS.append((l_fz_parameters, u_fz_parameters))
+            aux_pointer = variable_start + variable_genes
 
             # Build fuzzy variable from the decoded parameters
-            if self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
-                linguistic_variable = self.categorical_variables[fuzzy_variable]
-            else:
-                for lx, relevant_lv in enumerate(lv_FS):
-                    if fuzzy_type == fs.FUZZY_SETS.t1:
-                        proper_FS = fs.FS(self.vl_names[fuzzy_variable][lx], relevant_lv, None)
-                    elif fuzzy_type == fs.FUZZY_SETS.t2:  # pragma: no branch - lv_FS contains only decoded T1/T2 sets
-                        proper_FS = fs.IVFS(self.vl_names[fuzzy_variable][lx], relevant_lv[0], relevant_lv[1], None)
-                    linguistic_variables.append(proper_FS)
+            for lx, relevant_lv in enumerate(lv_FS):
+                if fuzzy_type == fs.FUZZY_SETS.t1:
+                    proper_FS = fs.FS(self.vl_names[fuzzy_variable][lx], relevant_lv, None)
+                elif fuzzy_type == fs.FUZZY_SETS.t2:  # pragma: no branch - lv_FS contains only decoded T1/T2 sets
+                    proper_FS = fs.IVFS(self.vl_names[fuzzy_variable][lx], relevant_lv[0], relevant_lv[1], None)
+                linguistic_variables.append(proper_FS)
 
-                linguistic_variable = fs.fuzzyVariable(self.var_names[fuzzy_variable], linguistic_variables)
+            linguistic_variable = fs.fuzzyVariable(self.var_names[fuzzy_variable], linguistic_variables)
 
             antecedents.append(linguistic_variable)
         
