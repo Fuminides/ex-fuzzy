@@ -31,16 +31,19 @@ All module paths below are relative to `ex_fuzzy/`.
 | Area | Modules |
 | --- | --- |
 | Fuzzy sets and linguistic variables | `fuzzy_sets.py`, `utils.py`, `centroid.py` |
-| Rule representation, inference, firing kernels | `rules.py` |
+| Rule representation, inference, firing kernels | `rules.py` (dense `RuleSimple`, a code per feature; `SparseRule`, only the `(feature, code)` pairs, chosen by `rule_format` with `'auto'` switching above `DENSE_RULES_MAX_BYTES`; `rule_condition_arrays` gives any rules as CSR) |
 | Genetic classification | `evolutionary_fit.py`, `evolutionary_backends.py`, `evolutionary_search.py`, `_problem.py` (optimizer-independent problem base and pymoo wrapper), `_growing_data.py` (training subset that grows during a pymoo search, `initial_data_fraction`) |
 | Exact built-in objective | `_fitness.py`, `_array_fitness.py`, `_population_fitness.py` (CPU population batching), `_torch_fitness.py` (exact PyTorch population objective for EvoX devices), `_streamed_fitness.py` (the array objective with the samples streamed in batches, `batch_size`) |
 | Population route selection | `_dispatch_profile.py` |
 | Regression | `evolutionary_fit_regression.py` |
 | High-level classifiers and mining | `classifiers.py`, `rule_mining.py` |
+| Class probabilities of rule classifiers | `_proba.py` (`softmax(share_weight * share + strength_weight * beliefs)` with two weights fitted on the training data after the search; on `MasterRuleBase.proba_weights` for the genetic learner and imports, `proba_weights_` for Mine+Search; `calibrate_proba` refits them; None keeps the old division by the sum) |
 | Evaluation and visualization | `eval_tools.py`, `eval_rules.py`, `vis_rules.py` |
 | Statistical analysis | `bootstrapping_test.py`, `permutation_test.py`, `pattern_stability.py` |
 | Persistence | `persistence.py` |
 | Conformal prediction | `conformal.py` |
+| Rule models from other learners | `rule_import.py` (`RuleBasedClassifier`; exact imports with crisp `fuzzy_sets.intervalFS` terms and `ds_mode=1`, snapped imports onto given partitions, probability surrogates, forests and boosting as additive models through a `RuleMixture` with given weights; snapped ensembles refit those weights by distilling the ensemble's `predict_proba`, which `RuleMixture.fit` accepts as soft targets) |
+| Evaluation protocol for any rule model | `rule_protocol.py` (through `rule_import.as_rule_classifier`, plain-data results: `rule_report` for size, predictive quality, coverage, overlap and per-rule values; `stability_report` / `model_set_stability` for refits at the prediction, spatial and symbolic levels; `spatial_similarity` matches rules by fuzzy Jaccard of their firing vectors on reference data, so it also compares exact imports) |
 | Other learners | `ferl.py` (compact and medium FERL), `ferl_deep.py` (`DeepFERL`), `_evidence.py` (shared Dempster--Shafer combination), `ferl_partitions.py`, `tree_learning_new/`, `cognitive_maps.py` |
 
 PyMoo is the default backend and supports checkpoints. The fitting problems
@@ -104,7 +107,25 @@ kernels in `rules.py`, read [SPEED_UP.md](performance/SPEED_UP.md) and
 - A rule is identified by its antecedents, consequent and modifiers, never by
   its score, weight or accuracy. `RuleSimple` equality and hashing, rule-base
   duplicate removal and the array decoder's per-class dedup must agree, and the
-  first occurrence keeps its weight.
+  first occurrence keeps its weight. A `SparseRule` equals, and hashes as, the
+  dense rule with the same conditions (`_SparseAntecedents` compares equal to the
+  dense tuple), so identities, stored `rule_keys_` and dedup ignore the format.
+- Firing visits only the conditions of each rule (and fuzzifies only the features
+  some rule uses). This is exact, not close: a don't-care contributes 1, and
+  NumPy's product and minimum reduce the feature axis left to right, so leaving
+  the ones out changes no bit; sparse rule bases reduce all rules with
+  `np.multiply.reduceat` in the same order. A reduction that reorders the
+  conditions (pairwise, SIMD lanes) would break this and the evaluators' parity.
+  `MasterRuleBase` fires samples in blocks above `FIRING_BLOCK_BYTES`; every
+  sample is computed alone, so blocks never change results.
+- The genetic learner takes `rule_format` too (`FitRuleBase.rule_format`, 'auto'
+  by the importers' limit). Sparse candidates decode into `SparseRule` objects, and
+  the array route decodes them into `rules._ConditionRows` (each rule's conditions,
+  by feature, padded with -1): no structure grows with rules x features, and the
+  batched and device routes, which hold dense rule arrays, are off. The array route
+  also gathers conditions for dense rules on wide data (`condition_gather_ratio`),
+  with the memberships of the used features only. Every route must keep scoring a
+  chromosome bit for bit as the dense gather does (`tests/test_sparse_genetic.py`).
 - A condition of a rule is an integer code of its variable (`fuzzyVariable.condition`): the term index
   or, with `ordinal_conditions`, a code past the terms for `at least` / `at most`. The extra conditions
   are extra rows of `fuzzyVariable.compute_memberships` (and columns of the packed table), and the term
@@ -135,7 +156,7 @@ The README accuracy figure comes from `benchmarks/benchmark_keel.py`, one
 result per (dataset, method) pair, spread over CERES by
 `benchmarks/cluster/submit_keel.sh` and published by
 `benchmarks/aggregate_keel.py`, which refuses to publish an incomplete grid.
-Read [the KEEL methodology](../docs/performance/KEEL.md) before changing the
+Read [the KEEL protocol](../docs/performance/keel_protocol.md) before changing the
 protocol or quoting its numbers. It measures defaults plus a stated GA search
 budget, not tuned models.
 

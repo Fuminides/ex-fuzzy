@@ -192,13 +192,14 @@ def test_evaluator_methods_compute_firing_once_and_exactly(kind, monkeypatch):
         expected.add_full_evaluation()
 
     calls = []
-    original = rules.compute_antecedents_memberships
+    # The shared memberships, of the features the rules use, are computed by this function.
+    original = rules._used_antecedents_memberships
 
-    def counted(antecedents, x):
+    def counted(antecedents, x, used):
         calls.append(1)
-        return original(antecedents, x)
+        return original(antecedents, x, used)
 
-    monkeypatch.setattr(rules, 'compute_antecedents_memberships', counted)
+    monkeypatch.setattr(rules, '_used_antecedents_memberships', counted)
     evaluator = eval_rules.evalRuleBase(master, X, y)
     evaluator.add_full_evaluation()
     assert len(calls) == 1

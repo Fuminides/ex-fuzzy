@@ -422,6 +422,16 @@ def _penalized_objective(primary, covered, conditions, n_classes: int,
     return accuracy - alpha * compactness
 
 
+def _decoded_conditions(antecedents) -> int:
+    """
+    The conditions of decoded rules: the codes other than -1 of a dense antecedent matrix, or the stored
+    conditions of ``rules._ConditionRows`` (``rule_format='sparse'``).
+    """
+    if isinstance(antecedents, rules._ConditionRows):
+        return antecedents.n_conditions()
+    return np.count_nonzero(antecedents != -1)
+
+
 def _as_score(value):
     """A scalar objective as a float, or the Pareto pair as two floats."""
     return tuple(float(part) for part in value) if isinstance(value, tuple) else float(value)
@@ -484,7 +494,7 @@ def score_rulebase(rulebase, X: np.ndarray, y: np.ndarray, tolerance: float,
                                                       else _majority_class(y, n_classes))
     primary = _macro_f1(*_class_counts(y, prediction, n_classes))
     covered = np.count_nonzero(np.bincount(consequents, minlength=n_classes))
-    conditions = sum(np.count_nonzero(np.asarray(rule.antecedents) != -1) for rule in survivors)
+    conditions = sum(rules.rule_length(rule) for rule in survivors)
     return _as_score(_penalized_objective(primary, covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))
 
@@ -517,6 +527,6 @@ def score_rulebase_objects(rulebase, X: np.ndarray, y: np.ndarray, tolerance: fl
     prediction = np.asarray(rulebase.winning_rule_predict(X, precomputed_truth=precomputed_truth))
     primary = _macro_f1(*_class_counts(np.asarray(y), prediction, n_classes))
     covered = sum(1 for rule_base in rulebase.get_rulebases() if len(rule_base) > 0)
-    conditions = sum(np.count_nonzero(np.asarray(rule.antecedents) != -1) for rule in survivors)
+    conditions = sum(rules.rule_length(rule) for rule in survivors)
     return _as_score(_penalized_objective(primary, covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))

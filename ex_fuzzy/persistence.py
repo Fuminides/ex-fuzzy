@@ -149,7 +149,7 @@ def _build_rule_base(fuzzy_type: fs.FUZZY_SETS, fuzzy_variables: list, rule_list
     return rules.RuleBaseGT2(fuzzy_variables, rule_list)
 
 
-def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterRuleBase:
+def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str = 'auto') -> rules.MasterRuleBase:
     """
     Load fuzzy rules from a text string representation.
 
@@ -165,6 +165,12 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterR
             rule is listed under.
         fuzzy_variables (list): List of fuzzyVariable objects that define the
             linguistic variables and their membership functions used in the rules.
+        rule_format (str): how the rules store their antecedents: 'dense', 'sparse'
+            (only the listed conditions, ``rules.SparseRule``) or 'auto' (sparse when the
+            dense rules would exceed ``rules.DENSE_RULES_MAX_BYTES``); see
+            ``rules.resolve_rule_format``. A sparse rule keeps modifiers only if the text
+            has a (MOD ...) clause; a dense one always has them (1 where none is given),
+            which is the same inference.
 
     Returns:
         rules.MasterRuleBase: A MasterRuleBase object containing all parsed rules
@@ -196,7 +202,13 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterR
     if _ORDINAL_TEXT.search(rules_printed):
         fuzzy_variables = list(fuzzy_variables)  # a condition may swap a variable for a copy that has them
     linguistic_variables_names = [linguistic_variable.name for linguistic_variable in fuzzy_variables]
+    variable_index = {}
+    for ix, name in enumerate(linguistic_variables_names):
+        variable_index.setdefault(name, ix)  # the first of equal names, as list.index finds it
     value_names = {fuzzy_variables[ix].name : [x.name for x in fuzzy_variables[ix]] for ix in range(len(fuzzy_variables))}
+    lines = rules_printed.splitlines()
+    sparse = rules.resolve_rule_format(rule_format, sum(line.startswith('IF') for line in lines),
+                                       len(fuzzy_variables)) == 'sparse'
     # Named modifiers are printed by name, any other exponent by its value.
     modifier_values = {name: value for value, name in rules.modifiers_names.items()}
     fz_type = fuzzy_variables[0].fuzzy_type()
@@ -204,7 +216,7 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterR
     ds_mode = 0
     reconstructed_rules = []
     mrule_base = None
-    for line in rules_printed.splitlines():
+    for line in lines:
         if line.startswith('IF'):
             # Is a rule. The WITH clause and each of its statistics are optional, and a
             # THEN clause is ignored: the consequent is the rule base the rule belongs to.
@@ -214,9 +226,13 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterR
             rule_score = _statistic(statistics, 'DS')
             rule_acc = _statistic(statistics, 'ACC')
             rule_weight = _statistic(statistics, 'WGHT')
-            modifiers = np.ones((len(fuzzy_variables),))
-            init_rule_antecedents = np.zeros(
-                (len(fuzzy_variables),)) - 1  # -1 is dont care
+            if sparse:
+                modifiers = None  # a dense array only if the rule has a (MOD ...) clause
+                init_rule_antecedents = {}
+            else:
+                modifiers = np.ones((len(fuzzy_variables),))
+                init_rule_antecedents = np.zeros(
+                    (len(fuzzy_variables),)) - 1  # -1 is dont care
 
             for antecedent in _AND_SPLIT.split(antecedents):
                 antecedent = _IF_PREFIX.sub('', antecedent.strip())
@@ -226,19 +242,26 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list) -> rules.MasterR
                 antecedent_name, antecedent_value = _IS_SPLIT.split(antecedent, maxsplit=1)
                 antecedent_name = antecedent_name.strip()
                 antecedent_value = antecedent_value.strip()
-                antecedent_index = linguistic_variables_names.index(antecedent_name)
+                if antecedent_name not in variable_index:
+                    raise ValueError(f'{antecedent_name!r} is not in list')
+                antecedent_index = variable_index[antecedent_name]
                 antecedent_value_index = _condition_code(
                     fuzzy_variables, antecedent_index, value_names[antecedent_name], antecedent_value)
 
                 init_rule_antecedents[antecedent_index] = antecedent_value_index
                 if modifier_word is not None:
                     modifier_word = modifier_word.strip()
+                    if modifiers is None:
+                        modifiers = np.ones((len(fuzzy_variables),))
                     if modifier_word in modifier_values:
                         modifiers[antecedent_index] = modifier_values[modifier_word]
                     else:
                         modifiers[antecedent_index] = float(modifier_word)
 
-            rule_simple = rules.RuleSimple(init_rule_antecedents, 0)
+            if sparse:
+                rule_simple = rules.SparseRule(init_rule_antecedents, 0, n_features=len(fuzzy_variables))
+            else:
+                rule_simple = rules.RuleSimple(init_rule_antecedents, 0)
             if rule_score is not None:
                 rule_simple.score = rule_score
             if rule_acc is not None:
@@ -371,8 +394,12 @@ def load_fuzzy_variables(fuzzy_variables_printed: str) -> list:
                     constructed_fs = categorical_class(name, key_value)
                 else:
                     name, domain, membership_type, mem1 = fields[:4]
-                    domain = [float(x) for x in domain.split(',')]
                     mem = [float(x) for x in mem1.split(',')]
+                    if membership_type == 'interval':
+                        # A crisp interval set has no domain: ``name;;interval;low,high``.
+                        linguistic_var_fuzzy_sets.append(fs.intervalFS(name, mem[0], mem[1]))
+                        continue
+                    domain = [float(x) for x in domain.split(',')]
                     if len(fields) == 4:
                         fuzzy_set_class = fs.gaussianFS if membership_type == 'gauss' else fs.FS
                         constructed_fs = fuzzy_set_class(name, mem, domain)
@@ -425,6 +452,7 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
           named compound term a line ``Compound;<name>;<term index>,...`` (indexes of the covered terms)
         - Type-2 fuzzy sets include additional parameters for upper membership functions
         - Supports trapezoidal, triangular, and gaussian membership functions
+        - A crisp interval set (``fuzzy_sets.intervalFS``) is ``name;;interval;low,high``, with no domain
     """
     if isinstance(fuzzy_variable[0], (fs.categoricalFS, fs.categoricalIVFS)):
         fuzzy_variable_printed = '$Categorical variable: ' + fuzzy_variable.name
@@ -438,6 +466,14 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
         for fuzzy_set in fuzzy_variable:
             fuzzy_variable_printed += fuzzy_set.name + ','
         fuzzy_variable_printed += '\n'
+    elif isinstance(fuzzy_variable[0], fs.intervalFS):
+        fuzzy_variable_printed = '$$$ Linguistic variable: ' + fuzzy_variable.name
+        if fuzzy_variable.units is not None:
+            fuzzy_variable_printed += ' : ' + fuzzy_variable.units
+        fuzzy_variable_printed += '\n'
+        for fuzzy_set in fuzzy_variable.linguistic_variables:
+            fuzzy_variable_printed += (fuzzy_set.name + ';;interval;' + repr(float(fuzzy_set.low)) + ','
+                                       + repr(float(fuzzy_set.high)) + '\n')
     else:
         fuzzy_variable_printed = '$$$ Linguistic variable: ' + fuzzy_variable.name
         if fuzzy_variable.units is not None:

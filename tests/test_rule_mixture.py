@@ -204,6 +204,41 @@ def test_changed_rules_need_new_weights(iris):
 def test_a_class_without_samples_cannot_be_fitted():
     with pytest.raises(ValueError, match='no training sample'):
         rm.RuleMixture().fit(np.ones((4, 1)), np.array([0, 0, 1, 1]), 3)
+    with pytest.raises(ValueError, match='no training sample'):
+        rm.RuleMixture().fit(np.ones((2, 1)), np.array([[0.5, 0.5, 0.0], [1.0, 0.0, 0.0]]), 3)
+
+
+def test_target_probabilities_distil_a_model(iris):
+    X, y = iris
+    firing = rm.rule_firing(_fit(X, y, inference='mixture').rule_base, X)
+    # One-hot targets are the labels they encode.
+    on_labels = rm.RuleMixture(tol=1e-10).fit(firing, y, 3)
+    one_hot = rm.RuleMixture(tol=1e-10).fit(firing, np.eye(3)[y], 3)
+    np.testing.assert_allclose(one_hot.coef_, on_labels.coef_, atol=1e-6)
+    np.testing.assert_allclose(one_hot.intercept_, on_labels.intercept_, atol=1e-6)
+    # Soft targets are the cross-entropy fit of scikit-learn's logistic regression on replicated rows.
+    teacher = LogisticRegression(C=0.01, max_iter=10_000).fit(X, y).predict_proba(X)  # an unsure teacher
+    student = rm.RuleMixture(C=0.5, tol=1e-10).fit(firing, teacher, 3)
+    rows, classes = np.repeat(firing, 3, axis=0), np.tile(np.arange(3), len(X))
+    reference = LogisticRegression(C=0.5, tol=1e-10, max_iter=10_000).fit(
+        rows, classes, sample_weight=teacher.ravel())
+    np.testing.assert_allclose(student.softmax(firing), reference.predict_proba(firing), atol=1e-4)
+    # The distilled weights keep the teacher's doubt; weights fitted on its labels do not.
+    cross_entropy = lambda proba: -np.mean(np.sum(teacher * np.log(proba), axis=1))
+    distilled = rm.RuleMixture(C=100.0).fit(firing, teacher, 3).softmax(firing)
+    hardened = rm.RuleMixture(C=100.0).fit(firing, teacher.argmax(axis=1), 3).softmax(firing)
+    assert cross_entropy(distilled) < cross_entropy(hardened)
+
+
+@pytest.mark.parametrize('targets, message', [
+    (np.full((4, 2), 0.4), 'sum to 1'),
+    (np.array([[1.5, -0.5]] * 4), 'non-negative'),
+    (np.full((4, 3), 1 / 3), 'expected'),
+    (np.full((3, 2), 0.5), 'expected'),
+])
+def test_invalid_target_probabilities_are_rejected(targets, message):
+    with pytest.raises(ValueError, match=message):
+        rm.RuleMixture().fit(np.ones((4, 1)), targets, 2)
 
 
 @pytest.mark.parametrize('pruning', ['mixture', 'winning_rule'])

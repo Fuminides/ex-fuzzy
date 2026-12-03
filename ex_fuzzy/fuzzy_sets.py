@@ -345,6 +345,71 @@ class categoricalFS(FS):
         return 'categorical'
 
 
+class intervalFS(FS):
+    """
+    Crisp interval ``low < x <= high``: membership 1 inside it and 0 outside.
+
+    It is the condition of a rule imported from a crisp learner (a decision tree path, a decision list),
+    kept exactly as the learner wrote it; see :mod:`ex_fuzzy.rule_import`. The lower bound is open and the
+    upper one closed, as in the ``x <= threshold`` tests of a decision tree. Either bound may be infinite.
+    Like a categorical set it has no domain, so the variable does not clip its inputs.
+    """
+
+    def __init__(self, name: str, low: float = -np.inf, high: float = np.inf) -> None:
+        """
+        Args:
+            name: text of the condition, e.g. ``'<= 2.5'``.
+            low: lower bound, not included.
+            high: upper bound, included.
+
+        Raises:
+            ValueError: if ``low`` is not below ``high``.
+        """
+        if not low < high:
+            raise ValueError(f'An interval set needs low < high, got ({low}, {high}].')
+        self.name = name
+        self.low = float(low)
+        self.high = float(high)
+        self.domain = None
+        self.membership_parameters = [self.low, self.high]
+
+
+    def membership(self, x: np.array) -> np.array:
+        """
+        Computes the membership of a point or vector of elements: 1.0 where ``low < x <= high``.
+
+        Args:
+            x: input values in the referencial domain.
+        """
+        if _is_torch_tensor(x):
+            return ((x > self.low) & (x <= self.high)).float()
+        if isinstance(x, list):
+            return [1.0 if self.low < elem <= self.high else 0.0 for elem in x]
+        values = np.asarray(x, dtype=float)
+        res = ((values > self.low) & (values <= self.high)).astype(float)
+        return res if res.ndim else float(res)
+
+
+    def __str__(self) -> str:
+        """
+        Returns the name of the set and its bounds.
+
+        Returns:
+            string.
+        """
+        return f'Interval set: {self.name}, ({self.low}, {self.high}]'
+
+
+    def shape(self) -> str:
+        """
+        Returns the shape of the fuzzy set.
+
+        Returns:
+            string.
+        """
+        return 'interval'
+
+
 class IVFS(FS):
     """
     Interval-Valued Fuzzy Set (Type-2 Fuzzy Set) class.
@@ -605,9 +670,9 @@ class GT2(FS):
         # Once the x is located we compute the function for each alpha cut
         alpha_cut_memberships = []
         for ix, alpha in enumerate(self.alpha_cuts):
-            ivfs = np.squeeze(
-                np.array(self.iv_secondary_memberships[alpha][formatted_x]))
-            alpha_cut_memberships.append(np.squeeze(ivfs))
+            # One (lower, upper) pair per sample. Squeezing would also drop the axis of a single sample.
+            ivfs = np.asarray(self.iv_secondary_memberships[alpha][formatted_x])
+            alpha_cut_memberships.append(ivfs.reshape(np.shape(formatted_x) + (2,)))
 
         alpha_cut_memberships = np.array(alpha_cut_memberships)
 
@@ -1398,6 +1463,15 @@ class fuzzyVariable():
 
     def _term_memberships(self, x: np.array) -> np.ndarray:
         """Memberships to the terms only, whatever the conditions on offer."""
+        sets = self.linguistic_variables
+        if (isinstance(x, np.ndarray) and x.ndim == 1 and getattr(sets[0], 'domain', None) is None
+                and all(type(fuzzy_set) is intervalFS for fuzzy_set in sets)):
+            # Crisp intervals (an exact rule import, often with hundreds of terms): one comparison for all the
+            # terms, the same 0/1 values as each set's membership.
+            values = np.asarray(x, dtype=float)
+            lows = np.array([fuzzy_set.low for fuzzy_set in sets])[:, None]
+            highs = np.array([fuzzy_set.high for fuzzy_set in sets])[:, None]
+            return ((values > lows) & (values <= highs)).astype(float)
         res = []
         # Categorical variables, and sets without a domain, are not clipped.
         domain = getattr(self.linguistic_variables[0], 'domain', None)

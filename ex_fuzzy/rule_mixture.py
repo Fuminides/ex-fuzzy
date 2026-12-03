@@ -144,7 +144,10 @@ class RuleMixture:
 
         Args:
             firing: ``(samples, rules)`` firing strengths (see ``rule_firing``).
-            y: consequent index of each sample, in ``0 .. n_classes - 1``.
+            y: consequent index of each sample, in ``0 .. n_classes - 1``; or a ``(samples, n_classes)`` matrix
+                of target class probabilities (soft labels, such as another model's ``predict_proba``), to
+                distil that model: the loss becomes the cross-entropy to those probabilities. A one-hot
+                matrix fits the same weights as the labels it encodes.
             n_classes: number of classes.
             keys: antecedent key of each rule (see ``antecedent_keys``), to merge rules that fire alike.
             identities: identity of each rule (see ``rule_keys``), kept to detect a changed rule base.
@@ -154,24 +157,37 @@ class RuleMixture:
             the fitted mixture.
 
         Raises:
-            ValueError: for labels outside the classes, or a class without any sample (its bias would
-                diverge).
+            ValueError: for labels outside the classes, target probabilities that are negative or do not sum
+                to 1, or a class without any sample or probability mass (its bias would diverge).
         """
         from scipy.optimize import minimize
 
         firing = np.asarray(firing, dtype=float)
         y = np.asarray(y)
         n_samples, n_rules = firing.shape
-        if y.shape != (n_samples,):
-            raise ValueError(f'y has shape {y.shape}; expected ({n_samples},).')
+        soft = y.ndim == 2
+        if soft:
+            if y.shape != (n_samples, n_classes):
+                raise ValueError(f'The target probabilities have shape {y.shape}; expected ({n_samples}, {n_classes}).')
+            targets = y.astype(float)
+            if not np.all(np.isfinite(targets)) or np.any(targets < 0) \
+                    or not np.allclose(targets.sum(axis=1), 1.0, atol=1e-6):
+                raise ValueError('The target probabilities must be non-negative and sum to 1 in every row.')
+            targets = targets / targets.sum(axis=1, keepdims=True)
+        elif y.shape != (n_samples,):
+            raise ValueError(f'y has shape {y.shape}; expected ({n_samples},) or ({n_samples}, {n_classes}).')
         if n_samples == 0:
             raise ValueError('No samples to fit the mixture weights on.')
-        if y.dtype.kind not in 'iu' or y.min() < 0 or y.max() >= n_classes:
-            raise ValueError(f'y must hold consequent indexes 0 .. {n_classes - 1}.')
-        frequencies = np.bincount(y, minlength=n_classes).astype(float)
+        if soft:
+            frequencies = targets.sum(axis=0)
+        else:
+            if y.dtype.kind not in 'iu' or y.min() < 0 or y.max() >= n_classes:
+                raise ValueError(f'y must hold consequent indexes 0 .. {n_classes - 1}.')
+            frequencies = np.bincount(y, minlength=n_classes).astype(float)
         if np.any(frequencies == 0):
             missing = np.flatnonzero(frequencies == 0).tolist()
-            raise ValueError(f'Classes {missing} have no training sample; their mixture bias would diverge.')
+            raise ValueError(f'Classes {missing} have no training sample or probability mass; their mixture '
+                             'bias would diverge.')
 
         duplicate_of = np.full(n_rules, -1, dtype=int)
         if keys is not None:
@@ -183,7 +199,8 @@ class RuleMixture:
             duplicate_of[duplicate_of == np.arange(n_rules)] = -1
         columns = np.flatnonzero(duplicate_of == -1)
 
-        # Identical firing rows (frequent with crisp term cores) are fitted once, with their class counts.
+        # Identical firing rows (frequent with crisp term cores) are fitted once, with their class counts
+        # (summed target probabilities when distilling).
         features = firing[:, columns]
         if features.shape[1]:
             unique, inverse = np.unique(features, axis=0, return_inverse=True)
@@ -191,7 +208,10 @@ class RuleMixture:
         else:
             unique, inverse = np.zeros((1, 0)), np.zeros(n_samples, dtype=int)
         counts = np.zeros((unique.shape[0], n_classes))
-        np.add.at(counts, (inverse, y), 1.0)
+        if soft:
+            np.add.at(counts, inverse, targets)
+        else:
+            np.add.at(counts, (inverse, y), 1.0)
         totals = counts.sum(axis=1)
         n_features = unique.shape[1]
         n_weights = n_features * n_classes
@@ -381,18 +401,9 @@ def prune_by_mixture(rule_base: rl.MasterRuleBase, X: np.ndarray, y: np.ndarray,
 
 
 def antecedent_text(rule: rl.RuleSimple, antecedents: list) -> str:
-    """``IF <variable> IS <term> [(MOD <hedge>)] AND ...``, or ``IF (always)`` for a rule without antecedents."""
-    parts = []
-    modifiers = getattr(rule, 'modifiers', None)
-    for index, variable in enumerate(antecedents):
-        term = rule[index]
-        if term == -1:
-            continue
-        part = f'{variable.name} IS {fs.condition_label(variable, term)}'
-        if modifiers is not None and modifiers[index] != 1:
-            part += f' (MOD {rl.modifiers_names.get(modifiers[index], modifiers[index])})'
-        parts.append(part)
-    return 'IF ' + (' AND '.join(parts) if parts else '(always)')
+    """``IF <variable> IS <term> [(MOD <hedge>)] AND ...``, or ``IF (always)`` for a rule without antecedents
+    (:func:`ex_fuzzy.rules.antecedent_text`, which visits only the conditions of a sparse rule)."""
+    return rl.antecedent_text(rule, antecedents)
 
 
 class MixtureObjective:
@@ -469,6 +480,6 @@ class MixtureObjective:
         prediction = mixture.predict(firing, allow_unknown=rule_base.allow_unknown)
         primary = _macro_f1(*_class_counts(y, prediction, n_classes))
         covered = np.count_nonzero(np.bincount(rule_base.get_consequents(), minlength=n_classes))
-        conditions = sum(np.count_nonzero(np.asarray(rule.antecedents) != -1) for rule in survivors)
+        conditions = sum(rl.rule_length(rule) for rule in survivors)
         return float(_penalized_objective(primary, covered, conditions, n_classes, self.max_conditions,
                                           alpha, beta))

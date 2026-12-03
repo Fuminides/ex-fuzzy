@@ -46,6 +46,25 @@ def test_fuzzy_gt2_memberships():
 
 
     
+def test_gt2_memberships_keep_the_sample_axis():
+    '''
+    One sample gives the same samples x alpha_cuts x 2 array as a batch, so a general Type-2 model predicts it.
+    '''
+    from sklearn.datasets import load_iris
+    from ex_fuzzy import evolutionary_fit as evf, fuzzy_sets as fs, utils
+    X, y = load_iris(return_X_y=True)
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.gt2)
+    fuzzy_set = partitions[0].linguistic_variables[0]
+    batch = np.asarray(fuzzy_set.membership(X[:3, 0]))
+    assert batch.shape == (3, len(fuzzy_set.alpha_cuts), 2)
+    np.testing.assert_array_equal(np.asarray(fuzzy_set.membership(X[:1, 0])), batch[:1])
+    model = evf.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=fs.FUZZY_SETS.gt2,
+                                         linguistic_variables=partitions)
+    model.fit(X, y, n_gen=3, pop_size=8, random_state=0)
+    np.testing.assert_array_equal(model.predict(X[:1]), model.predict(X[:5])[:1])
+    np.testing.assert_allclose(model.predict_proba(X[:1]), model.predict_proba(X[:5])[:1])
+
+
 if __name__ == '__main__':
     test_fuzzy_t1_memberships()
     test_fuzzy_t2_memberships()

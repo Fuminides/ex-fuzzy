@@ -43,6 +43,7 @@ from multiprocessing.pool import ThreadPool
 # Optimizer-independent problem base: importing this module imports no pymoo.
 from ._problem import Integer, Problem, StarmapParallelization
 from . import evolutionary_backends as ev_backends
+from . import _proba
 from . import fuzzy_sets as fs
 from . import rules
 from . import eval_rules as evr
@@ -124,6 +125,14 @@ def _fit_scoped_thread_runner(fit_method):
     return wrapped
 
 
+def _class_beliefs(degrees: np.ndarray, consequents, n_classes: int) -> np.ndarray:
+    """Belief in each class, the largest association degree of its rules: ``(n_samples, n_classes)``."""
+    beliefs = np.zeros((degrees.shape[0], n_classes))
+    for jx, consequent in enumerate(consequents):
+        beliefs[:, consequent] = np.maximum(beliefs[:, consequent], degrees[:, jx])
+    return beliefs
+
+
 class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     """
     Class that is used as a classifier for a fuzzy rule based system. Supports precomputed and optimization of the linguistic variables.
@@ -142,6 +151,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     ordinal_conditions = False
     compound_terms = None
     pareto_min_score_ratio = 0.8
+    # Classifiers pickled before rule_format existed fit again with 'auto'.
+    rule_format = 'auto'
 
     def __init__(self,  nRules: int = 30, nAnts: int = 4, fuzzy_type: fs.FUZZY_SETS = fs.FUZZY_SETS.t1, tolerance: float = 0.0, class_names: list[str] = None,
                  n_linguistic_variables: Union[list, int] = 3, verbose=False, linguistic_variables: list[fs.fuzzyVariable] = None, categorical_mask: list[int] = None,
@@ -154,7 +165,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                  mixture_non_negative: bool = False, mixture_search: bool = False, mixture_pruning: str = 'mixture',
                  mixture_prune_threshold: float = rule_mixture.MIXTURE_PRUNE_THRESHOLD,
                  ordinal_conditions: Union[bool, list] = False, compound_terms: Optional[dict] = None,
-                 pareto_min_score_ratio: Optional[float] = 0.8) -> None:
+                 pareto_min_score_ratio: Optional[float] = 0.8, rule_format: str = 'auto') -> None:
         """
         Inits the optimizer with the corresponding parameters.
 
@@ -254,8 +265,16 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 least 2 distinct terms and not all of the variable's terms, the sets must differ from each other
                 and from the ordinal conditions the variable has, or a ``ValueError`` is raised. They work with or
                 without ``ordinal_conditions``, with the same restrictions.
+            rule_format: how the search and the fitted model store the rules, as in ``rule_import``: 'dense'
+                (``rules.RuleSimple``, a code per feature), 'sparse' (``rules.SparseRule``, only the conditions, at
+                most ``nAnts`` per rule) or 'auto' (default): sparse when ``nRules`` dense rules over the features
+                would take more than ``rules.DENSE_RULES_MAX_BYTES`` (``rules.resolve_rule_format``), so that
+                thousands of rules over thousands of features fit in memory. Both give the same fit and the same
+                predictions. With 'sparse' every candidate is scored on its own: the batched and device scoring
+                routes, which hold dense rule arrays, are not used.
         """
         rules.resolve_ds_mode(ds_mode)  # Reject unknown modes early; fit resolves the code.
+        rules.resolve_rule_format(rule_format, 0, 0)  # Reject unknown formats early; fit resolves 'auto'.
         rule_mixture.check_inference(inference, mixture_C, mixture_search, mixture_pruning, mixture_prune_threshold)
         self.n_gen = n_gen
         self.pop_size = pop_size
@@ -280,6 +299,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         fs.check_condition_options(ordinal_conditions, compound_terms)
         self.ordinal_conditions = ordinal_conditions
         self.compound_terms = compound_terms
+        self.rule_format = rule_format
         # Every constructor argument is kept under its own name, as
         # scikit-learn's get_params, clone and repr require. The attributes
         # below them are the derived state the rest of the library reads.
@@ -291,7 +311,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
 
         if precomputed_rules is not None:
             self.nRules = len(precomputed_rules.get_rules())
-            self.nAnts = len(precomputed_rules.get_rules()[0].antecedents)
+            self.nAnts = len(precomputed_rules.get_rules()[0])
             self.n_class = len(precomputed_rules)
             self.nclasses_ = len(precomputed_rules.consequent_names)
             self.classes_names = precomputed_rules.consequent_names
@@ -501,7 +521,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 self.n_linguist_variables = initial_rules.n_linguistic_variables()
                 self.domain = [fv.domain() for fv in initial_rules[0].antecedents]
                 self.nRules = len(initial_rules.get_rules())
-                self.nAnts = len(initial_rules.get_rules()[0].antecedents)
+                self.nAnts = len(initial_rules.get_rules()[0])
                 # Use linguistic variables from the initial rules (don't optimize memberships)
                 if self.lvs is None:
                     self.lvs = initial_rules[0].antecedents
@@ -521,14 +541,14 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                                     n_linguistic_variables=self.n_linguist_variables, fuzzy_type=self.fuzzy_type, domain=self.domain, thread_runner=self.thread_runner,
                                     alpha=self.alpha_, beta=self.beta_, ds_mode=ds_mode, categorical_mask=categorical_mask,
                                     allow_unknown=self.allow_unknown, backend_name=self.backend.name(), var_names=lvs_names,
-                                    pareto=pareto, batch_size=batch_size, **ordinal)
+                                    pareto=pareto, batch_size=batch_size, rule_format=self.rule_format, **ordinal)
             else:
                 # If Fuzzy variables are already precomputed.
                 problem = problem_class(X, y, nRules=self.nRules, nAnts=self.nAnts, n_classes=len(np.unique(y)),
                                     linguistic_variables=self.lvs, domain=self.domain, tolerance=self.tolerance, thread_runner=self.thread_runner,
                                     alpha=self.alpha_, beta=self.beta_, ds_mode=ds_mode,
                                     allow_unknown=self.allow_unknown, backend_name=self.backend.name(), var_names=lvs_names,
-                                    pareto=pareto, batch_size=batch_size, **ordinal)
+                                    pareto=pareto, batch_size=batch_size, rule_format=self.rule_format, **ordinal)
         else:
             self.fuzzy_type = candidate_rules.fuzzy_type()
             self.n_linguist_variables = candidate_rules.n_linguistic_variables()
@@ -711,6 +731,10 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 else:
                     rule_base.purge_rules(self.tolerance)
                 evaluation.add_full_evaluation()
+                # The weights of predict_proba, on the beliefs of the final rules (see ``_proba``).
+                rule_base.proba_weights = _proba.fit_belief_weights(
+                    _class_beliefs(rule_base.compute_association_degrees(np.asarray(X), finalization_truth),
+                                   rule_base.get_consequents(), self.nclasses_), y)
         finally:
             evaluation.precomputed_truth = None
         return rule_base, evaluation
@@ -730,8 +754,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             self.pareto_front_.append(dict(
                 fitness=float(1 - objectives[0]),
                 rules=len(survivors),
-                conditions=int(sum(np.count_nonzero(np.asarray(rule.antecedents) != -1)
-                                   for rule in survivors)),
+                conditions=int(sum(rules.rule_length(rule) for rule in survivors)),
                 rule_base=rule_base,
                 evaluation=evaluation,
                 partitions=rule_base.rule_bases[0].antecedents if searched_partitions else None))
@@ -863,7 +886,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         """
         self.rule_base = rule_base
         self.nRules = len(rule_base.get_rules())
-        self.nAnts = len(rule_base.get_rules()[0].antecedents)
+        self.nAnts = len(rule_base.get_rules()[0])
         self.nclasses_ = len(rule_base)
         
     
@@ -986,23 +1009,22 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             pass
         _check_no_missing(X)
 
-        rule_predict_proba = self.rule_base.compute_association_degrees(X)
-        rule_consequents = self.rule_base.get_consequents()
-
-        res = np.zeros((X.shape[0], self.nclasses_))
-        for jx in range(rule_predict_proba.shape[1]):
-            consequent = rule_consequents[jx]
-            res[:, consequent] = np.maximum(res[:, consequent], rule_predict_proba[:, jx]) 
-            
-        return res
+        return _class_beliefs(self.rule_base.compute_association_degrees(X), self.rule_base.get_consequents(),
+                              self.nclasses_)
     
 
     def predict_proba(self, X:np.array) -> np.array:
         """
         Returns the predicted class probabilities for each sample.
 
-        Samples where no rule fires get the class distribution of the training data
-        (``rule_base.class_priors``), or a uniform one for rule bases without it.
+        The class beliefs (``predict_membership_class``: the largest association degree of the rules of each
+        class) become ``softmax(share_weight * share + strength_weight * beliefs)``, where ``share`` is the
+        beliefs divided by their sum and the two weights are ``rule_base.proba_weights`` (see
+        :mod:`ex_fuzzy._proba`). ``fit`` fits them on the training data, and ``calibrate_proba`` refits
+        them on other data. The predicted class is the one with the largest belief either way. Rule bases
+        without weights (fitted before they existed) divide the beliefs by their sum, which gives 0 to every
+        class without a firing rule. Samples where no rule fires get the class distribution of
+        the training data (``rule_base.class_priors``), or a uniform one for rule bases without it.
 
         With ``inference='mixture'`` they are ``softmax(mixture_scores(X))``: the class probabilities of the
         fitted logistic model on data like its training data. They are not calibrated probabilities, and
@@ -1016,18 +1038,28 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         """
         if self.inference == 'mixture':
             return self._fitted_mixture().softmax(self._mixture_firing(X))
-        beliefs = self.predict_membership_class(X)
+        return _proba.belief_probabilities(self.predict_membership_class(X), self.rule_base.class_priors,
+                                           getattr(self.rule_base, 'proba_weights', None))
 
-        # Normalize beliefs to sum to 1; samples without rule activation get the base rates
-        row_sums = np.sum(beliefs, axis=1, keepdims=True)
-        zero_mask = row_sums == 0
-        row_sums[zero_mask] = 1  # Avoid division by zero
-        beliefs = beliefs / row_sums
-        if np.any(zero_mask):
-            priors = self.rule_base.class_priors
-            beliefs[zero_mask.flatten()] = 1.0 / beliefs.shape[1] if priors is None else priors
 
-        return beliefs
+    def calibrate_proba(self, X: np.array, y: np.array) -> 'BaseFuzzyRulesClassifier':
+        """
+        Refits the weights of ``predict_proba`` on ``(X, y)``, keeping the rules.
+
+        ``fit`` already fits them on the training data, which is normally enough; held-out data guards
+        against rules that look surer on the data they were fitted to. Refitting changes no prediction,
+        only how confident the probabilities are. The cost is one inference pass over ``X``.
+
+        Args:
+            X: np array samples x features.
+            y: label of each sample, among the classes the classifier was fitted with.
+
+        Returns:
+            the classifier.
+        """
+        X, indexes = self._label_indexes(X, y)
+        self.rule_base.proba_weights = _proba.fit_belief_weights(self.predict_membership_class(X), indexes)
+        return self
 
 
     def fit_mixture(self, X: np.array, y: np.array) -> 'BaseFuzzyRulesClassifier':
@@ -1052,6 +1084,13 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         if self.inference != 'mixture':
             raise ValueError("fit_mixture fits the weights of inference='mixture'; "
                              "set it first, e.g. set_params(inference='mixture').")
+        X, indexes = self._label_indexes(X, y)
+        self._fit_mixture_indexes(X, indexes)
+        return self
+
+
+    def _label_indexes(self, X, y) -> tuple:
+        """``X`` as an array and the consequent index of each label of ``y``, by the fitted ``classes_``."""
         try:
             X = X.values  # If X was a pandas dataframe
         except AttributeError:
@@ -1072,8 +1111,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             except KeyError:
                 unknown = sorted({str(label) for label in y.tolist() if label not in lookup})
                 raise ValueError(f'Labels {unknown} are not among the classes {list(classes)}.') from None
-        self._fit_mixture_indexes(np.asarray(X), np.asarray(indexes))
-        return self
+        return np.asarray(X), np.asarray(indexes)
 
 
     def _fit_mixture_indexes(self, X: np.ndarray, y: np.ndarray) -> None:
@@ -1258,6 +1296,9 @@ class FitRuleBase(Problem):
     Supports type 1 and iv fs (iv-type 2)
     """
 
+    #: 'dense' or 'sparse': how candidates are decoded (set by the constructor from its ``rule_format``).
+    rule_format = 'dense'
+
     def _init_optimize_vl(self, fuzzy_type: fs.FUZZY_SETS, n_linguist_variables: int, domain: list[(float, float)] = None, categorical_variables: list[int] = None, X=None,
                           ordinal_conditions=False, compound_terms=None):
         """
@@ -1361,7 +1402,8 @@ class FitRuleBase(Problem):
     def __init__(self, X: np.array, y: np.array, nRules: int, nAnts: int, n_classes: int, thread_runner: Optional[Any]=None,
                  linguistic_variables:list[fs.fuzzyVariable]=None, n_linguistic_variables:int=3, fuzzy_type=fs.FUZZY_SETS.t1, domain:list=None, categorical_mask: np.array=None,
                  tolerance:float=0.01, alpha:float=DEFAULT_COMPACTNESS_WEIGHT, beta:float=DEFAULT_COVERAGE_WEIGHT, ds_mode: int =0, allow_unknown:bool=False, backend_name:str='pymoo', var_names:list=None, pareto: bool = False,
-                 batch_size: Optional[int] = None, ordinal_conditions=False, compound_terms: Optional[dict] = None) -> None:
+                 batch_size: Optional[int] = None, ordinal_conditions=False, compound_terms: Optional[dict] = None,
+                 rule_format: str = 'auto') -> None:
         """
         Cosntructor method. Initializes the classifier with the number of antecedents, linguist variables and the kind of fuzzy set desired.
 
@@ -1394,6 +1436,10 @@ class FitRuleBase(Problem):
             compound_terms: mapping from a feature (name or index) to ``[(name, [terms])...]``: named conditions
                 whose membership is the bounded sum of the listed terms, coded after the terms and the ordinal
                 conditions (see ``BaseFuzzyRulesClassifier``).
+            rule_format: 'dense', 'sparse' or 'auto' (``rules.resolve_rule_format`` for ``nRules`` rules over the
+                features of ``X``), kept resolved in ``rule_format``. Sparse candidates are decoded into
+                ``rules.SparseRule`` objects and, in the array evaluation, into their conditions alone, so no
+                structure grows with rules x features. The scores are the same.
         """
         if var_names is not None:
             self.var_names = var_names
@@ -1411,6 +1457,7 @@ class FitRuleBase(Problem):
         self.classes_names = np.unique(y)
         self.nRules = nRules
         self.nAnts = nAnts
+        self.rule_format = rules.resolve_rule_format(rule_format, nRules, self.X.shape[1])
         self.nCons = 1  # This is fixed to MISO rules.
         self.ds_mode = rules.resolve_ds_mode(ds_mode)
         self.allow_unknown = allow_unknown
@@ -1590,6 +1637,16 @@ class FitRuleBase(Problem):
         for fuzzy_variable in range(self.X.shape[1]):
             linguistic_variables = []
             lv_FS = []
+
+            if (fuzzy_type == fs.FUZZY_SETS.t2 and self.categorical_boolean_mask is not None
+                    and self.categorical_boolean_mask[fuzzy_variable]):
+                # A categorical variable keeps its crisp partition, so its genes are skipped: the (n - 1) * 6 + 2
+                # the chromosome holds for it, which is what decoding them reads for n >= 2 categories. A single
+                # category (a constant column) has 2 genes, and decoding read 6, so every later variable was read
+                # from the wrong genes, up to the consequents (or past the chromosome's end).
+                aux_pointer += (self.n_lv_possible[fuzzy_variable] - 1) * 6 + 2
+                antecedents.append(self.categorical_variables[fuzzy_variable])
+                continue
 
             for lx in range(self.n_lv_possible[fuzzy_variable]):
                 parameter_pointer = third_pointer + aux_pointer
@@ -1820,7 +1877,7 @@ class FitRuleBase(Problem):
                 len(self.n_lv_possible) * 2 + sum(np.array(self.n_lv_possible)-1) * mf_size
 
 
-    def _decode_antecedents(self, x: np.array, fuzzy_type: fs.FUZZY_SETS) -> list:
+    def _decode_antecedents(self, x: np.array, fuzzy_type: fs.FUZZY_SETS, used: Optional[np.ndarray] = None) -> list:
         """
         Decodes the fuzzy variables a subject uses as antecedents.
 
@@ -1830,6 +1887,8 @@ class FitRuleBase(Problem):
         Args:
             x: integer gene of a rulebase.
             fuzzy_type: enum type, see fuzzy_sets.
+            used: optional boolean mask of the features whose optimized partitions are needed; the others are
+                None in the result. Each partition is normalized on its own, so the ones built are unchanged.
 
         Returns:
             list of fuzzy variables.
@@ -1841,7 +1900,9 @@ class FitRuleBase(Problem):
             # Normalize the membership functions to the data domain
             antecedents = []
             for fuzzy_variable, fv_raw in enumerate(antecedents_raw):
-                if self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
+                if used is not None and not used[fuzzy_variable]:
+                    antecedents.append(None)
+                elif self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
                     antecedents.append(fv_raw)
                 else:
                     # Extract raw parameters and normalize based on fuzzy type
@@ -1932,6 +1993,7 @@ class FitRuleBase(Problem):
             x = x.astype(int)
 
         max_terms = max(self.n_term_codes)
+        sparse = self.rule_format == 'sparse'
         for i0 in range(self.nRules):  # Reconstruct the rules
             first_pointer = i0 * self.nAnts
             chosen_ants = x[first_pointer:first_pointer + self.nAnts]
@@ -1940,12 +2002,23 @@ class FitRuleBase(Problem):
             # Shape: self.nAnts + self.n_lv_possible  + 1
             antecedent_parameters = x[second_pointer:second_pointer+self.nAnts]
 
-            init_rule_antecedents = np.zeros(
-                (self.X.shape[1],)) - 1  # -1 is dont care
-            for jx, ant in enumerate(chosen_ants):
-                antecedent_parameters[jx] = remap_term(antecedent_parameters[jx], self.n_term_codes[ant], max_terms)
+            if sparse:
+                # The same rule as the dense branch, without its feature-long array: slots are written left to
+                # right, so a feature chosen twice keeps its last slot, and -1 leaves it a don't-care.
+                conditions = {}
+                for jx, ant in enumerate(chosen_ants):
+                    conditions[int(ant)] = int(remap_term(antecedent_parameters[jx], self.n_term_codes[ant],
+                                                          max_terms))
+                conditions = {feature: code for feature, code in conditions.items() if code != -1}
+                has_conditions = bool(conditions)
+            else:
+                init_rule_antecedents = np.zeros(
+                    (self.X.shape[1],)) - 1  # -1 is dont care
+                for jx, ant in enumerate(chosen_ants):
+                    antecedent_parameters[jx] = remap_term(antecedent_parameters[jx], self.n_term_codes[ant], max_terms)
 
-                init_rule_antecedents[ant] = antecedent_parameters[jx]
+                    init_rule_antecedents[ant] = antecedent_parameters[jx]
+                has_conditions = np.any(init_rule_antecedents != -1)
 
             consequent_idx = x[fourth_pointer + aux_pointer]
 
@@ -1957,8 +2030,11 @@ class FitRuleBase(Problem):
             else:
                 rule_weight = 1.0
 
-            if consequent_idx != -1 and np.any(init_rule_antecedents != -1):
-                rs_instance = rules.RuleSimple(init_rule_antecedents, 0, None)
+            if consequent_idx != -1 and has_conditions:
+                if sparse:
+                    rs_instance = rules.SparseRule(conditions, 0, None, n_features=self.X.shape[1])
+                else:
+                    rs_instance = rules.RuleSimple(init_rule_antecedents, 0, None)
                 if self.ds_mode == 1 or self.ds_mode == 2:
                     rs_instance.weight = rule_weight
 
@@ -2038,10 +2114,11 @@ class FitRuleBase(Problem):
         Whether whole populations have an exact batched Type-1 objective.
 
         True for the unmodified built-in objective with ``ds_mode`` 0 or 1,
-        numeric labels, no external runner and no samples streamed in batches
-        (``batch_size``: these routes hold every sample's firing strengths),
-        with fixed or optimized partitions alike. The individual routes add
-        their own requirements.
+        numeric labels, no external runner, no samples streamed in batches
+        (``batch_size``: these routes hold every sample's firing strengths) and
+        dense rules (``rule_format``: these routes hold dense rule arrays), with
+        fixed or optimized partitions alike. The individual routes add their
+        own requirements.
         """
         if type(self) is not FitRuleBase or not self.array_evaluation or args or kwargs:
             return False
@@ -2050,6 +2127,7 @@ class FitRuleBase(Problem):
             return False
         standard_loss = getattr(self.fitness_func, '__func__', None) is FitRuleBase.fitness_func
         return (standard_loss and np.asarray(self.y).dtype.kind in 'biuf'
+                and self.rule_format != 'sparse'
                 and self.fuzzy_type == fs.FUZZY_SETS.t1
                 and self.ds_mode in (0, 1)
                 and not self._external_elementwise_runner
@@ -2462,15 +2540,23 @@ class FitRuleBase(Problem):
             x = np.array(list(x.values())).astype(int)
         except AttributeError:
             x = x.astype(int)
+        conditions = self._gathers_conditions()
         decoded = arrfit.decode_rule_arrays(
             x, self.nRules, self.nAnts, self.X.shape[1], self.n_classes,
-            term_counts, self.ds_mode, self._consequent_pointer(self.fuzzy_type))
+            term_counts, self.ds_mode, self._consequent_pointer(self.fuzzy_type),
+            sparse=conditions)
         if decoded is None:
             return None
         if self._streamed_summation is not None:
             return self._streamed_array_score(x, decoded)
         packed = None
-        if self.lvs is None:
+        if self.lvs is None and conditions:
+            # Only the features some rule uses: their partitions and memberships, the same values.
+            used = np.zeros(self.X.shape[1], dtype=bool)
+            used[decoded.antecedents.features[decoded.antecedents.features >= 0]] = True
+            antecedents = self._decode_antecedents(x, self.fuzzy_type, used)
+            truth = rules._used_antecedents_memberships(antecedents, self.X, used)
+        elif self.lvs is None:
             antecedents = self._decode_antecedents(x, self.fuzzy_type)
             tail = (2,) if self.fuzzy_type == fs.FUZZY_SETS.t2 else ()
             packed = rules.pack_membership_table_from_variables(
@@ -2488,6 +2574,17 @@ class FitRuleBase(Problem):
             self.fuzzy_type == fs.FUZZY_SETS.t2, self._label_domain(),
             getattr(self, '_firing_cache', None), packed,
             max_conditions=self._max_conditions, pareto=self.pareto)
+
+    #: The array evaluation gathers each rule's conditions only (``rules._ConditionRows``), instead of a code per
+    #: feature, when the rules are sparse or the features outnumber the antecedent slots of a rule (``nAnts``)
+    #: more than this many times. Both give the same scores bit for bit; the dense gather is quicker on narrow
+    #: data, the conditions on wide data, where the dense one multiplies a don't-care per feature (measured with
+    #: 30 rules of 4 slots: even at 6 features, the conditions 1.2 to 2.8 times quicker at 8 to 24).
+    condition_gather_ratio = 1.5
+
+    def _gathers_conditions(self) -> bool:
+        """Whether the array evaluation decodes candidates into their conditions (see ``condition_gather_ratio``)."""
+        return self.rule_format == 'sparse' or self.X.shape[1] > self.condition_gather_ratio * self.nAnts
 
     def _check_batch_size(self, batch_size) -> None:
         """Validate ``batch_size`` and measure the summation order streaming reproduces."""

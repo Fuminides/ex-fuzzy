@@ -18,11 +18,16 @@ from typing import Optional
 
 from . import rules
 from ._fitness import (_ClassMaskCache, _FiringCache, _LabelDomain, _as_score, _association,
-                       _class_counts, _class_counts_encoded, _dominance, _macro_f1,
+                       _class_counts, _class_counts_encoded, _decoded_conditions, _dominance, _macro_f1,
                        _majority_class, _penalized_objective, remap_terms)
 
 class _DecodedCandidate:
-    """Effective phenotype of one chromosome, in class-major rule order."""
+    """
+    Effective phenotype of one chromosome, in class-major rule order.
+
+    ``antecedents`` is a dense ``(rules, features)`` matrix of condition codes, or ``rules._ConditionRows`` when
+    the rules are decoded sparse.
+    """
 
     __slots__ = ('antecedents', 'consequents', 'weights')
 
@@ -35,9 +40,12 @@ class _DecodedCandidate:
 
 def decode_rule_arrays(x: np.ndarray, n_rules: int, n_ants: int, n_features: int,
                        n_classes: int, term_counts: np.ndarray, ds_mode: int,
-                       fourth_pointer: int) -> Optional[_DecodedCandidate]:
+                       fourth_pointer: int, sparse: bool = False) -> Optional[_DecodedCandidate]:
     """
     Decode the rule slices of a chromosome exactly as ``_construct_ruleBase``.
+
+    With ``sparse`` the antecedents are ``rules._ConditionRows``, which hold each rule's conditions only, so no
+    array grows with rules x features; the rules, their order and the scores are the same.
 
     Returns None when a consequent leaves the decoder's valid range, so the
     object decoder runs and raises its own assertion.
@@ -54,8 +62,11 @@ def decode_rule_arrays(x: np.ndarray, n_rules: int, n_ants: int, n_features: int
     else:
         raw_weights = None
 
-    effective = np.full((n_rules, n_features), -1, dtype=np.int64)
     clipped = remap_terms(terms, term_counts[features], int(term_counts.max()))
+    if sparse:
+        return _decode_condition_rows(features, clipped, consequents, raw_weights, n_features, n_classes,
+                                      ds_mode)
+    effective = np.full((n_rules, n_features), -1, dtype=np.int64)
     # The reference writes slots left to right, so a feature selected twice in
     # one rule keeps its last slot.  Advanced assignment has the same rule.
     rows = np.repeat(np.arange(n_rules), n_ants)
@@ -87,6 +98,52 @@ def decode_rule_arrays(x: np.ndarray, n_rules: int, n_ants: int, n_features: int
                              np.asarray(kept_weights, dtype=float))
 
 
+def _decode_condition_rows(features: np.ndarray, codes: np.ndarray, consequents: np.ndarray,
+                           raw_weights: Optional[np.ndarray], n_features: int, n_classes: int,
+                           ds_mode: int) -> Optional[_DecodedCandidate]:
+    """
+    The sparse branch of :func:`decode_rule_arrays`: the same rules, as ``rules._ConditionRows``.
+
+    The dense decoder writes the slots of a rule left to right, so a feature chosen twice keeps its last slot,
+    and a slot whose term is -1 leaves (or makes) its feature a don't-care. Sorting the slots of each rule by
+    feature, stably, and keeping the last slot of every feature reproduces that; the slots with -1 are then
+    dropped. Returns None for terms below -1, which only genes outside the bounds give.
+    """
+    if np.any(codes < -1):
+        return None
+    order = np.argsort(features, axis=1, kind='stable')
+    features = np.take_along_axis(features, order, axis=1)
+    codes = np.take_along_axis(codes, order, axis=1)
+    kept = codes != -1
+    kept[:, :-1] &= features[:, :-1] != features[:, 1:]
+    # Kept slots first, in feature order; -1 in both arrays after them.
+    packing = np.argsort(~kept, axis=1, kind='stable')
+    kept = np.take_along_axis(kept, packing, axis=1)
+    features = np.where(kept, np.take_along_axis(features, packing, axis=1), -1).astype(np.int64)
+    codes = np.where(kept, np.take_along_axis(codes, packing, axis=1), -1).astype(np.int64)
+    width = max(int(kept.sum(axis=1).max(initial=0)), 1)
+    rows = rules._ConditionRows(np.ascontiguousarray(features[:, :width]),
+                                np.ascontiguousarray(codes[:, :width]), n_features)
+    active = (consequents != -1) & kept.any(axis=1)
+
+    keys = rows.row_keys()
+    selected, kept_consequents, kept_weights = [], [], []
+    for klass in range(n_classes):
+        seen = {}
+        for source in np.flatnonzero(active & (consequents == klass)):
+            # The same equivalence classes as the dense rows: a rule is its conditions.
+            weight = float(raw_weights[source]) if ds_mode == 2 else 1.0
+            if seen.setdefault(keys[source], source) != source:
+                continue
+            selected.append(source)
+            kept_consequents.append(klass)
+            kept_weights.append(weight)
+    if not selected:
+        return _DecodedCandidate(rows[np.empty(0, dtype=np.intp)], np.empty(0, dtype=int), np.empty(0))
+    return _DecodedCandidate(rows[np.asarray(selected)], np.asarray(kept_consequents, dtype=int),
+                             np.asarray(kept_weights, dtype=float))
+
+
 def firing_strengths(antecedents: np.ndarray, truth, n_samples: int, interval: bool,
                      cache: Optional[_FiringCache] = None,
                      packed: Optional[tuple] = None) -> Optional[np.ndarray]:
@@ -102,10 +159,12 @@ def firing_strengths(antecedents: np.ndarray, truth, n_samples: int, interval: b
     which other rules share its gather, so cached and freshly computed columns
     are identical values.
     """
-    n_rules, n_features = antecedents.shape
     tail = (2,) if interval else ()
     if cache is not None:
         return _cached_firing(antecedents, truth, n_samples, tail, cache, packed)
+    if isinstance(antecedents, rules._ConditionRows):
+        return rules._gather_firing_from_arrays(antecedents, truth, n_samples, tail, packed)
+    n_rules, n_features = antecedents.shape
     gathered = rules._gather_firing_from_arrays(antecedents, truth, n_samples, tail,
                                                 packed)
     if gathered is not None or interval or truth is None:
@@ -140,7 +199,10 @@ def _cached_firing(antecedents: np.ndarray, truth, n_samples: int, tail: tuple,
                    cache: _FiringCache,
                    packed: Optional[tuple] = None) -> Optional[np.ndarray]:
     """Assemble firing columns, gathering only the rules the cache is missing."""
-    keys = [row.tobytes() for row in antecedents]
+    if isinstance(antecedents, rules._ConditionRows):
+        keys = antecedents.row_keys()
+    else:
+        keys = [row.tobytes() for row in antecedents]
     columns = [cache.get(key) for key in keys]
     missing = [index for index, column in enumerate(columns) if column is None]
     if missing:
@@ -216,6 +278,6 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     counts = (_class_counts(y, prediction, n_classes) if labels is None
               else _class_counts_encoded(prediction, labels))
     covered = np.count_nonzero(np.bincount(consequents, minlength=n_classes))
-    conditions = np.count_nonzero(decoded.antecedents[keep] != -1)
+    conditions = _decoded_conditions(decoded.antecedents[keep])
     return _as_score(_penalized_objective(_macro_f1(*counts), covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))

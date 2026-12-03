@@ -205,7 +205,18 @@ def test_default_fits_equal_the_recorded_release_fits():
     current = _golden_run()
     assert sorted(current) == sorted(recorded)
     for key in recorded:
-        assert current[key] == recorded[key], key
+        if isinstance(recorded[key], dict) and 'prediction_values' in recorded[key]:
+            # Float predictions: bit-equal on the BLAS they were recorded with, equal to rounding elsewhere.
+            now, then = dict(current[key]), dict(recorded[key])
+            values_now = np.array([float.fromhex(value) for value in now.pop('prediction_values')])
+            values_then = np.array([float.fromhex(value) for value in then.pop('prediction_values')])
+            np.testing.assert_allclose(values_now, values_then, rtol=1e-12, atol=0.0, err_msg=key)
+            if now['predictions'] != then['predictions']:
+                assert not np.array_equal(values_now, values_then), key
+                now.pop('predictions'), then.pop('predictions')
+            assert now == then, key
+        else:
+            assert current[key] == recorded[key], key
 
 
 def test_default_encoding_has_the_release_bounds_and_codes(iris):

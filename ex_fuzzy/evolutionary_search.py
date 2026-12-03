@@ -112,8 +112,7 @@ class ExploreRuleBases(Problem):
         self.max_bounds = np.max(self.X, axis=0)
 
         nTotalRules = len(self.candidate_rules.get_rules())
-        longest = max((int(np.sum(np.asarray(rule.antecedents) != -1))
-                       for rule in self.candidate_rules.get_rules()), default=1)
+        longest = max((rules.rule_length(rule) for rule in self.candidate_rules.get_rules()), default=1)
         self._max_conditions = self.nRules * max(longest, 1)
         # Each gene position selects one rule from the candidate pool
         vars = {ix: Integer(bounds=[0, nTotalRules - 1]) for ix in range(self.nRules)}
