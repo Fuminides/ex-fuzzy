@@ -1,7 +1,5 @@
 # KEEL benchmark results
 
-Generated 2026-09-13T20:31:33.539009+00:00 from `benchmarks/results/keel/`. 67 datasets have a result for every method and are the ones the figure compares. See [the methodology](KEEL.md) for the protocol.
-
 ## Summary
 
 | Method | Mean accuracy | Mean rank | Best on | Median rules | Median conditions | Median fit (s) |
@@ -168,3 +166,5 @@ Mean rule count over the folds: Ex-Fuzzy rules, FERL and decision-tree leaves, a
 ## Not compared
 
 - `census`: missing at least one method.
+
+Protocol and method configurations: [keel_protocol.md](keel_protocol.md).

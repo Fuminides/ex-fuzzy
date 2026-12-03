@@ -55,7 +55,7 @@ EXFUZZY_METHODS = frozenset(method for method in METHODS if method.startswith('e
 RULELESS_METHODS = frozenset({'sklearn-logreg'})
 
 #: FuzzyRulesClassifier configuration, chosen on the 20 development datasets of
-#: the KEEL study (see docs/performance/KEEL.md) and shared by both rule modes.
+#: the KEEL study (see docs/performance/keel_protocol.md) and shared by both rule modes.
 #: Both modes are always reported; additive is the library default.
 FRC_CONFIG = dict(max_features=8, n_linguistic_variables='auto', nAnts=3, nRules=None,
                   feature_selection='per_class')
