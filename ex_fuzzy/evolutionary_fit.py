@@ -278,8 +278,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 most ``nAnts`` per rule) or 'auto' (default): sparse when ``nRules`` dense rules over the features
                 would take more than ``rules.DENSE_RULES_MAX_BYTES`` (``rules.resolve_rule_format``), so that
                 thousands of rules over thousands of features fit in memory. Both give the same fit and the same
-                predictions. With 'sparse' every candidate is scored on its own: the batched and device scoring
-                routes, which hold dense rule arrays, are not used.
+                predictions. With 'sparse' the CPU route that scores fixed-partition populations in batches, which
+                holds dense rule arrays, is not used; the EvoX device route is, as it holds conditions only.
         """
         rules.resolve_ds_mode(ds_mode)  # Reject unknown modes early; fit resolves the code.
         rules.resolve_rule_format(rule_format, 0, 0)  # Reject unknown formats early; fit resolves 'auto'.
@@ -2119,11 +2119,12 @@ class FitRuleBase(Problem):
         Whether whole populations have an exact batched Type-1 objective.
 
         True for the unmodified built-in objective with ``ds_mode`` 0 or 1,
-        numeric labels, no external runner, no samples streamed in batches
-        (``batch_size``: these routes hold every sample's firing strengths) and
-        dense rules (``rule_format``: these routes hold dense rule arrays), with
-        fixed or optimized partitions alike. The individual routes add their
-        own requirements.
+        numeric labels, no external runner and no samples streamed in batches
+        (``batch_size``: these routes hold every sample's firing strengths),
+        with fixed or optimized partitions alike. The individual routes add
+        their own requirements: the CPU batched route needs dense rules (it
+        decodes ``(candidates, rules, features)`` arrays), while the device
+        route holds each rule's conditions and serves sparse rules too.
         """
         if type(self) is not FitRuleBase or not self.array_evaluation or args or kwargs:
             return False
@@ -2132,7 +2133,6 @@ class FitRuleBase(Problem):
             return False
         standard_loss = getattr(self.fitness_func, '__func__', None) is FitRuleBase.fitness_func
         return (standard_loss and np.asarray(self.y).dtype.kind in 'biuf'
-                and self.rule_format != 'sparse'
                 and self.fuzzy_type == fs.FUZZY_SETS.t1
                 and self.ds_mode in (0, 1)
                 and not self._external_elementwise_runner
@@ -2141,8 +2141,8 @@ class FitRuleBase(Problem):
 
 
     def _can_batch_population(self, *args, **kwargs) -> bool:
-        """Whether this fit context can use the private C01 evaluator."""
-        return (self.lvs is not None and hasattr(self, '_fitness_cache')
+        """Whether this fit context can use the private C01 evaluator (fixed partitions, dense rules)."""
+        return (self.lvs is not None and hasattr(self, '_fitness_cache') and self.rule_format != 'sparse'
                 and self._standard_population_objective(*args, **kwargs))
 
 

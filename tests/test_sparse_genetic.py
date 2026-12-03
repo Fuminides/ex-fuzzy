@@ -239,7 +239,8 @@ def test_rule_format_is_validated_resolved_and_kept_by_old_pickles(data, monkeyp
     monkeypatch.setattr(rl, 'DENSE_RULES_MAX_BYTES', rl.dense_rules_nbytes(12, X.shape[1]) - 1)
     problem = _problem(X, y, 'auto')
     assert problem.rule_format == 'sparse' and problem._gathers_conditions()
-    assert not problem._standard_population_objective()  # no batched or device route holds dense rules
+    # The CPU batched route holds dense rule arrays; the device route holds conditions and serves sparse rules.
+    assert problem._standard_population_objective() and not problem._can_batch_population()
     model = evf.BaseFuzzyRulesClassifier(nRules=12, nAnts=3, n_gen=2, pop_size=8, random_state=0).fit(X, y)
     assert model.rule_base.rule_format == 'sparse'
     old = evf.BaseFuzzyRulesClassifier()
