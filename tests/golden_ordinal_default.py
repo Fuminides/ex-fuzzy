@@ -2,6 +2,11 @@
 
 ``python tests/golden_ordinal_default.py <out.json>`` records them with whatever ``ex_fuzzy`` is on the path (the
 fixture in ``tests/data`` was recorded on commit 10d811b, before ordinal conditions existed).
+
+The regression entries also hold their predictions as numbers (``prediction_values``, hexadecimal floats, from an
+x86-64 run whose digests equal the recorded ones). A regression prediction is a matrix product, whose last bit
+depends on the BLAS of the machine, so off x86-64 its digest differs while the fit is the same; the test then
+compares the values instead.
 """
 import hashlib
 import json
@@ -54,7 +59,8 @@ def record() -> dict:
         reg = efr.BaseFuzzyRulesRegressor(nRules=10, nAnts=3, n_linguistic_variables=4, **options)
         reg.fit(Xr, yr, n_gen=12, pop_size=24, random_state=5)
         out[name] = dict(rules=reg.print_rules(True), gene=reg.best_chromosome_.tolist(),
-                         predictions=_digest(reg.predict(Xr)), performance=repr(float(reg.performance_)))
+                         predictions=_digest(reg.predict(Xr)), performance=repr(float(reg.performance_)),
+                         prediction_values=[float(value).hex() for value in reg.predict(Xr)])
     return out
 
 

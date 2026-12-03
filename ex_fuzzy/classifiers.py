@@ -34,6 +34,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.utils.validation import check_is_fitted
 
+from . import _proba
 from . import fuzzy_sets as fs
 from . import evolutionary_fit as evf
 from . import rule_mining as rm
@@ -262,6 +263,9 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             Number of selected rules.
         majority_class_ (int):
             Index of the class predicted when no rule fires.
+        proba_weights_ (tuple of float):
+            ``(share_weight, strength_weight)`` of ``predict_proba``, fitted on the training data (see
+            ``calibrate_proba``).
     """
 
     def __init__(self, nRules: int = None, nAnts: int = 3, fuzzy_type: fs.FUZZY_SETS = fs.FUZZY_SETS.t1,
@@ -443,6 +447,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         self.n_rules_ = int(len(self._rules['consequent']))
         self.class_prior_ = counts / counts.sum()
         self.rule_base_ = self._build_rule_base()
+        self.proba_weights_ = _proba.fit_belief_weights(self._scores(X), y_index)
         if self.verbose:
             print(f"FuzzyRulesClassifier: {len(self.selected_features_)} features, "
                   f"{len(candidates['consequent'])} candidates, {len(pool['consequent'])} prescreened, "
@@ -523,14 +528,41 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
 
     def predict_proba(self, X) -> np.ndarray:
         """
-        Class probabilities from normalized rule scores.
+        Class probabilities from the class scores of the rules,
+        ``softmax(share_weight * share + strength_weight * scores)`` where ``share`` is the scores divided
+        by their sum, with the ``proba_weights_`` that ``fit`` fits on the training data (see
+        :mod:`ex_fuzzy._proba`). The predicted class is the one with the largest score either way.
 
-        Samples that fire no rule receive the training class distribution.
+        Samples that fire no rule receive the training class distribution. A model fitted before the
+        temperature existed divides the scores by their sum instead.
         """
-        scores = self._scores(X)
-        totals = scores.sum(1, keepdims=True)
-        return np.divide(scores, totals, out=np.tile(self.class_prior_, (len(scores), 1)),
-                         where=totals > 0)
+        return _proba.belief_probabilities(self._scores(X), self.class_prior_,
+                                           getattr(self, 'proba_weights_', None))
+
+    def calibrate_proba(self, X, y) -> 'FuzzyRulesClassifier':
+        """
+        Refits the weights of ``predict_proba`` on ``(X, y)``, keeping the rules.
+
+        ``fit`` fits them on the training data, which is normally enough; held-out data guards against
+        rules that look surer on the data they were fitted to. No prediction changes, only how confident
+        the probabilities are.
+
+        Args:
+            X (array-like of shape (n_samples, n_features)): features.
+            y (array-like of shape (n_samples,)): labels, among ``classes_``.
+
+        Returns:
+            FuzzyRulesClassifier: the estimator.
+        """
+        y = np.ravel(np.asarray(y))
+        lookup = {label: index for index, label in enumerate(self.classes_.tolist())}
+        try:
+            y_index = np.fromiter((lookup[label] for label in y.tolist()), dtype=int, count=len(y))
+        except KeyError:
+            unknown = sorted({str(label) for label in y.tolist() if label not in lookup})
+            raise ValueError(f'Labels {unknown} are not among the classes {list(self.classes_)}.') from None
+        self.proba_weights_ = _proba.fit_belief_weights(self._scores(X), y_index)
+        return self
 
     def print_rules(self, return_rules: bool = False):
         """Print the selected rules, one block per class."""

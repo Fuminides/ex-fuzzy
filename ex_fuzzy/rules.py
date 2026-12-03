@@ -19,7 +19,10 @@ It also includes support for rule modifiers (e.g., "very", "somewhat") and domin
 for rule quality assessment.
 """
 import abc
+import bisect
 from collections import namedtuple
+from collections.abc import Mapping
+import itertools
 import numbers
 import copy
 import warnings
@@ -63,6 +66,65 @@ def resolve_ds_mode(ds_mode) -> int:
     return int(ds_mode)
 
 
+#: How a rule stores its antecedents. ``'dense'`` (:class:`RuleSimple`) keeps one code per input feature,
+#: -1 for the features the rule does not use; ``'sparse'`` (:class:`SparseRule`) keeps only the
+#: ``(feature, code)`` pairs it uses. Both predict the same. ``'auto'`` picks sparse when the dense rules would
+#: take more than :data:`DENSE_RULES_MAX_BYTES` (see :func:`resolve_rule_format`).
+RULE_FORMATS = ('auto', 'dense', 'sparse')
+
+#: With ``rule_format='auto'``, rules are stored sparse when their dense form would take more than this many
+#: bytes (:func:`dense_rules_nbytes`). Read at each call, so assigning ``rules.DENSE_RULES_MAX_BYTES`` changes
+#: it. The default, 16 MiB, is about two million rule x feature slots (e.g. 1,000 rules over 2,000 features),
+#: the size above which the benchmark harness stopped importing tree models. A genetic rule base (150 rules
+#: over 100 features: 0.13 MB) stays far below it, so native models keep the dense form. Above it the dense
+#: form costs about twice its slots, since an additive import also keeps the dense identity of every rule
+#: (``rule_keys_``): 4,127 rules over 2,000 features retained 131 MB dense and 5 MB sparse.
+DENSE_RULES_MAX_BYTES = 16 * 2 ** 20
+
+#: Inference evaluates the memberships and firing strengths of a rule base in blocks of samples whose
+#: memberships and firing take about this many bytes (one block when they fit). Every sample is computed
+#: alone, so the blocks change memory, not results.
+FIRING_BLOCK_BYTES = 64 * 2 ** 20
+
+# Largest gathered-membership scratch of the vectorised sparse firing, per block of samples.
+_GATHER_BLOCK_BYTES = 16 * 2 ** 20
+
+
+def _block_bounds(n_samples: int, rows: int) -> list:
+    """``(start, stop)`` of consecutive blocks of about ``rows`` samples. No block holds a single sample unless
+    there is only one: general Type-2 memberships of a single sample lose their sample axis."""
+    bounds = list(range(0, n_samples, max(int(rows), 2))) + [n_samples]
+    if len(bounds) > 2 and bounds[-1] - bounds[-2] == 1:
+        del bounds[-2]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+def dense_rules_nbytes(n_rules: int, n_features: int) -> int:
+    """
+    Memory that ``n_rules`` dense rules over ``n_features`` features take for their antecedents: one Python list
+    per rule, with an 8-byte slot per feature and a 56-byte header. The codes are small integers that Python
+    shares, so they add nothing.
+    """
+    return int(n_rules) * (56 + 8 * int(n_features))
+
+
+def resolve_rule_format(rule_format: str, n_rules: int, n_features: int) -> str:
+    """
+    The rule format to use, ``'dense'`` or ``'sparse'``, for ``n_rules`` rules over ``n_features`` features.
+
+    ``'dense'`` and ``'sparse'`` are returned as they are. ``'auto'`` is ``'sparse'`` when
+    :func:`dense_rules_nbytes` exceeds :data:`DENSE_RULES_MAX_BYTES`, and ``'dense'`` otherwise.
+
+    Raises:
+        ValueError: for a format not in :data:`RULE_FORMATS`.
+    """
+    if rule_format not in RULE_FORMATS:
+        raise ValueError(f'Unknown rule_format {rule_format!r}; use one of {list(RULE_FORMATS)}.')
+    if rule_format != 'auto':
+        return rule_format
+    return 'sparse' if dense_rules_nbytes(n_rules, n_features) > DENSE_RULES_MAX_BYTES else 'dense'
+
+
 ExplainedPrediction = namedtuple('ExplainedPrediction',
                                  ['prediction', 'winning_rule', 'association_degree', 'confidence_interval'])
 ExplainedPrediction.__doc__ = """The result of explainable_predict, one entry per sample.
@@ -93,6 +155,8 @@ def _gather_rule_firing(rule_bases: list, X: np.ndarray, truth) -> Optional[np.n
     all_rules = [rule for base in rule_bases for rule in base.rules]
     if not all_rules or any(getattr(rule, 'modifiers', None) is not None for rule in all_rules):
         return None
+    if any(isinstance(rule, SparseRule) for rule in all_rules):
+        return None  # The gather needs the dense matrix; sparse rules have their own vectorised firing.
     features = len(truth)
     if not features or any(len(rule.antecedents) != features for rule in all_rules):
         return None
@@ -189,6 +253,8 @@ def _gather_firing_from_arrays(antecedents: np.ndarray, truth, n_samples: int,
     over the full feature axis, so don't-cares contribute an explicit one and
     completely disabled rules stay zero.  Returns None for unsupported inputs.
     """
+    if isinstance(antecedents, _ConditionRows):
+        return _gather_firing_from_conditions(antecedents, truth, n_samples, tail, packed)
     if antecedents.dtype.kind not in 'biu' or antecedents.ndim != 2:
         return None
     n_rules, features = antecedents.shape
@@ -264,6 +330,124 @@ def _gather_from_packed(antecedents: np.ndarray, packed: tuple, n_samples: int,
     return result
 
 
+class _ConditionRows:
+    """
+    Decoded rules held as their conditions only: the sparse counterpart of the dense ``(n_rules, n_features)``
+    antecedent matrix of the genetic search's array evaluation (``rule_format='sparse'``).
+
+    ``features`` and ``codes`` have shape ``(n_rules, width)``. Each row lists the features of its rule in
+    increasing order with their condition codes, followed by -1 in both arrays where the rule has fewer than
+    ``width`` conditions, so a rule has exactly one row whatever order its genes came in. Indexing selects rules,
+    as it does on the dense matrix.
+    """
+
+    __slots__ = ('features', 'codes', 'n_features')
+
+    def __init__(self, features: np.ndarray, codes: np.ndarray, n_features: int) -> None:
+        self.features = features
+        self.codes = codes
+        self.n_features = int(n_features)
+
+    def __len__(self) -> int:
+        return len(self.features)
+
+    def __getitem__(self, index) -> '_ConditionRows':
+        return _ConditionRows(self.features[index], self.codes[index], self.n_features)
+
+    def n_conditions(self) -> int:
+        """The number of conditions of all the rules."""
+        return int(np.count_nonzero(self.features >= 0))
+
+    def row_keys(self) -> list:
+        """One bytes key per rule, equal for two rules exactly when they have the same conditions."""
+        pairs = np.ascontiguousarray(np.concatenate((self.features, self.codes), axis=1), dtype=np.int64)
+        return [b'c' + row.tobytes() for row in pairs]
+
+
+#: Largest gathered-membership scratch of :func:`_gather_firing_from_conditions` at a time.
+_CONDITION_GATHER_BYTES = 4 * 2 ** 20
+
+
+def _gather_firing_from_conditions(rows: _ConditionRows, truth, n_samples: int, tail: tuple,
+                                   packed: Optional[tuple]) -> Optional[np.ndarray]:
+    """
+    :func:`_gather_firing_from_arrays` for rules given as :class:`_ConditionRows`, with the same values bit for bit.
+
+    Each rule's memberships are gathered for its conditions only, in increasing feature order, with ones for the
+    padding at the end of its row, and multiplied left to right: the product the dense gather computes with ones
+    for the don't-cares. Time and memory grow with the conditions, not with rules x features. A rule without
+    conditions fires 0. Without a packed table the memberships of the used features alone are packed, a block
+    of samples at a time. Returns None for unsupported inputs, as the dense gather does.
+    """
+    features, codes = rows.features, rows.codes
+    if features.dtype.kind not in 'biu' or codes.dtype.kind not in 'biu' or features.ndim != 2:
+        return None
+    n_rules, width = features.shape
+    if not n_rules or not width or not rows.n_features:
+        return None
+    valid = features >= 0
+    tail_size = int(np.prod(tail, dtype=int))
+    if packed is not None:
+        table, offsets, lengths = packed
+        if len(lengths) != rows.n_features:
+            return None
+        safe = np.where(valid, features, 0)
+        if np.any(valid & ((codes < 0) | (codes >= lengths[safe]))):
+            return None
+        indexes = np.where(valid, offsets[safe] + codes, table.shape[1] - 1)
+        tables = [(0, n_samples, table)]
+    else:
+        if truth is None or len(truth) != rows.n_features:
+            return None
+        used = np.unique(features[valid])
+        terms, starts = [], np.zeros(rows.n_features, dtype=np.intp)
+        widths = np.zeros(rows.n_features, dtype=np.intp)
+        for feature in used.tolist():
+            values = truth[feature]
+            if not isinstance(values, (list, tuple, np.ndarray)):
+                return None
+            starts[feature], widths[feature] = len(terms), len(values)
+            for term in values:
+                if (not isinstance(term, np.ndarray) or term.shape != (n_samples,) + tail
+                        or term.dtype.kind not in 'biuf'):
+                    return None
+                terms.append(term)
+        safe = np.where(valid, features, 0)
+        if not terms or np.any(valid & ((codes < 0) | (codes >= widths[safe]))):
+            return None
+        indexes = np.where(valid, starts[safe] + codes, len(terms))
+        sample_rows = max(1, min(n_samples, _CONDITION_GATHER_BYTES // (8 * tail_size * (len(terms) + 1))))
+
+        def blocks():
+            for start in range(0, n_samples, sample_rows):
+                stop = min(start + sample_rows, n_samples)
+                block = np.empty((stop - start, len(terms) + 1) + tail)
+                for index, values in enumerate(terms):
+                    block[:, index] = values[start:stop]
+                block[:, -1] = 1.
+                yield start, stop, block
+        tables = blocks()
+    result = np.empty((n_samples, n_rules) + tail)
+    for start, stop, block in tables:
+        rule_rows = max(1, min(n_rules, _CONDITION_GATHER_BYTES // (8 * tail_size * width * max(stop - start, 1))))
+        for first in range(0, n_rules, rule_rows):
+            last = min(first + rule_rows, n_rules)
+            # axis=2 is the condition axis for both tails: the reduction runs left to right, as over the features.
+            result[start:stop, first:last] = np.prod(np.take(block, indexes[first:last], axis=1), axis=2)
+    result[:, ~valid.any(axis=1)] = 0.
+    return result
+
+
+def rule_length(rule) -> int:
+    """
+    The number of conditions of ``rule``: its antecedent codes other than -1, in either rule format. A sparse rule
+    gives the count of its stored conditions without building the dense antecedents.
+    """
+    if isinstance(rule, SparseRule):
+        return len(rule._sparse.features)
+    return int(np.count_nonzero(np.asarray(rule.antecedents) != -1))
+
+
 def compute_antecedents_memberships(antecedents: list[fs.fuzzyVariable], x: np.array) -> list[dict]:
     """
     Compute membership degrees for input values across all fuzzy variables.
@@ -303,7 +487,148 @@ def compute_antecedents_memberships(antecedents: list[fs.fuzzyVariable], x: np.a
 
     return cache_antecedent_memberships
 
-        
+
+def _used_antecedents_memberships(antecedents: list, x, used: np.ndarray) -> list:
+    """
+    The memberships of :func:`compute_antecedents_memberships` for the features in the boolean mask ``used``,
+    and an empty tuple (no terms) for every other feature, which no rule reads.
+    """
+    if hasattr(x, 'values'):
+        x = x.values
+    x = np.asarray(x)
+    return [antecedent.compute_memberships(x[:, ix]) if used[ix] else ()
+            for ix, antecedent in enumerate(antecedents)]
+
+
+def _rule_items(rule) -> tuple:
+    """``(features, codes)`` of the conditions inference evaluates: the antecedents with a code >= 0."""
+    if isinstance(rule, SparseRule):
+        return rule.used_antecedents()
+    antecedents = rule.antecedents
+    features = [ix for ix, code in enumerate(antecedents) if code >= 0]
+    return features, [antecedents[ix] for ix in features]
+
+
+def rule_condition_arrays(rules: list) -> tuple:
+    """
+    The conditions of ``rules`` as compressed sparse rows: ``(indptr, features, codes)``.
+
+    The conditions of rule ``i`` are ``features[indptr[i]:indptr[i + 1]]`` (increasing) with the condition codes
+    ``codes[indptr[i]:indptr[i + 1]]``: the codes >= 0, as inference evaluates them (-1, a feature the rule does
+    not use, is left out). Sparse rules give their stored conditions, so this costs the number of conditions,
+    not rules x features.
+
+    Args:
+        rules: the rules, in any format (e.g. ``master_rule_base.get_rules()``).
+
+    Returns:
+        three integer arrays.
+    """
+    lengths = np.zeros(len(rules) + 1, dtype=np.intp)
+    features, codes = [], []
+    for index, rule in enumerate(rules):
+        rule_features, rule_codes = _rule_items(rule)
+        lengths[index + 1] = len(rule_features)
+        features.append(rule_features)
+        codes.append(rule_codes)
+    indptr = np.cumsum(lengths)
+    total = int(indptr[-1])
+    return (indptr, np.fromiter(itertools.chain.from_iterable(features), dtype=np.intp, count=total),
+            np.fromiter(itertools.chain.from_iterable(codes), dtype=np.intp, count=total))
+
+
+def _used_feature_mask(rules: list, n_features: int) -> np.ndarray:
+    """Boolean mask of the features that some rule evaluates (a condition code >= 0)."""
+    used = np.zeros(n_features, dtype=bool)
+    sparse = []
+    for rule in rules:
+        if isinstance(rule, SparseRule):
+            sparse.append(rule.used_antecedents()[0])
+            continue
+        for ix, code in enumerate(rule.antecedents):
+            if code >= 0:
+                used[ix] = True
+    if sparse:
+        used[np.fromiter(itertools.chain.from_iterable(sparse), dtype=np.intp)] = True
+    return used
+
+
+def rule_format_of(rules: list) -> str:
+    """``'sparse'`` if every rule is a :class:`SparseRule`, ``'dense'`` if none is (or there are no rules), and
+    ``'mixed'`` otherwise."""
+    sparse = [isinstance(rule, SparseRule) for rule in rules]
+    if sparse and all(sparse):
+        return 'sparse'
+    return 'mixed' if any(sparse) else 'dense'
+
+
+def _sparse_rule_plan(rules: list) -> Optional[dict]:
+    """
+    What the vectorised firing of ``rules`` needs from the rules alone: their conditions as compressed rows
+    (:func:`rule_condition_arrays`), the features they use and where each nonempty rule starts. None unless
+    every rule is a :class:`SparseRule` without modifiers.
+    """
+    if not rules or not all(isinstance(rule, SparseRule) and getattr(rule, 'modifiers', None) is None
+                            for rule in rules):
+        return None
+    indptr, features, codes = rule_condition_arrays(rules)
+    nonempty = np.diff(indptr) > 0
+    return dict(n_rules=len(rules), indptr=indptr, features=features, codes=codes, used=np.unique(features),
+                nonempty=nonempty, starts=indptr[:-1][nonempty], every_rule=bool(nonempty.all()))
+
+
+def _sparse_rule_firing(plan: dict, memberships: list, n_samples: int, tail: tuple,
+                        reduction) -> Optional[np.ndarray]:
+    """
+    Firing strengths ``(n_samples, n_rules) + tail`` of the rules of ``plan`` (:func:`_sparse_rule_plan`) under
+    the product or the minimum, from their conditions alone.
+
+    Every condition is gathered from one table of the memberships of the used features, and each rule's
+    conditions are reduced with ``reduction.reduceat`` left to right in feature order, which is what ``np.prod``
+    / ``np.min`` do over the full feature axis with ones for the don't-cares: the values are the same bit for
+    bit. A rule without conditions fires 0. The gathered scratch is bounded by ``_GATHER_BLOCK_BYTES``.
+    Returns None when the memberships are not arrays of the expected shape or a code has no membership row,
+    so that the per-rule loop runs (and raises what it raises).
+    """
+    features, codes = plan['features'], plan['codes']
+    result = np.zeros((n_samples, plan['n_rules']) + tail)
+    total = len(features)
+    if total == 0:
+        return result
+    offsets = np.zeros(len(memberships), dtype=np.intp)
+    widths = np.zeros(len(memberships), dtype=np.intp)
+    arrays, width = [], 0
+    for feature in plan['used'].tolist():
+        terms = memberships[feature]
+        if not isinstance(terms, (list, tuple, np.ndarray)) or not len(terms):
+            return None
+        terms = np.asarray(terms)
+        if terms.shape[1:] != (n_samples,) + tail or terms.dtype.kind not in 'biuf':
+            return None
+        offsets[feature], widths[feature] = width, len(terms)
+        arrays.append(terms)
+        width += len(terms)
+    if np.any(codes >= widths[features]):
+        return None
+    table = np.empty((n_samples, width) + tail)
+    position = 0
+    for terms in arrays:
+        table[:, position:position + len(terms)] = np.moveaxis(terms, 0, 1)
+        position += len(terms)
+    columns = offsets[features] + codes
+    nonempty, starts = plan['nonempty'], plan['starts']
+    per_sample = 8 * total * int(np.prod(tail, dtype=int))
+    rows = max(1, min(n_samples, _GATHER_BLOCK_BYTES // per_sample))
+    for first in range(0, n_samples, rows):
+        last = min(first + rows, n_samples)
+        reduced = reduction.reduceat(np.take(table[first:last], columns, axis=1), starts, axis=1)
+        if plan['every_rule']:
+            result[first:last] = reduced
+        else:
+            result[first:last, nonempty] = reduced
+    return result
+
+
             
 class RuleError(Exception):
     """
@@ -425,10 +750,8 @@ def rule_conditions(rule: 'RuleSimple', antecedents: list) -> list:
         antecedents: the fuzzy variables of its rule base (``rule_base.antecedents``).
     """
     out = []
-    for feature, variable in enumerate(antecedents):
-        code = int(rule[feature])
-        if code == -1:
-            continue
+    for feature, variable, code in _printed_conditions(rule, antecedents):
+        code = int(code)
         operator, term_index = variable.condition(code)
         names = variable.linguistic_variable_names()
         covered = [names[ix] for ix in variable.condition_terms(code)]
@@ -438,6 +761,36 @@ def rule_conditions(rule: 'RuleSimple', antecedents: list) -> list:
         else:
             out.append(Condition(feature, variable.name, operator, names[term_index], term_index, covered, code, None))
     return out
+
+
+def _printed_conditions(rule, antecedents: list):
+    """``(feature, variable, code)`` of every condition of ``rule`` (code != -1), in feature order. A sparse
+    rule yields its stored conditions; a dense one is scanned over ``antecedents``, as the printing always did."""
+    if isinstance(rule, SparseRule):
+        for feature, code in zip(*rule.used_antecedents()):
+            yield feature, antecedents[feature], code
+        return
+    for feature, variable in enumerate(antecedents):
+        code = rule[feature]
+        if code != -1:
+            yield feature, variable, code
+
+
+def antecedent_text(rule: 'RuleSimple', antecedents: list) -> str:
+    """
+    ``IF <variable> IS <term> [(MOD <hedge>)] AND ...``, or ``IF (always)`` for a rule without antecedents.
+
+    It visits only the rule's conditions, so it costs the same for a sparse rule over thousands of features as
+    for a short dense one. :func:`ex_fuzzy.rule_mixture.antecedent_text` is the same function.
+    """
+    parts = []
+    modifiers = getattr(rule, 'modifiers', None)
+    for feature, variable, code in _printed_conditions(rule, antecedents):
+        part = f'{variable.name} IS {fs.condition_label(variable, code)}'
+        if modifiers is not None and modifiers[feature] != 1:
+            part += f' (MOD {modifiers_names.get(modifiers[feature], modifiers[feature])})'
+        parts.append(part)
+    return 'IF ' + (' AND '.join(parts) if parts else '(always)')
 
 
 class RuleSimple():
@@ -466,7 +819,13 @@ class RuleSimple():
     Note:
         This simplified representation is designed for high-performance
         rule evaluation in large rule bases where memory and speed are critical.
+        It keeps one code per input feature (the ``'dense'`` rule format); a rule base
+        with many rules over many features is better stored as :class:`SparseRule`
+        objects (see :data:`RULE_FORMATS`).
     """
+
+    #: How the rule stores its antecedents (see :data:`RULE_FORMATS`).
+    rule_format = 'dense'
 
     def __init__(self, antecedents: list[int], consequent: int = 0, modifiers: np.array = None) -> None:
         """
@@ -529,7 +888,7 @@ class RuleSimple():
             >>> rule = RuleSimple([0, 1], consequent=2)
             >>> print(rule)  # Rule: antecedents: [0, 1] consequent: 2
         """
-        aux = 'Rule: antecedents: ' + str(self.antecedents) + ' consequent: ' + str(self.consequent)
+        aux = 'Rule: antecedents: ' + self._antecedents_str() + ' consequent: ' + str(self.consequent)
 
         try:
             if self.modifiers is not None:
@@ -580,9 +939,31 @@ class RuleSimple():
 
         return aux
 
+    def _antecedents_str(self) -> str:
+        return str(self.antecedents)
+
     def conditions(self, antecedents: list) -> list:
         """The rule's conditions as :data:`Condition` tuples (see :func:`rule_conditions`)."""
         return rule_conditions(self, antecedents)
+
+    def used_antecedents(self) -> tuple:
+        """
+        ``(features, codes)``: the features the rule evaluates, in increasing order, and their condition codes
+        (the antecedents with a code >= 0), as two sequences of ints.
+        """
+        return _rule_items(self)
+
+    def as_sparse(self) -> 'SparseRule':
+        """This rule as a :class:`SparseRule` with the same antecedents, consequent, modifiers and other
+        attributes (scores, weights, ...)."""
+        rule = SparseRule.__new__(SparseRule)
+        rule.__dict__.update({name: value for name, value in self.__dict__.items() if name != 'antecedents'})
+        rule.antecedents = self.antecedents
+        return rule
+
+    def as_dense(self) -> 'RuleSimple':
+        """This rule in the dense format: itself."""
+        return self
 
     def __len__(self):
         """
@@ -632,6 +1013,194 @@ class RuleSimple():
         Returns the hash of the rule, consistent with its equality.
         """
         return hash(self._identity())
+
+
+class _SparseAntecedents:
+    """
+    The antecedents of a :class:`SparseRule`: ``n_features`` and the sorted ``features`` with their ``codes``.
+
+    Immutable; a rule replaces it when it changes. As part of a rule's identity it equals the tuple of the dense
+    antecedents and has the same hash, so a sparse rule and a dense one with the same conditions are equal
+    (in sets, dictionaries and ``mixture.rule_keys_``). The hash builds the dense tuple once and is cached.
+    """
+
+    __slots__ = ('n_features', 'features', 'codes', '_hash')
+
+    def __init__(self, n_features: int, features: tuple, codes: tuple) -> None:
+        self.n_features = n_features
+        self.features = features
+        self.codes = codes
+        self._hash = None
+
+    def dense(self) -> list:
+        """The dense antecedents: a code per feature, -1 where the rule has no condition."""
+        out = [-1] * self.n_features
+        for feature, code in zip(self.features, self.codes):
+            out[feature] = code
+        return out
+
+    def __eq__(self, other):
+        if isinstance(other, _SparseAntecedents):
+            return (self.n_features == other.n_features and self.features == other.features
+                    and self.codes == other.codes)
+        if isinstance(other, tuple):
+            return len(other) == self.n_features and other == tuple(self.dense())
+        return NotImplemented
+
+    def __hash__(self):
+        if self._hash is None:
+            self._hash = hash(tuple(self.dense()))
+        return self._hash
+
+    def __reduce__(self):
+        return _SparseAntecedents, (self.n_features, self.features, self.codes)
+
+    def __repr__(self) -> str:
+        return f'_SparseAntecedents({self.n_features}, {self.features}, {self.codes})'
+
+
+def _sparse_antecedents(antecedents, n_features: Optional[int]) -> _SparseAntecedents:
+    """Validated sparse antecedents from a dense sequence of codes or a ``{feature: code}`` mapping."""
+    if isinstance(antecedents, _SparseAntecedents):
+        if n_features is not None and int(n_features) != antecedents.n_features:
+            raise ValueError(f'Antecedents over {antecedents.n_features} features, not {n_features}.')
+        return antecedents
+    if isinstance(antecedents, Mapping):
+        if n_features is None:
+            raise ValueError('A rule given as {feature: code} needs n_features.')
+        n_features = int(n_features)
+        items = sorted((int(feature), int(code)) for feature, code in antecedents.items())
+        for feature, _ in items:
+            if not 0 <= feature < n_features:
+                raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
+    else:
+        codes = list(map(int, antecedents))
+        if n_features is not None and int(n_features) != len(codes):
+            raise ValueError(f'{len(codes)} antecedents for {n_features} features.')
+        n_features = len(codes)
+        items = [(feature, code) for feature, code in enumerate(codes) if code != -1]
+    items = [(feature, code) for feature, code in items if code != -1]
+    if any(code < 0 for _, code in items):
+        raise ValueError('A condition code is >= 0, or -1 for a feature the rule does not use.')
+    return _SparseAntecedents(n_features, tuple(feature for feature, _ in items),
+                              tuple(code for _, code in items))
+
+
+class SparseRule(RuleSimple):
+    """
+    A rule that stores only the conditions it uses: the ``(feature, code)`` pairs, by feature (the
+    ``'sparse'`` rule format of :data:`RULE_FORMATS`).
+
+    It behaves as the :class:`RuleSimple` over ``n_features`` features with the same conditions:
+    ``rule[i]`` is -1 for a feature it does not use, ``len(rule)`` is ``n_features``, and it equals (and
+    hashes as) that dense rule. Inference, size counts, printing and saving read
+    :meth:`used_antecedents`, so a rule costs its few conditions however many features there are.
+
+    ``antecedents`` is the dense list, built on every access for code that reads it. Changing that list
+    does not change the rule: assign ``rule[i] = code`` or ``rule.antecedents = codes`` instead.
+
+    Example:
+        >>> rule = SparseRule({2: 1, 7: 0}, consequent=1, n_features=10)
+        >>> rule[2], rule[3], len(rule)
+        (1, -1, 10)
+        >>> rule == RuleSimple([-1, -1, 1, -1, -1, -1, -1, 0, -1, -1], consequent=1)
+        True
+    """
+
+    rule_format = 'sparse'
+
+    def __init__(self, antecedents, consequent: int = 0, modifiers: np.array = None, n_features: int = None) -> None:
+        """
+        Args:
+            antecedents: a ``{feature: code}`` mapping (``n_features`` is then required), or a dense sequence
+                with a code per feature (-1 for a feature the rule does not use).
+            consequent: index of the consequent.
+            modifiers: optional dense array of a modifier per feature, as in :class:`RuleSimple`.
+            n_features: number of input features.
+
+        Raises:
+            ValueError: for a feature outside ``0..n_features - 1`` or a code below -1.
+        """
+        self._sparse = _sparse_antecedents(antecedents, n_features)
+        self.consequent = int(consequent)
+        self.modifiers = modifiers
+
+    @property
+    def antecedents(self) -> list:
+        """The dense antecedents, computed on access (see the class description)."""
+        return self._sparse.dense()
+
+    @antecedents.setter
+    def antecedents(self, value) -> None:
+        self._sparse = _sparse_antecedents(value, None)
+
+    @property
+    def n_features(self) -> int:
+        """Number of input features of the rule."""
+        return self._sparse.n_features
+
+    def used_antecedents(self) -> tuple:
+        """``(features, codes)``: the stored conditions, as two tuples of ints in feature order."""
+        return self._sparse.features, self._sparse.codes
+
+    def __getitem__(self, ix):
+        if isinstance(ix, slice):
+            return self.antecedents[ix]
+        ix = int(ix)
+        size = self._sparse.n_features
+        if ix < 0:
+            ix += size
+        if not 0 <= ix < size:
+            raise IndexError('rule antecedent index out of range')
+        features = self._sparse.features
+        position = bisect.bisect_left(features, ix)
+        if position < len(features) and features[position] == ix:
+            return self._sparse.codes[position]
+        return -1
+
+    def __setitem__(self, ix, value) -> None:
+        if isinstance(ix, slice):
+            antecedents = self.antecedents
+            antecedents[ix] = value
+            self.antecedents = antecedents
+            return
+        ix = int(ix)
+        size = self._sparse.n_features
+        if ix < 0:
+            ix += size
+        if not 0 <= ix < size:
+            raise IndexError('rule antecedent assignment index out of range')
+        conditions = dict(zip(self._sparse.features, self._sparse.codes))
+        conditions[ix] = int(value)
+        self._sparse = _sparse_antecedents(conditions, size)
+
+    def __iter__(self):
+        return iter(self.antecedents)
+
+    def __len__(self) -> int:
+        return self._sparse.n_features
+
+    def _antecedents_str(self) -> str:
+        conditions = ', '.join(f'{feature}: {code}' for feature, code in zip(*self.used_antecedents()))
+        return f'{{{conditions}}} of {self._sparse.n_features} features'
+
+    def _identity(self) -> tuple:
+        modifiers = getattr(self, 'modifiers', None)
+        if modifiers is not None:
+            modifiers = tuple(np.asarray(modifiers).tolist())
+        return self._sparse, self.consequent, modifiers
+
+    def as_sparse(self) -> 'SparseRule':
+        """This rule in the sparse format: itself."""
+        return self
+
+    def as_dense(self) -> RuleSimple:
+        """This rule as a :class:`RuleSimple` with the same antecedents, consequent, modifiers and other
+        attributes."""
+        rule = RuleSimple.__new__(RuleSimple)
+        rule.__dict__.update({name: value for name, value in self.__dict__.items() if name != '_sparse'})
+        rule.antecedents = self.antecedents
+        return rule
 
 
 
@@ -791,6 +1360,62 @@ class RuleBase():
                 return [np.zeros((x.shape[0], len(self.alpha_cuts), 2))]
 
 
+    def _own_antecedents_memberships(self, x) -> list:
+        """
+        Memberships for this rule base's own firing computation: only of the features its rules use (an
+        empty tuple for the others). A subclass or instance that overrides ``compute_antecedents_memberships``
+        keeps its own.
+        """
+        if (not self.rules or 'compute_antecedents_memberships' in vars(self)
+                or type(self).compute_antecedents_memberships is not RuleBase.compute_antecedents_memberships):
+            return self.compute_antecedents_memberships(x)
+        return _used_antecedents_memberships(self.antecedents, x,
+                                             _used_feature_mask(self.rules, len(self.antecedents)))
+
+
+    def _sparse_rule_plan(self) -> Optional[dict]:
+        """``_sparse_rule_plan`` of the rules, computed once while ``MasterRuleBase`` fires blocks of samples."""
+        scope = self.__dict__.get('_sparse_plan_scope')
+        if scope:
+            return scope[0]
+        plan = _sparse_rule_plan(self.rules)
+        if scope is not None:
+            scope.append(plan)
+        return plan
+
+
+    def _loop_rule_firing(self, res: np.ndarray, antecedents_memberships: list) -> None:
+        """Fills ``res`` (samples x rules x tail) rule by rule, visiting each rule's conditions only."""
+        n_samples, tail = res.shape[0], res.shape[2:]
+        items = [_rule_items(rule) for rule in self.rules]
+        # Reuse one evaluation-local buffer only for known reductions. Custom
+        # t-norms may retain their input, so preserve fresh arrays for them.
+        reuse_buffer = (self.fuzzy_type() in (fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2)
+                        and (self.tnorm is np.prod or self.tnorm is np.min))
+        scratch = None
+        if reuse_buffer and items:
+            scratch = np.empty((n_samples, max(len(features) for features, _ in items)) + tail)
+        for jx, (rule, (features, codes)) in enumerate(zip(self.rules, items)):
+            if not len(features):
+                continue  # A rule without conditions fires nowhere (res is 0).
+            fuzzy_modifier = getattr(rule, 'modifiers', None)
+            if reuse_buffer:
+                membership = scratch[:, :len(features)]
+            else:
+                membership = np.zeros((n_samples, len(features)) + tail)
+
+            for position, (ix, vl) in enumerate(zip(features, codes)):
+                terms = antecedents_memberships[ix]
+                membership_antecedent = (terms[vl] if isinstance(terms, (list, tuple, np.ndarray))
+                                         else list(terms)[vl])
+                if fuzzy_modifier is not None and fuzzy_modifier[ix] != -1:
+                    membership[:, position] = membership_antecedent**fuzzy_modifier[ix]
+                else:
+                    membership[:, position] = membership_antecedent
+
+            res[:, jx] = self.tnorm(membership, axis=1)
+
+
     def compute_rule_antecedent_memberships(self, x: np.array, scaled=False, antecedents_memberships:list[np.array]=None) -> np.array:
         """
         Computes the antecedent truth value of an input array.
@@ -803,67 +1428,38 @@ class RuleBase():
 
         Returns:
             array with the memberships of the antecedents for each rule.
+
+        Note:
+            Only the features a rule uses are evaluated and reduced. A don't-care would contribute the
+            identity 1 of the t-norm, so leaving it out gives the same firing strength; for the product
+            and the minimum the same bits, since NumPy multiplies the feature axis left to right. A rule
+            without conditions fires 0. Without ``antecedents_memberships``, only the features that some
+            rule uses are fuzzified. Rule bases of :class:`SparseRule` objects under the product or the
+            minimum, without modifiers, reduce all their rules at once (``_sparse_rule_firing``).
         """
-        if self.fuzzy_type() == fs.FUZZY_SETS.t2:
-            res = np.zeros((x.shape[0], len(self.rules), 2))
-        elif self.fuzzy_type() == fs.FUZZY_SETS.t1:
-            res = np.zeros((x.shape[0], len(self.rules), ))
-        elif self.fuzzy_type() == fs.FUZZY_SETS.gt2:  # pragma: no branch - fuzzy types are exhaustive
-            res = np.zeros(
-                (x.shape[0], len(self.rules), len(self.alpha_cuts), 2))
+        fuzzy_type = self.fuzzy_type()
+        if fuzzy_type == fs.FUZZY_SETS.t2:
+            tail = (2,)
+        elif fuzzy_type == fs.FUZZY_SETS.t1:
+            tail = ()
+        elif fuzzy_type == fs.FUZZY_SETS.gt2:  # pragma: no branch - fuzzy types are exhaustive
+            tail = (len(self.alpha_cuts), 2)
+        n_samples = x.shape[0]
+        res = np.zeros((n_samples, len(self.rules)) + tail)
 
         if antecedents_memberships is None:
-            antecedents_memberships = self.compute_antecedents_memberships(x)
+            antecedents_memberships = self._own_antecedents_memberships(x)
 
-        # Reuse one evaluation-local buffer only for known reductions. Custom
-        # t-norms may retain their input, so preserve fresh arrays for them.
-        reuse_buffer = (self.fuzzy_type() in (fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2)
-                        and (self.tnorm is np.prod or self.tnorm is np.min))
-        scratch = None
-        for jx, rule in enumerate(self.rules):
-            rule_antecedents = rule.antecedents
-            try:
-                fuzzy_modifier = rule.modifiers
-            except AttributeError:
-                fuzzy_modifier = None
-
-            if reuse_buffer:
-                shape = (x.shape[0], len(rule_antecedents)) + res.shape[2:]
-                if scratch is None or scratch.shape != shape:
-                    scratch = np.empty(shape)
-                membership = scratch
-            elif self.fuzzy_type() == fs.FUZZY_SETS.t1:
-                membership = np.zeros((x.shape[0], len(rule_antecedents)))
-            elif self.fuzzy_type() == fs.FUZZY_SETS.t2:
-                membership = np.zeros((x.shape[0], len(rule_antecedents), 2))
-            elif self.fuzzy_type() == fs.FUZZY_SETS.gt2:  # pragma: no branch - fuzzy types are exhaustive
-                membership = np.zeros(
-                    (x.shape[0], len(rule_antecedents), len(self.alpha_cuts), 2))
-
-            n_nonvl = 0
-            for ix, vl in enumerate(rule_antecedents):
-                if vl >= 0:
-                    terms = antecedents_memberships[ix]
-                    membership_antecedent = (terms[vl] if isinstance(terms, (list, tuple, np.ndarray))
-                                            else list(terms)[vl])
-
-                    if fuzzy_modifier is not None:
-                        if fuzzy_modifier[ix] != -1:
-                            membership[:, ix] = membership_antecedent**fuzzy_modifier[ix]
-                        else:
-                            membership[:, ix] = membership_antecedent
-                    else:
-                        membership[:, ix] = membership_antecedent
-
-                    n_nonvl += 1
-                else:
-                    membership[:, ix] = 1.0
-
-            if n_nonvl == 0:
-                membership[:, ix] = 0.0
-
-            membership = self.tnorm(membership, axis=1)
-            res[:, jx] = membership
+        fired = None
+        if self.rules and (self.tnorm is np.prod or self.tnorm is np.min):
+            plan = self._sparse_rule_plan()
+            if plan is not None:
+                fired = _sparse_rule_firing(plan, antecedents_memberships, n_samples, tail,
+                                            np.multiply if self.tnorm is np.prod else np.minimum)
+        if fired is not None:
+            res = fired
+        else:
+            self._loop_rule_firing(res, antecedents_memberships)
 
         if scaled:
             if self.fuzzy_type() == fs.FUZZY_SETS.t1:
@@ -1415,10 +2011,15 @@ class MasterRuleBase():
             back to: with allow_unknown=False it is predicted as the most frequent class (the first on ties).
             The genetic classifier sets it; None (a rule base built by hand, or pickled before the attribute
             existed) counts every class as equally frequent, so such samples get consequent 0.
+        proba_weights: ``(share_weight, strength_weight)``, which turn the class beliefs of the rules into
+            probabilities, ``softmax(share_weight * share + strength_weight * beliefs)`` (see
+            ``ex_fuzzy._proba``). The genetic classifier fits them after the search; None (a rule base built
+            by hand, or fitted before the attribute existed) divides the beliefs by their sum instead.
     """
 
     pruning_tolerance = None
     class_priors = None
+    proba_weights = None
 
     def __init__(self, rule_base: list[RuleBase], consequent_names: list[str]=None, ds_mode: int = 0, allow_unknown:bool=False) -> None:
         """
@@ -1573,7 +2174,18 @@ class MasterRuleBase():
         Returns None when a rule base has its own antecedents or membership
         computation, so that such rule bases keep evaluating them themselves.
         The values are exactly those each rule base would compute on its own.
+        Only the features some rule uses are evaluated; the others get an empty
+        tuple, which no rule reads.
         """
+        used = self._shared_used_features()
+        if used is None:
+            return None
+        return _used_antecedents_memberships(self.antecedents, X, used)
+
+
+    def _shared_used_features(self) -> Optional[np.ndarray]:
+        """Mask of the features some rule uses, or None when the memberships cannot be shared (see
+        ``_shared_antecedent_memberships``)."""
         if not any(base.rules for base in self.rule_bases):
             return None
         for base in self.rule_bases:
@@ -1582,12 +2194,36 @@ class MasterRuleBase():
             if (type(base).compute_antecedents_memberships
                     is not RuleBase.compute_antecedents_memberships):
                 return None
-        return compute_antecedents_memberships(self.antecedents, X)
+        return _used_feature_mask(self.get_rules(), len(self.antecedents))
+
+
+    def _block_rows(self, used: np.ndarray) -> int:
+        """Samples per block whose memberships and firing take about ``FIRING_BLOCK_BYTES``."""
+        fuzzy_type = self.fuzzy_type()
+        if fuzzy_type == fs.FUZZY_SETS.t1:
+            tail = 1
+        elif fuzzy_type == fs.FUZZY_SETS.t2:
+            tail = 2
+        else:
+            tail = 2 * len(self.rule_bases[0].alpha_cuts)
+        terms = sum(fs.condition_count(self.antecedents[ix]) for ix in np.flatnonzero(used))
+        all_rules = self.get_rules()
+        if rule_format_of(all_rules) == 'sparse':
+            terms *= 2  # the sparse firing packs the memberships into one table
+        # The memberships, each rule base's firing and their concatenation.
+        per_sample = 8 * tail * (terms + 2 * len(all_rules))
+        # At least two samples: general Type-2 memberships of a single sample lose their sample axis.
+        return max(2, FIRING_BLOCK_BYTES // max(per_sample, 1))
 
 
     def compute_firing_strengths(self, X, precomputed_truth=None) -> np.array:
         """
         Computes the firing strength of each rule for each sample.
+
+        Without ``precomputed_truth``, the memberships are evaluated once for all the rule bases, and only
+        for the features some rule uses. When they and the firing strengths would take more than
+        :data:`FIRING_BLOCK_BYTES`, the samples are processed in blocks; every sample is computed alone, so
+        the result is the same.
 
         Args:
             X: array with the values of the inputs.
@@ -1608,9 +2244,47 @@ class MasterRuleBase():
         # Without precomputed memberships, evaluate the antecedents once for
         # all the rule bases instead of once per rule base.
         truth = precomputed_truth
+        result = None
         if truth is None:
-            truth = self._shared_antecedent_memberships(X)
+            used = self._shared_used_features()
+            if used is not None:
+                rows = self._block_rows(used)
+                if rows < X.shape[0]:
+                    result = self._blocked_firing(X, used, rows)
+                else:
+                    truth = _used_antecedents_memberships(self.antecedents, X, used)
+        if result is None:
+            result = self._firing_from_truth(X, truth)
 
+        if cache_active:
+            self._scoped_firing_cache = (
+                X, precomputed_truth, rule_ids, result)
+        return result
+
+
+    def _blocked_firing(self, X, used: np.ndarray, rows: int) -> np.ndarray:
+        """``_firing_from_truth`` over blocks of ``rows`` samples, each with its own memberships."""
+        values = np.asarray(X.values if hasattr(X, 'values') else X)
+        n_samples = values.shape[0]
+        result = None
+        # The rules do not change between blocks: each base plans its sparse firing once.
+        for base in self.rule_bases:
+            base._sparse_plan_scope = []
+        try:
+            for start, stop in _block_bounds(n_samples, rows):
+                block = values[start:stop]
+                part = self._firing_from_truth(block, _used_antecedents_memberships(self.antecedents, block, used))
+                if result is None:
+                    result = np.empty((n_samples,) + part.shape[1:], dtype=part.dtype)
+                result[start:stop] = part
+        finally:
+            for base in self.rule_bases:
+                base.__dict__.pop('_sparse_plan_scope', None)
+        return result
+
+
+    def _firing_from_truth(self, X, truth) -> np.ndarray:
+        """Firing strengths of every rule base on ``X``, given its memberships (None: each base computes its own)."""
         gathered = _gather_rule_firing(self.rule_bases, X, truth)
         if gathered is not None:
             result = gathered
@@ -1629,10 +2303,6 @@ class MasterRuleBase():
             else:
                 # Firing strengths shape: samples x rules (x 2) (last is iv dimension) or (x alpha_cuts x 2) for gt2
                 result = np.concatenate(aux, axis=1)
-
-        if cache_active:
-            self._scoped_firing_cache = (
-                X, precomputed_truth, rule_ids, result)
         return result
 
 
@@ -1863,6 +2533,33 @@ class MasterRuleBase():
         return [rule for ruleBase in self.rule_bases for rule in ruleBase.rules]
 
 
+    @property
+    def rule_format(self) -> str:
+        """How the rules store their antecedents: ``'dense'``, ``'sparse'`` or ``'mixed'`` (see
+        :func:`rule_format_of` and :data:`RULE_FORMATS`)."""
+        return rule_format_of(self.get_rules())
+
+
+    def set_rule_format(self, rule_format: str) -> str:
+        """
+        Converts every rule to ``rule_format``, in place, keeping its scores, weights and other attributes.
+
+        The rules stay equal to what they were (a sparse rule equals the dense one with the same
+        conditions), so predictions, ``rule_keys`` and fitted mixtures are unaffected.
+
+        Args:
+            rule_format: ``'dense'``, ``'sparse'`` or ``'auto'`` (:func:`resolve_rule_format` for the number
+                of rules and of features).
+
+        Returns:
+            the format used, ``'dense'`` or ``'sparse'``.
+        """
+        chosen = resolve_rule_format(rule_format, len(self.get_rules()), len(self.antecedents))
+        for base in self.rule_bases:
+            base.rules = [rule.as_sparse() if chosen == 'sparse' else rule.as_dense() for rule in base.rules]
+        return chosen
+
+
     def fuzzy_type(self) -> fs.FUZZY_SETS:
         """
         Returns the correspoing type of the RuleBase using the enum type in the fuzzy_sets module.
@@ -2012,6 +2709,7 @@ class MasterRuleBase():
         )
         new_master_rb.pruning_tolerance = self.pruning_tolerance
         new_master_rb.class_priors = copy.deepcopy(self.class_priors)
+        new_master_rb.proba_weights = self.proba_weights
 
         return new_master_rb
 
@@ -2100,28 +2798,27 @@ def generate_rule_string(rule: RuleSimple, antecedents: list, bootstrap_results:
         
     initiated = False
     str_rule = 'IF '
-    for jx, antecedent in enumerate(antecedents):
-        if rule[jx] != -1:
-            if not initiated:
-                initiated = True
-            else:
-                str_rule += ' AND '
+    for jx, antecedent, code in _printed_conditions(rule, antecedents):
+        if not initiated:
+            initiated = True
+        else:
+            str_rule += ' AND '
 
-            str_rule += str(antecedent.name) + ' IS ' + str(fs.condition_label(antecedent, rule[jx]))
-            
-            try:
-                relevant_modifier = rule.modifiers[jx]
-                if relevant_modifier != 1:
-                    if relevant_modifier in modifiers_names.keys():
-                        str_mod = modifiers_names[relevant_modifier]
-                    else:
-                        str_mod = str(relevant_modifier)
+        str_rule += str(antecedent.name) + ' IS ' + str(fs.condition_label(antecedent, code))
 
-                    str_rule += ' (MOD ' + str_mod + ')'
-            except AttributeError:
-                pass
-            except TypeError:
-                pass
+        try:
+            relevant_modifier = rule.modifiers[jx]
+            if relevant_modifier != 1:
+                if relevant_modifier in modifiers_names.keys():
+                    str_mod = modifiers_names[relevant_modifier]
+                else:
+                    str_mod = str(relevant_modifier)
+
+                str_rule += ' (MOD ' + str_mod + ')'
+        except AttributeError:
+            pass
+        except TypeError:
+            pass
 
 
     # The WITH clause lists the statistics the rule has; each one is optional.

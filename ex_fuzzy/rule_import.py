@@ -1,0 +1,985 @@
+"""
+Rule bases from other learners, as native Ex-Fuzzy rule bases.
+
+A rule model learned elsewhere (a decision tree, a decision list, a list of interval rules) becomes a
+:class:`ex_fuzzy.rules.MasterRuleBase`, so that everything that works on a rule base (rule evaluation,
+bootstrap and permutation tests, rule-set stability, printing) works on it, with the same inference kernels.
+
+There are two ways to import a rule ``IF x1 in (a, b] AND ... THEN class``:
+
+- **exact** (default): each interval becomes a crisp :class:`ex_fuzzy.fuzzy_sets.intervalFS` term of its
+  variable. The imported model predicts what the source predicts, but its terms are thresholds, not a
+  linguistic partition.
+- **snapped** (``partitions=...``): each interval is replaced by the condition of the given linguistic
+  variable that resembles it most on reference data. The rules are then written in a shared, readable
+  vocabulary and lose some of the source's behaviour; the import measures how much (``fidelity_``).
+
+:func:`fit_surrogate` explains any classifier with such a rule base: it fits a tree to the class
+probabilities of the model (``predict_proba``), not to its labels, and imports it.
+
+Inference is the native one. For a tree or a decision list the rule with the largest association degree
+decides; exact imports use ``ds_mode=1`` (firing strength only), so evaluating the rule base on other data
+does not change its predictions. A tree ensemble (:func:`import_ensemble`) is additive: every leaf is a rule
+with one weight per class and the class scores are ``bias + sum of the weights of the rules that fire``,
+which is the mixture-of-rules inference of :mod:`ex_fuzzy.rule_mixture` with given, not fitted, weights.
+A snapped ensemble cannot keep those weights; they are refitted by distilling the ensemble's probabilities.
+"""
+from __future__ import annotations
+
+import json
+import warnings
+
+import numpy as np
+from sklearn.base import BaseEstimator, ClassifierMixin
+
+from . import _proba
+from . import eval_rules
+from . import fuzzy_sets as fs
+from . import persistence
+from . import rule_mixture
+from . import rules as rl
+
+#: How additive scores become class probabilities: 'softmax' (log-odds, boosting) or 'identity' (the scores
+#: are probabilities already, a forest's averaged votes).
+LINKS = ('softmax', 'identity')
+
+
+def _bound_text(value: float, precise: bool) -> str:
+    return repr(float(value)) if precise else f'{value:.6g}'
+
+
+def _interval_name(low: float, high: float, precise: bool = False) -> str:
+    if np.isinf(low) and np.isinf(high):
+        return 'any'
+    if np.isinf(low):
+        return '<= ' + _bound_text(high, precise)
+    if np.isinf(high):
+        return '> ' + _bound_text(low, precise)
+    return f'{_bound_text(low, precise)} to {_bound_text(high, precise)}'
+
+
+def _interval_variable(name: str, intervals: list) -> fs.fuzzyVariable:
+    """Variable whose terms are the given ``(low, high]`` intervals, in order. Short names unless they collide."""
+    if not intervals:
+        # A variable no rule uses still needs one term.
+        intervals = [(-np.inf, np.inf)]
+    names = [_interval_name(low, high) for low, high in intervals]
+    if len(set(names)) < len(names):
+        names = [_interval_name(low, high, precise=True) for low, high in intervals]
+    return fs.fuzzyVariable(name, [fs.intervalFS(term, low, high) for term, (low, high) in zip(names, intervals)])
+
+
+def _make_rule(codes, consequent: int, n_features: int, rule_format: str) -> rl.RuleSimple:
+    """A rule in ``rule_format`` ('dense' or 'sparse') from a dense list of codes or a ``{feature: code}`` dict."""
+    if rule_format == 'sparse':
+        return rl.SparseRule(codes, consequent=consequent, n_features=n_features)
+    if isinstance(codes, dict):
+        dense = [-1] * n_features
+        for feature, code in codes.items():
+            dense[feature] = code
+        codes = dense
+    return rl.RuleSimple(codes, consequent=consequent)
+
+
+def _master_rule_base(antecedents: list, coded_rules: list, n_classes: int, class_names: list,
+                      ds_mode: int, rule_format: str = 'auto') -> tuple:
+    """
+    MasterRuleBase from ``(codes, consequent, weight)`` rules; a rule with weight None gets no weight.
+
+    ``codes`` is a dense list (a code per feature, -1 where the rule has no condition) or a ``{feature: code}``
+    dict; the rules are stored in ``rule_format`` (see :func:`ex_fuzzy.rules.resolve_rule_format`) either way.
+
+    Returns it with ``order``: for each rule of the master rule base, in its own order (by class, without
+    duplicates), the position of the rule it came from in ``coded_rules``.
+    """
+    n_features = len(antecedents)
+    rule_format = rl.resolve_rule_format(rule_format, len(coded_rules), n_features)
+    per_class = [[] for _ in range(n_classes)]
+    origin = [[] for _ in range(n_classes)]
+    seen = set()
+    for position, (codes, consequent, weight) in enumerate(coded_rules):
+        rule = _make_rule(codes, consequent, n_features, rule_format)
+        if rule in seen:
+            continue
+        seen.add(rule)
+        if weight is not None:
+            rule.weight = float(weight)
+        per_class[consequent].append(rule)
+        origin[consequent].append(position)
+    bases = [rl.RuleBaseT1(antecedents, class_rules) for class_rules in per_class]
+    master = rl.MasterRuleBase(bases, consequent_names=list(class_names), ds_mode=ds_mode)
+    return master, np.array([position for positions in origin for position in positions], dtype=int)
+
+
+def _normalise_rules(interval_rules: list, n_features: int, n_classes: int) -> list:
+    """``(conditions, consequent, weight or None)`` for every rule, validated."""
+    out = []
+    for rule in interval_rules:
+        if len(rule) == 2:
+            conditions, consequent = rule
+            weight = None
+        elif len(rule) == 3:
+            conditions, consequent, weight = rule
+        else:
+            raise ValueError('A rule is (conditions, consequent) or (conditions, consequent, weight).')
+        if not 0 <= int(consequent) < n_classes:
+            raise ValueError(f'Consequent {consequent} is outside 0..{n_classes - 1}.')
+        cleaned = {}
+        for feature, (low, high) in dict(conditions).items():
+            if not 0 <= int(feature) < n_features:
+                raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
+            if not low < high:
+                raise ValueError(f'Feature {feature}: an interval needs low < high, got ({low}, {high}].')
+            if not (np.isinf(low) and np.isinf(high)):
+                cleaned[int(feature)] = (float(low), float(high))
+        out.append((cleaned, int(consequent), weight))
+    return out
+
+
+def rule_base_from_intervals(interval_rules: list, n_features: int, n_classes: int, feature_names: list = None,
+                             class_names: list = None, ordered: bool = False, class_priors=None,
+                             rule_format: str = 'auto') -> tuple:
+    """
+    Builds the exact native rule base of a list of crisp interval rules.
+
+    Args:
+        interval_rules: one ``(conditions, consequent)`` or ``(conditions, consequent, weight)`` per rule.
+            ``conditions`` maps a feature index to ``(low, high)``, meaning ``low < x <= high`` (use
+            ``-np.inf`` / ``np.inf`` for a one-sided test); ``consequent`` is a class index.
+        n_features: number of input features.
+        n_classes: number of classes.
+        feature_names: names of the features; ``x0, x1, ...`` by default.
+        class_names: names of the classes; their indexes by default.
+        ordered: the rules are a decision list: the first rule that matches decides.
+        class_priors: class distribution that a sample matching no rule falls back to (its most frequent
+            class is predicted).
+        rule_format: how the rules store their antecedents: ``'dense'`` (a code per feature), ``'sparse'``
+            (only the conditions; :class:`ex_fuzzy.rules.SparseRule`) or ``'auto'``, sparse when the dense
+            rules would exceed ``ex_fuzzy.rules.DENSE_RULES_MAX_BYTES``. Both predict the same; a model with
+            many rules over many features needs far less memory sparse.
+
+    Returns:
+        ``(master_rule_base, order)``. ``order[i]`` is the position in ``interval_rules`` of rule ``i`` of
+        the master rule base, which groups the rules by class and keeps the first of two equal ones.
+
+    Note:
+        Without ``ordered`` or weights, a sample matched by several rules goes to the first of them in the
+        master rule base's order; with weights, to the heaviest. A rule without conditions is the default
+        rule: it must be the last one (or the only one), and it sets the fallback class instead of
+        becoming a rule, because a rule without antecedents fires nowhere in native inference.
+
+    Raises:
+        ValueError: on a malformed rule, a default rule that is not last, or one that contradicts
+            ``class_priors``.
+    """
+    parsed = _normalise_rules(interval_rules, n_features, n_classes)
+    weighted = [weight is not None for _, _, weight in parsed]
+    if any(weighted) and not all(weighted):
+        raise ValueError('Give a weight to every rule or to none.')
+    if ordered and any(weighted):
+        raise ValueError('ordered=True sets the weights itself; do not pass rule weights with it.')
+
+    default = None
+    if any(not conditions for conditions, _, _ in parsed):
+        if any(not conditions for conditions, _, _ in parsed[:-1]):
+            raise ValueError('A rule without conditions (the default rule) must be the last one.')
+        default = parsed.pop()[1]
+    priors = None if class_priors is None else np.asarray(class_priors, dtype=float)
+    if default is not None:
+        if priors is None:
+            priors = np.zeros(n_classes)
+            priors[default] = 1.0
+        elif int(np.argmax(priors)) != default:
+            raise ValueError('The default rule predicts a class that is not the most frequent one of '
+                             'class_priors, which is what native inference falls back to.')
+
+    rule_format = rl.resolve_rule_format(rule_format, len(parsed), n_features)
+    # One pass over the conditions, not one per feature.
+    distinct = [set() for _ in range(n_features)]
+    for conditions, _, _ in parsed:
+        for feature, interval in conditions.items():
+            distinct[feature].add(interval)
+    intervals = [sorted(terms) for terms in distinct]
+    names = list(feature_names) if feature_names is not None else [f'x{ix}' for ix in range(n_features)]
+    if len(names) != n_features:
+        raise ValueError(f'{len(names)} feature names for {n_features} features.')
+    antecedents = [_interval_variable(str(name), terms) for name, terms in zip(names, intervals)]
+    codes_of = [{interval: code for code, interval in enumerate(terms)} for terms in intervals]
+
+    coded = []
+    for position, (conditions, consequent, weight) in enumerate(parsed):
+        if rule_format == 'sparse':
+            codes = {feature: codes_of[feature][interval] for feature, interval in conditions.items()}
+        else:
+            codes = [-1] * n_features
+            for feature, interval in conditions.items():
+                codes[feature] = codes_of[feature][interval]
+        if ordered:
+            weight = (len(parsed) - position) / len(parsed)
+        coded.append((codes, consequent, weight))
+
+    names_out = list(class_names) if class_names is not None else list(range(n_classes))
+    ds_mode = 2 if (ordered or any(weighted)) else 1
+    master, order = _master_rule_base(antecedents, coded, n_classes, names_out, ds_mode, rule_format)
+    master.class_priors = priors
+    return master, order
+
+
+class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
+    """
+    A fitted classifier that is nothing but a native rule base: the common form of every rule model.
+
+    Imported models (:func:`import_tree`, :func:`fit_surrogate`, :func:`as_rule_classifier`) are returned as
+    this class. ``rule_base`` is a :class:`ex_fuzzy.rules.MasterRuleBase`, so the evaluation tools apply to it
+    as to a rule base learned by Ex-Fuzzy.
+
+    Attributes:
+        classes_: label of each consequent.
+        nclasses_: number of classes.
+        fidelity_: set by a snapped import or a surrogate fit; how closely it follows its source.
+    """
+
+    def __init__(self, rule_base: rl.MasterRuleBase, classes=None, rule_distributions=None, input_dtype=None,
+                 mixture: rule_mixture.RuleMixture = None, link: str = 'softmax'):
+        """
+        Args:
+            rule_base: the rules.
+            classes: label of each consequent; the consequent indexes by default.
+            rule_distributions: optional ``(n_rules, n_classes)`` class distribution of each rule, in the
+                order of ``rule_base.get_rules()``. With it ``predict_proba`` returns the distribution of
+                the winning rule (a tree leaf's class shares); without it, the normalised largest
+                association degree per class, as the genetic classifier does.
+            input_dtype: dtype the inputs are rounded to before inference. scikit-learn trees compare
+                ``float32`` inputs with their thresholds, so their exact imports set ``np.float32``.
+            mixture: a :class:`ex_fuzzy.rule_mixture.RuleMixture` with ``coef_`` (rules x classes) and
+                ``intercept_``. Given, inference is additive instead of winning-rule: the class scores are
+                ``intercept_ + firing @ coef_`` and the largest one is predicted.
+            link: with ``mixture``, how scores become probabilities (see :data:`LINKS`).
+        """
+        if link not in LINKS:
+            raise ValueError(f'Unknown link {link!r}; use one of {list(LINKS)}.')
+        if mixture is not None and rule_distributions is not None:
+            raise ValueError('rule_distributions belong to winning-rule inference; do not pass them with a mixture.')
+        self.mixture = mixture
+        self.link = link
+        self.rule_base = rule_base
+        self.classes = classes
+        self.rule_distributions = rule_distributions
+        self.input_dtype = input_dtype
+        self.nclasses_ = len(rule_base)
+        self.classes_ = np.arange(self.nclasses_) if classes is None else np.asarray(classes)
+        if len(self.classes_) != self.nclasses_:
+            raise ValueError(f'{len(self.classes_)} classes for {self.nclasses_} consequents.')
+        if rule_distributions is not None:
+            shape = np.shape(rule_distributions)
+            if shape != (len(rule_base.get_rules()), self.nclasses_):
+                raise ValueError(f'rule_distributions has shape {shape}; expected '
+                                 f'{(len(rule_base.get_rules()), self.nclasses_)}.')
+        if mixture is not None and np.shape(mixture.coef_) != (len(rule_base.get_rules()), self.nclasses_):
+            raise ValueError(f'The mixture has weights of shape {np.shape(mixture.coef_)}; expected '
+                             f'{(len(rule_base.get_rules()), self.nclasses_)}.')
+
+
+    def _inputs(self, X) -> np.ndarray:
+        X = np.asarray(getattr(X, 'values', X))
+        if self.input_dtype is not None:
+            X = X.astype(self.input_dtype)
+        X = X.astype(float)
+        if np.isnan(X).any():
+            raise ValueError('X contains missing values, which rule inference does not support.')
+        return X
+
+
+    def prepare_inputs(self, X) -> np.ndarray:
+        """``X`` as the rule base sees it: a float array, rounded to ``input_dtype`` first if there is one.
+        Pass this, not the raw data, to tools that take the rule base and the data apart from the model."""
+        return self._inputs(X)
+
+
+    def firing(self, X) -> np.ndarray:
+        """Firing strength of every rule on every sample, ``(n_samples, n_rules)``, in the order of
+        ``rule_base.get_rules()``."""
+        return rule_mixture.rule_firing(self.rule_base, self._inputs(X))
+
+
+    def _priors(self) -> np.ndarray:
+        priors = self.rule_base.class_priors
+        return np.full(self.nclasses_, 1.0 / self.nclasses_) if priors is None else np.asarray(priors, dtype=float)
+
+
+    def decision_scores(self, X) -> np.ndarray:
+        """
+        Class scores of an additive model, ``intercept + firing @ weights``, ``(n_samples, n_classes)``.
+
+        When the firing matrix would take more than ``ex_fuzzy.rules.FIRING_BLOCK_BYTES`` (a large ensemble
+        on many samples), it is computed and multiplied in blocks of samples, so it is never held whole.
+        """
+        if self.mixture is None:
+            raise ValueError('Only an additive model (one with a mixture) has class scores.')
+        X = self._inputs(X)
+        rows = rl.FIRING_BLOCK_BYTES // (8 * max(len(self.rule_base.get_rules()), 1))
+        if rows >= X.shape[0]:
+            return self.mixture.scores(rule_mixture.rule_firing(self.rule_base, X))
+        return np.concatenate([self.mixture.scores(rule_mixture.rule_firing(self.rule_base, X[start:stop]))
+                               for start, stop in rl._block_bounds(X.shape[0], rows)])
+
+
+    def contributions(self, X) -> np.ndarray:
+        """What each rule adds to each class score of an additive model, ``(n_samples, n_rules, n_classes)``."""
+        if self.mixture is None:
+            raise ValueError('Only an additive model (one with a mixture) has rule contributions.')
+        return self.mixture.contributions(rule_mixture.rule_firing(self.rule_base, self._inputs(X)))
+
+
+    def predict(self, X) -> np.ndarray:
+        """Label of the winning rule of each sample (the most frequent class where no rule fires), or, for
+        an additive model, of the largest class score."""
+        if self.mixture is not None:
+            return self.classes_[np.argmax(self.decision_scores(X), axis=1)]
+        return self.classes_[self.rule_base.winning_rule_predict(self._inputs(X))]
+
+
+    def predict_proba(self, X) -> np.ndarray:
+        """
+        Class probabilities, ``(n_samples, n_classes)``. A sample that fires no rule gets the class priors of
+        the rule base (uniform without them). See ``rule_distributions`` for what the other rows are. An
+        additive model returns its scores through its link. Otherwise the class beliefs (the largest
+        association degree of each class) become probabilities with the rule base's ``proba_weights`` (see
+        :mod:`ex_fuzzy._proba`), or are divided by their sum when it has none.
+        """
+        if self.mixture is not None:
+            scores = self.decision_scores(X)
+            if self.link == 'identity':
+                return scores
+            exponentials = np.exp(scores - scores.max(axis=1, keepdims=True))
+            return exponentials / exponentials.sum(axis=1, keepdims=True)
+        X = self._inputs(X)
+        if len(self.rule_base.get_rules()) == 0:
+            return np.tile(self._priors(), (X.shape[0], 1))
+        if self.rule_distributions is not None:
+            winners, _ = self.rule_base._winning_rules(X)
+            table = np.vstack([np.asarray(self.rule_distributions, dtype=float), self._priors()])
+            return table[winners]
+
+        degrees = self.rule_base.compute_association_degrees(X)
+        consequents = np.asarray(self.rule_base.get_consequents(), dtype=int)
+        beliefs = np.zeros((X.shape[0], self.nclasses_))
+        for consequent in range(self.nclasses_):
+            columns = degrees[:, consequents == consequent]
+            if columns.shape[1]:
+                beliefs[:, consequent] = columns.max(axis=1)
+        return _proba.belief_probabilities(beliefs, self._priors(),
+                                           getattr(self.rule_base, 'proba_weights', None))
+
+
+    def explainable_predict(self, X) -> rl.ExplainedPrediction:
+        """Predictions with the winning rule of each sample and its association degree."""
+        if self.mixture is not None:
+            raise ValueError('No single rule decides a prediction of an additive model; use contributions(X).')
+        prediction, winners, association, confidence = self.rule_base.explainable_predict(self._inputs(X))
+        return rl.ExplainedPrediction(self.classes_[prediction], winners, association, confidence)
+
+
+    def print_rules(self, return_rules: bool = False, bootstrap_results: bool = False):
+        """Prints the rules, or returns their text; an additive model lists each rule with its class weights."""
+        if self.mixture is not None:
+            text = self.mixture.describe(self.rule_base, class_names=[str(label) for label in self.classes_])
+            if return_rules:
+                return text
+            print(text)
+            return None
+        return self.rule_base.print_rules(return_rules=return_rules, bootstrap_results=bootstrap_results)
+
+
+    def complexity(self) -> dict:
+        """
+        Size of the model: ``n_rules``, ``n_conditions`` (antecedent conditions over all the rules),
+        ``mean_rule_length`` and ``n_features_used``. Counted from the rules' conditions
+        (:func:`ex_fuzzy.rules.rule_condition_arrays`), without a rules x features matrix.
+        """
+        rules_list = self.rule_base.get_rules()
+        if not rules_list:
+            return dict(n_rules=0, n_conditions=0, mean_rule_length=0.0, n_features_used=0)
+        indptr, features, _ = rl.rule_condition_arrays(rules_list)
+        lengths = np.diff(indptr)
+        return dict(n_rules=len(rules_list), n_conditions=int(lengths.sum()),
+                    mean_rule_length=float(lengths.mean()), n_features_used=int(np.unique(features).size))
+
+
+def _tree_leaves(tree_) -> tuple:
+    """Leaves of a fitted scikit-learn tree: their interval conditions and their value vectors."""
+    values = np.asarray(tree_.value, dtype=float)
+    # A classifier holds (nodes, 1, classes); a multi-output regressor (nodes, outputs, 1).
+    values = values[:, 0, :] if values.shape[1] == 1 else values[:, :, 0]
+    conditions, leaf_values = [], []
+    stack = [(0, {})]
+    while stack:
+        node, bounds = stack.pop()
+        left, right = tree_.children_left[node], tree_.children_right[node]
+        if left == right:  # a leaf
+            conditions.append(bounds)
+            leaf_values.append(values[node])
+            continue
+        feature, threshold = int(tree_.feature[node]), float(tree_.threshold[node])
+        low, high = bounds.get(feature, (-np.inf, np.inf))
+        # The right child goes first on the stack so that leaves come out left to right.
+        stack.append((right, {**bounds, feature: (max(low, threshold), high)}))
+        stack.append((left, {**bounds, feature: (low, min(high, threshold))}))
+    return conditions, np.array(leaf_values), values[0]
+
+
+def _distributions(values: np.ndarray) -> np.ndarray:
+    values = np.clip(np.atleast_2d(values), 0.0, None)
+    totals = values.sum(axis=1, keepdims=True)
+    totals[totals == 0] = 1.0
+    return values / totals
+
+
+def _snap_condition(variable: fs.fuzzyVariable, x: np.ndarray, low: float, high: float):
+    """Code of the condition of ``variable`` closest to ``low < x <= high`` on ``x`` (fuzzy Jaccard), or None."""
+    inside = ((x > low) & (x <= high)).astype(float)
+    memberships = np.asarray(variable.compute_memberships(x), dtype=float)
+    if memberships.ndim != 2:
+        raise ValueError('Snapping needs Type-1 linguistic variables.')
+    overlap = np.minimum(memberships, inside).sum(axis=1)
+    union = np.maximum(memberships, inside).sum(axis=1)
+    similarity = np.divide(overlap, union, out=np.zeros_like(overlap), where=union > 0)
+    best = int(np.argmax(similarity))
+    return best if similarity[best] > 0 else None
+
+
+def _snapped_rule_base(conditions: list, consequents: np.ndarray, partitions: list, X: np.ndarray,
+                       y_index: np.ndarray, n_classes: int, class_names: list) -> rl.MasterRuleBase:
+    """The rules rewritten with the conditions of ``partitions``, scored on ``(X, y_index)``."""
+    if len(partitions) != X.shape[1]:
+        raise ValueError(f'{len(partitions)} linguistic variables for {X.shape[1]} features.')
+    cache = {}
+    coded = []
+    for rule_conditions, consequent in zip(conditions, consequents):
+        codes = [-1] * X.shape[1]
+        for feature, interval in rule_conditions.items():
+            key = (feature, interval)
+            if key not in cache:
+                cache[key] = _snap_condition(partitions[feature], X[:, feature], *interval)
+            codes[feature] = cache[key]
+        # A condition that covers no reference sample has no counterpart: the rule is dropped.
+        if rule_conditions and all(code is not None for code in codes):
+            coded.append((codes, int(consequent), None))
+    master, _ = _master_rule_base(partitions, coded, n_classes, class_names, ds_mode=0)
+    master.class_priors = np.bincount(y_index, minlength=n_classes) / len(y_index)
+    eval_rules.evalRuleBase(master, X, y_index).add_rule_weights()
+    return master
+
+
+def _import_leaves(tree_, classes, X, y, feature_names, class_names, partitions, source_predict) -> RuleBasedClassifier:
+    conditions, leaf_values, root_values = _tree_leaves(tree_)
+    distributions = _distributions(leaf_values)
+    consequents = np.argmax(distributions, axis=1)
+    n_classes = distributions.shape[1]
+    n_features = int(tree_.n_features)
+    classes = np.asarray(classes)
+    if class_names is None:
+        class_names = [value.item() if hasattr(value, 'item') else value for value in classes]
+
+    if partitions is None:
+        master, order = rule_base_from_intervals(
+            list(zip(conditions, consequents)), n_features, n_classes, feature_names=feature_names,
+            class_names=class_names, class_priors=_distributions(root_values)[0])
+        return RuleBasedClassifier(master, classes=classes, rule_distributions=distributions[order],
+                                   input_dtype=np.float32)
+
+    if X is None:
+        raise ValueError('A snapped import needs reference data X: it decides which linguistic condition '
+                         'is closest to each threshold, and scores the rules.')
+    X = np.asarray(getattr(X, 'values', X), dtype=float)
+    source = np.asarray(source_predict(X))
+    if y is None:
+        y_index = source
+    else:
+        lookup = {label: ix for ix, label in enumerate(classes.tolist())}
+        try:
+            y_index = np.array([lookup[label] for label in np.asarray(y).tolist()], dtype=int)
+        except KeyError as error:
+            raise ValueError(f'y has the label {error.args[0]!r}, which the source model does not know.') from None
+    master = _snapped_rule_base(conditions, consequents, partitions, X, y_index, n_classes, class_names)
+    model = RuleBasedClassifier(master, classes=classes)
+    agreement = float(np.mean(master.winning_rule_predict(X) == source))
+    model.fidelity_ = dict(agreement=agreement, n_rules_source=len(conditions),
+                           n_rules=len(master.get_rules()))
+    return model
+
+
+def import_tree(tree, X=None, y=None, feature_names: list = None, class_names: list = None,
+                partitions: list = None, rule_format: str = 'auto') -> RuleBasedClassifier:
+    """
+    Imports a fitted scikit-learn ``DecisionTreeClassifier`` as a native rule base, one rule per leaf.
+
+    Args:
+        tree: the fitted tree (single output).
+        X: reference data, needed only with ``partitions``; normally the tree's training data.
+        y: labels of ``X``, used to score the snapped rules; the tree's own predictions by default.
+        feature_names: names of the features; the tree's ``feature_names_in_`` or ``x0, x1, ...`` by default.
+        class_names: names of the consequents; the tree's class labels by default.
+        partitions: linguistic variables, one per feature (e.g. ``utils.construct_partitions(X)``). Given,
+            the import is snapped to their conditions (including ordinal and compound ones, if enabled);
+            otherwise it is exact.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'`` (see
+            :func:`rule_base_from_intervals`). It changes memory, not predictions.
+
+    Returns:
+        a :class:`RuleBasedClassifier`. Exact: it predicts the tree's labels and leaf probabilities.
+        Snapped: several leaves may become the same rule and ``fidelity_`` reports the share of ``X``
+        on which it still agrees with the tree (``agreement``) and the rule counts before and after.
+
+    Raises:
+        ValueError: for a multi-output tree, or a snapped import without ``X``.
+    """
+    rl.resolve_rule_format(rule_format, 0, 0)  # validates it before the import
+    if not hasattr(tree, 'tree_') or not hasattr(tree, 'classes_'):
+        raise ValueError('import_tree needs a fitted scikit-learn DecisionTreeClassifier.')
+    if getattr(tree, 'n_outputs_', 1) != 1:
+        raise ValueError('Multi-output trees are not supported.')
+    if feature_names is None and hasattr(tree, 'feature_names_in_'):
+        feature_names = list(tree.feature_names_in_)
+    classes = np.asarray(tree.classes_)
+    index_of = {label: ix for ix, label in enumerate(classes.tolist())}
+
+    def source_predict(X_ref):
+        return np.array([index_of[label] for label in tree.predict(X_ref).tolist()], dtype=int)
+
+    return _with_rule_format(
+        _import_leaves(tree.tree_, classes, X, y, feature_names, class_names, partitions, source_predict),
+        rule_format)
+
+
+def _with_rule_format(model: RuleBasedClassifier, rule_format: str) -> RuleBasedClassifier:
+    """``model`` with its rules in ``rule_format``. The import already chose the format for 'auto'; an explicit
+    one is applied afterwards: building the rules in 'auto' first costs no more, since 'auto' is dense only for
+    a small model and sparse for a large one."""
+    if rule_format != 'auto':
+        model.rule_base.set_rule_format(rule_format)
+    return model
+
+
+def _given_mixture(coef: np.ndarray, intercept: np.ndarray, rule_base: rl.MasterRuleBase) -> rule_mixture.RuleMixture:
+    """A RuleMixture that carries the given weights instead of fitted ones."""
+    mixture = rule_mixture.RuleMixture(C=np.inf)
+    mixture.coef_ = np.asarray(coef, dtype=float)
+    mixture.intercept_ = np.asarray(intercept, dtype=float)
+    mixture.duplicate_of_ = np.full(len(mixture.coef_), -1)
+    mixture.rule_keys_ = rule_mixture.rule_keys(rule_base)
+    return mixture
+
+
+def additive_rule_classifier(weighted_rules: list, intercept, n_features: int, classes=None, link: str = 'softmax',
+                             feature_names: list = None, input_dtype=None, rule_format: str = 'auto') -> RuleBasedClassifier:
+    """
+    Builds an exact additive rule model from crisp interval rules with one weight per class.
+
+    Args:
+        weighted_rules: one ``(conditions, weights)`` per rule: ``conditions`` as in
+            :func:`rule_base_from_intervals` and ``weights`` a vector with one entry per class.
+        intercept: bias of each class.
+        n_features: number of input features.
+        classes: label of each class; their indexes by default.
+        link: how the scores become probabilities (see :data:`LINKS`).
+        feature_names: names of the features.
+        input_dtype: see :class:`RuleBasedClassifier`.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'`` (see
+            :func:`rule_base_from_intervals`). It changes memory, not predictions.
+
+    Returns:
+        a :class:`RuleBasedClassifier` with additive inference. Rules with the same conditions are merged
+        (their weights add up) and a rule without conditions goes into the bias, so the model can have
+        fewer rules than were given. Each rule is filed under the class of its largest weight.
+    """
+    intercept = np.array(intercept, dtype=float)
+    n_classes = len(intercept)
+    merged = {}
+    for conditions, weights in weighted_rules:
+        weights = np.asarray(weights, dtype=float)
+        if weights.shape != (n_classes,):
+            raise ValueError(f'A rule has weights of shape {weights.shape}; expected {(n_classes,)}.')
+        conditions = {int(feature): (float(low), float(high)) for feature, (low, high) in dict(conditions).items()
+                      if not (np.isinf(low) and np.isinf(high))}
+        if not conditions:
+            intercept = intercept + weights
+            continue
+        key = tuple(sorted(conditions.items()))
+        merged[key] = merged[key] + weights if key in merged else weights
+    interval_rules = [(dict(key), int(np.argmax(weights))) for key, weights in merged.items()]
+    class_names = None if classes is None else [value.item() if hasattr(value, 'item') else value
+                                                for value in np.asarray(classes)]
+    master, order = rule_base_from_intervals(interval_rules, n_features, n_classes, feature_names=feature_names,
+                                             class_names=class_names, rule_format=rule_format)
+    coef = np.array(list(merged.values()), dtype=float).reshape(len(merged), n_classes)[order]
+    return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
+                               mixture=_given_mixture(coef, intercept, master))
+
+
+def _snapped_ensemble(conditions: list, classes: np.ndarray, partitions: list, X, source, mixture_C: float,
+                      non_negative: bool) -> RuleBasedClassifier:
+    """The leaves of an ensemble rewritten with the conditions of ``partitions``, with weights distilled from
+    the ensemble's probabilities on ``X``."""
+    if X is None:
+        raise ValueError('A snapped import needs reference data X: it decides which linguistic condition '
+                         'is closest to each threshold, and the rule weights are fitted on it.')
+    X = np.asarray(getattr(X, 'values', X), dtype=float)
+    if len(partitions) != X.shape[1]:
+        raise ValueError(f'{len(partitions)} linguistic variables for {X.shape[1]} features.')
+    n_classes = len(classes)
+    # The ensemble's own probabilities are the targets (distillation): its columns follow ``classes``.
+    targets = np.asarray(source.predict_proba(X), dtype=float)
+
+    cache, distinct = {}, {}
+    for rule_conditions in conditions:
+        codes = [-1] * X.shape[1]
+        for feature, interval in rule_conditions.items():
+            key = (feature, interval)
+            if key not in cache:
+                cache[key] = _snap_condition(partitions[feature], X[:, feature], *interval)
+            codes[feature] = cache[key]
+        if rule_conditions and all(code is not None for code in codes):
+            distinct.setdefault(tuple(codes), None)
+    names = [value.item() if hasattr(value, 'item') else value for value in classes]
+
+    # The weights decide the class a rule is filed under, so they are fitted before the final rule base exists.
+    draft, _ = _master_rule_base(partitions, [(list(codes), 0, None) for codes in distinct], n_classes, names, 1)
+    fitted = rule_mixture.RuleMixture(C=mixture_C, non_negative=non_negative).fit(
+        rule_mixture.rule_firing(draft, X), targets, n_classes)
+    consequents = np.argmax(fitted.coef_, axis=1) if len(distinct) else np.zeros(0, dtype=int)
+    master, order = _master_rule_base(
+        partitions, [(list(codes), int(consequent), None) for codes, consequent in zip(distinct, consequents)],
+        n_classes, names, 1)
+    master.class_priors = targets.mean(axis=0)
+    mixture = _given_mixture(fitted.coef_[order], fitted.intercept_, master)
+    mixture.C, mixture.non_negative = mixture_C, non_negative
+    model = RuleBasedClassifier(master, classes=classes, mixture=mixture, link='softmax')
+    model.fidelity_ = dict(n_rules_source=len(conditions), n_rules=len(master.get_rules()),
+                           **surrogate_fidelity(model, source, X))
+    return model
+
+
+def import_ensemble(model, feature_names: list = None, X=None, partitions: list = None,
+                    mixture_C: float = 1.0, non_negative: bool = False, rule_format: str = 'auto') -> RuleBasedClassifier:
+    """
+    Imports a fitted scikit-learn ``RandomForestClassifier``, ``ExtraTreesClassifier`` or
+    ``GradientBoostingClassifier`` as an exact additive rule model: one rule per distinct leaf.
+
+    With ``partitions`` the import is snapped instead: every leaf is rewritten with the closest linguistic
+    conditions on ``X`` (see :func:`import_tree`), leaves that become the same rule are merged, and, since the
+    ensemble's weights no longer belong to the changed rules, one weight per rule and class is refitted as a
+    mixture of rules (:class:`ex_fuzzy.rule_mixture.RuleMixture`, ``link='softmax'``). The refit distils the
+    ensemble: its targets are the ensemble's ``predict_proba`` on ``X``, not labels, so the rules learn the
+    ensemble's confidence as well as its decisions.
+
+    A forest's rule weights are the class shares of the leaf divided by the number of trees, so the scores
+    are the forest's probabilities (``link='identity'``). A boosting model's rule weights are its leaf values
+    times the learning rate, in log-odds, and its bias is the model's initial prediction
+    (``link='softmax'``); a binary one has all its weights on the second class.
+
+    Args:
+        model: the fitted ensemble.
+        feature_names: names of the features; the model's ``feature_names_in_`` or ``x0, x1, ...``. Not
+            used by a snapped import, whose variables are ``partitions``.
+        X: reference data of a snapped import, on which the weights are distilled; normally the training data.
+            It need not be labelled.
+        partitions: Type-1 linguistic variables, one per feature; given, the import is snapped.
+        mixture_C: inverse L2 strength of the weight refit of a snapped import.
+        non_negative: constrain the refitted weights to be >= 0.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'`` (see
+            :func:`rule_base_from_intervals`). It changes memory, not predictions. An exact import of a forest on many
+            features is the case 'auto' switches to sparse for.
+
+    Returns:
+        a :class:`RuleBasedClassifier`. Exact: its labels equal the ensemble's and its probabilities equal
+        them up to floating-point rounding; it is as large as the ensemble, so read ``complexity()`` before
+        calling it interpretable. Snapped: usually far smaller, with ``fidelity_``
+        (:func:`surrogate_fidelity` against the ensemble on ``X``, and the rule counts before and after).
+
+    Raises:
+        TypeError: for another kind of model.
+        ValueError: for a boosting model whose initial prediction depends on the input.
+    """
+    rl.resolve_rule_format(rule_format, 0, 0)  # validates it before the import
+    trees = getattr(model, 'estimators_', None)
+    if trees is None or not hasattr(model, 'classes_') or getattr(model, 'n_outputs_', 1) != 1:
+        raise TypeError('import_ensemble needs a fitted single-output scikit-learn forest or gradient boosting '
+                        'classifier.')
+    classes = np.asarray(model.classes_)
+    n_classes, n_features = len(classes), int(model.n_features_in_)
+    if feature_names is None and hasattr(model, 'feature_names_in_'):
+        feature_names = list(model.feature_names_in_)
+
+    weighted = []
+    if hasattr(model, 'learning_rate') and isinstance(trees, np.ndarray):
+        # Boosting: estimators_[stage, k] adds learning_rate * leaf value to the raw score of class k.
+        columns = [1] if trees.shape[1] == 1 else list(range(n_classes))
+        if len(columns) != trees.shape[1]:
+            raise TypeError('Unsupported gradient boosting layout.')
+        staged = np.zeros((2, n_classes))
+        for stage in trees:
+            for column, tree in zip(columns, stage):
+                conditions, leaf_values, _ = _tree_leaves_raw(tree.tree_)
+                for rule_conditions, value in zip(conditions, leaf_values):
+                    weights = np.zeros(n_classes)
+                    weights[column] = model.learning_rate * value
+                    weighted.append((rule_conditions, weights))
+                staged[:, column] += model.learning_rate * tree.predict(_probe_inputs(n_features))
+        raw = np.asarray(model.decision_function(_probe_inputs(n_features)), dtype=float)
+        full = np.zeros((2, n_classes))
+        full[:, columns] = raw.reshape(2, len(columns))
+        baseline = full - staged
+        if not np.allclose(baseline[0], baseline[1]):
+            raise ValueError('The initial prediction of this boosting model depends on the input (a custom '
+                             'init estimator), so it has no constant bias.')
+        intercept, link = baseline[0], 'softmax'
+    elif all(hasattr(tree, 'tree_') and hasattr(tree, 'predict_proba') for tree in trees):
+        for tree in trees:
+            conditions, leaf_values, _ = _tree_leaves(tree.tree_)
+            for rule_conditions, shares in zip(conditions, _distributions(leaf_values)):
+                weighted.append((rule_conditions, shares / len(trees)))
+        intercept, link = np.zeros(n_classes), 'identity'
+    else:
+        raise TypeError(f'{type(model).__name__} is not a supported ensemble.')
+
+    if partitions is not None:
+        return _with_rule_format(_snapped_ensemble([conditions for conditions, _ in weighted], classes, partitions,
+                                                   X, model, mixture_C, non_negative), rule_format)
+    return additive_rule_classifier(weighted, intercept, n_features, classes=classes, link=link,
+                                    feature_names=feature_names, input_dtype=np.float32, rule_format=rule_format)
+
+
+def _probe_inputs(n_features: int) -> np.ndarray:
+    """Two different inputs, to read a boosting model's constant initial prediction off its public API."""
+    return np.vstack([np.zeros(n_features), np.ones(n_features)])
+
+
+def _tree_leaves_raw(tree_) -> tuple:
+    """Leaves of a single-output regression tree, with scalar values."""
+    conditions, leaf_values, root = _tree_leaves(tree_)
+    return conditions, leaf_values[:, 0], root
+
+
+def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
+    """
+    The given rule model as a :class:`RuleBasedClassifier`.
+
+    Accepts a ``RuleBasedClassifier`` (returned as it is), a ``MasterRuleBase``, an Ex-Fuzzy classifier with
+    a ``rule_base``, with winning-rule or mixture inference, a fitted scikit-learn decision tree (``kwargs``
+    go to :func:`import_tree`, ``rule_format`` included) and a fitted scikit-learn forest or gradient boosting
+    classifier (:func:`import_ensemble`). Native rule bases and mixtures are shared with the model, not copied,
+    so their rule format is left as it is (``MasterRuleBase.set_rule_format`` changes it).
+
+    Raises:
+        TypeError: for a model with no rule form here.
+    """
+    if isinstance(model, RuleBasedClassifier):
+        return model
+    if isinstance(model, rl.MasterRuleBase):
+        return RuleBasedClassifier(model)
+    if hasattr(model, 'tree_'):
+        return import_tree(model, **kwargs)
+    if hasattr(model, 'estimators_'):
+        return import_ensemble(model, **kwargs)
+    rule_base = getattr(model, 'rule_base', None)
+    if not isinstance(rule_base, rl.MasterRuleBase):
+        # The mining classifiers keep their fitted rule base under the scikit-learn name.
+        rule_base = getattr(model, 'rule_base_', None)
+    if isinstance(rule_base, rl.MasterRuleBase):
+        mixture = model._fitted_mixture() if getattr(model, 'inference', None) == 'mixture' else None
+        return RuleBasedClassifier(rule_base, classes=getattr(model, 'classes_', None), mixture=mixture)
+    raise TypeError(f'{type(model).__name__} has no rule form: pass a rule base, an Ex-Fuzzy classifier or a '
+                    'scikit-learn tree, forest or gradient boosting model, or explain it with fit_surrogate.')
+
+
+def surrogate_fidelity(surrogate, model, X) -> dict:
+    """
+    How closely ``surrogate`` follows ``model`` on ``X``.
+
+    Returns:
+        dict with ``agreement``, the share of samples with the same predicted label, and, when both give
+        probabilities with the same classes, ``mean_total_variation``: the mean over the samples of half the
+        L1 distance between the two class distributions (0 identical, 1 disjoint).
+    """
+    out = dict(agreement=float(np.mean(np.asarray(surrogate.predict(X)) == np.asarray(model.predict(X)))))
+    if hasattr(model, 'predict_proba') and hasattr(surrogate, 'predict_proba'):
+        ours, theirs = surrogate.predict_proba(X), np.asarray(model.predict_proba(X), dtype=float)
+        if ours.shape == theirs.shape:
+            out['mean_total_variation'] = float(np.mean(0.5 * np.abs(ours - theirs).sum(axis=1)))
+    return out
+
+
+def fit_surrogate(model, X, max_leaf_nodes: int = 8, partitions: list = None, feature_names: list = None,
+                  random_state=None, rule_format: str = 'auto', **tree_params) -> RuleBasedClassifier:
+    """
+    Explains a fitted classifier with a small rule base that imitates its class probabilities.
+
+    A regression tree is fitted to ``model.predict_proba(X)`` (one output per class), so the rules follow
+    how sure the model is, not only which class it picks; each rule keeps the mean probabilities of its
+    region and predicts its largest one. A model without ``predict_proba`` is imitated from its labels,
+    with a warning.
+
+    Args:
+        model: the fitted classifier to explain (``predict_proba`` or ``predict``, and ``classes_`` if any).
+        X: data on which the model is imitated; it need not be labelled.
+        max_leaf_nodes: number of rules of the surrogate before snapping.
+        partitions: linguistic variables to snap the rules to (see :func:`import_tree`); exact otherwise.
+        feature_names: names of the features; the columns of a DataFrame ``X``, or ``x0, x1, ...``.
+        random_state: seed of the tree.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'`` (see
+            :func:`rule_base_from_intervals`). It changes memory, not predictions.
+        **tree_params: other ``DecisionTreeRegressor`` parameters.
+
+    Returns:
+        a :class:`RuleBasedClassifier` with ``fidelity_``: :func:`surrogate_fidelity` on ``X`` (measure it on
+        held-out data too), plus the rule counts of a snapped import.
+    """
+    from sklearn.tree import DecisionTreeRegressor
+
+    rl.resolve_rule_format(rule_format, 0, 0)  # validates it before the fit
+    if feature_names is None and hasattr(X, 'columns'):
+        feature_names = [str(column) for column in X.columns]
+    X_array = np.asarray(getattr(X, 'values', X), dtype=float)
+
+    if hasattr(model, 'predict_proba'):
+        target = np.asarray(model.predict_proba(X), dtype=float)
+        classes = np.asarray(getattr(model, 'classes_', np.arange(target.shape[1])))
+    else:
+        warnings.warn('The model has no predict_proba: the surrogate imitates its labels.', stacklevel=2)
+        labels = np.asarray(model.predict(X))
+        classes = np.asarray(getattr(model, 'classes_', np.unique(labels)))
+        target = (labels[:, None] == classes[None, :]).astype(float)
+    if target.ndim != 2 or target.shape[1] < 2:
+        raise ValueError('The model must give at least two classes.')
+
+    tree = DecisionTreeRegressor(max_leaf_nodes=max_leaf_nodes, random_state=random_state, **tree_params)
+    tree.fit(X_array, target)
+
+    def source_predict(X_ref):
+        return np.argmax(tree.predict(X_ref), axis=1)
+
+    surrogate = _with_rule_format(_import_leaves(tree.tree_, classes, X_array if partitions is not None else None,
+                                                 None, feature_names, None, partitions, source_predict), rule_format)
+    snapped = getattr(surrogate, 'fidelity_', {})
+    surrogate.fidelity_ = {**{key: value for key, value in snapped.items() if key != 'agreement'},
+                           **surrogate_fidelity(surrogate, model, X)}
+    return surrogate
+
+
+def _plain(value):
+    """A NumPy scalar or array as plain Python data, for JSON."""
+    if value is None:
+        return None
+    return np.asarray(value).tolist()
+
+
+def save_rule_classifier(model) -> str:
+    """
+    A :class:`RuleBasedClassifier` (or anything :func:`as_rule_classifier` accepts) as JSON text.
+
+    Everything that decides its predictions is kept: the linguistic variables (in the text format of
+    :mod:`ex_fuzzy.persistence`, crisp interval sets included), the rules as condition codes with their
+    scores and weights, the inference mode, the class priors and labels, the probability weights, the rule
+    distributions, and the weights of an additive model. Floats are written exactly, so the loaded model predicts the same.
+    Bootstrap and permutation statistics of the rules are not kept.
+
+    A model with dense rules is written as version 1, with the codes of every feature (``antecedents``). One
+    with sparse rules (see ``ex_fuzzy.rules.RULE_FORMATS``) is written as version 2, with the
+    ``[feature, code]`` pairs of each rule's conditions (``conditions``), so the text grows with the
+    conditions, not with rules x features; versions of the library before 2 reject it with a clear error.
+
+    Raises:
+        ValueError: for general Type-2 variables, which the text format does not hold.
+    """
+    model = as_rule_classifier(model)
+    master = model.rule_base
+    if master.fuzzy_type() == fs.FUZZY_SETS.gt2:
+        raise ValueError('General Type-2 rule bases cannot be saved.')
+    sparse = master.rule_format != 'dense'
+
+    def antecedents_of(rule) -> dict:
+        if sparse:
+            return dict(conditions=[[int(feature), int(code)] for feature, code in zip(*rule.used_antecedents())])
+        return dict(antecedents=list(rule.antecedents))
+
+    rule_bases = []
+    for base in master.get_rulebases():
+        rule_bases.append([dict(**antecedents_of(rule), modifiers=_plain(rule.modifiers),
+                                **{name: _plain(getattr(rule, name)) for name in ('score', 'weight', 'accuracy')
+                                   if hasattr(rule, name)})
+                           for rule in base.get_rules()])
+    mixture = model.mixture
+    document = dict(
+        format='ex_fuzzy.rule_classifier', version=2 if sparse else 1, fuzzy_type=master.fuzzy_type().name,
+        variables=persistence.save_fuzzy_variables(master.antecedents), rule_bases=rule_bases,
+        consequent_names=[_plain(name) for name in master.get_consequents_names()], ds_mode=int(master.ds_mode),
+        allow_unknown=bool(master.allow_unknown), class_priors=_plain(master.class_priors),
+        proba_weights=_plain(getattr(master, 'proba_weights', None)),
+        classes=_plain(model.classes_), rule_distributions=_plain(model.rule_distributions),
+        input_dtype=None if model.input_dtype is None else np.dtype(model.input_dtype).name, link=model.link,
+        mixture=None if mixture is None else dict(coef=_plain(mixture.coef_), intercept=_plain(mixture.intercept_),
+                                                  C=float(mixture.C), non_negative=bool(mixture.non_negative)))
+    if sparse:
+        document['rule_format'] = 'sparse'
+    return json.dumps(document)
+
+
+def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassifier:
+    """
+    The :class:`RuleBasedClassifier` written by :func:`save_rule_classifier`.
+
+    Args:
+        text: the JSON text.
+        rule_format: format of the loaded rules: None (default) keeps the saved one (dense for version 1,
+            sparse for version 2), or ``'auto'``, ``'dense'``, ``'sparse'`` (see
+            :func:`ex_fuzzy.rules.resolve_rule_format`). Sparse rules are built from the saved conditions
+            without a dense list.
+
+    Raises:
+        ValueError: if the text is not such a document, or for an unknown ``rule_format``.
+    """
+    document = json.loads(text)
+    if not isinstance(document, dict) or document.get('format') != 'ex_fuzzy.rule_classifier':
+        raise ValueError('Not a rule classifier written by save_rule_classifier.')
+    if document.get('version') not in (1, 2):
+        raise ValueError(f"Unknown rule classifier version {document.get('version')!r}.")
+    variables = persistence.load_fuzzy_variables(document['variables'])
+    fuzzy_type = fs.FUZZY_SETS[document['fuzzy_type']]
+    n_features = len(variables)
+    if rule_format is None:
+        rule_format = document.get('rule_format', 'dense')
+    rule_format = rl.resolve_rule_format(rule_format, sum(len(saved) for saved in document['rule_bases']), n_features)
+    bases = []
+    for consequent, saved_rules in enumerate(document['rule_bases']):
+        rules_list = []
+        for saved in saved_rules:
+            modifiers = saved.get('modifiers')
+            codes = ({int(feature): int(code) for feature, code in saved['conditions']} if 'conditions' in saved
+                     else saved['antecedents'])
+            rule = _make_rule(codes, consequent, n_features, rule_format)
+            rule.modifiers = None if modifiers is None else np.array(modifiers)
+            for name in ('score', 'weight', 'accuracy'):
+                if name in saved:
+                    value = saved[name]
+                    setattr(rule, name, np.array(value) if isinstance(value, list) else value)
+            rules_list.append(rule)
+        bases.append(persistence._build_rule_base(fuzzy_type, variables, rules_list))
+    master = rl.MasterRuleBase(bases, consequent_names=document['consequent_names'], ds_mode=document['ds_mode'],
+                               allow_unknown=document['allow_unknown'])
+    if document['class_priors'] is not None:
+        master.class_priors = np.array(document['class_priors'], dtype=float)
+    if document.get('proba_weights') is not None:
+        master.proba_weights = tuple(float(weight) for weight in document['proba_weights'])
+    mixture = None
+    if document['mixture'] is not None:
+        saved = document['mixture']
+        n_classes = len(document['rule_bases'])
+        mixture = _given_mixture(np.array(saved['coef'], dtype=float).reshape(-1, n_classes), saved['intercept'],
+                                 master)
+        mixture.C, mixture.non_negative = saved['C'], saved['non_negative']
+    distributions = document['rule_distributions']
+    return RuleBasedClassifier(
+        master, classes=np.array(document['classes']), mixture=mixture, link=document['link'],
+        rule_distributions=None if distributions is None else np.array(distributions, dtype=float),
+        input_dtype=None if document['input_dtype'] is None else np.dtype(document['input_dtype']).type)

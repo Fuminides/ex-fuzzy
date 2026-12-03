@@ -32,8 +32,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from ._fitness import (_as_score, _association, _class_counts, _macro_f1, _majority_class,
-                       _penalized_objective)
+from ._fitness import (_as_score, _association, _class_counts, _decoded_conditions, _macro_f1,
+                       _majority_class, _penalized_objective)
 
 #: NumPy's pairwise sum adds runs of at most this many values without splitting them.
 _PAIRWISE_BLOCK = 128
@@ -412,6 +412,6 @@ def score_candidate(decoded, firing_rows: Callable, y: np.ndarray, n_classes: in
             prediction[np.max(association, axis=1) == 0.0] = uncovered
             counts = _add_counts(counts, _class_counts(y[start:stop], prediction, n_classes))
     covered = np.count_nonzero(np.bincount(consequents, minlength=n_classes))
-    conditions = np.count_nonzero(antecedents != -1)
+    conditions = _decoded_conditions(antecedents)
     return _as_score(_penalized_objective(_macro_f1(*counts), covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))

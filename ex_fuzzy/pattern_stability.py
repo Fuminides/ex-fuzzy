@@ -69,7 +69,7 @@ def rule_keys(mrule_base: rl.MasterRuleBase) -> list[tuple]:
         for rule in rule_base.get_rules():
             antecedents = tuple(sorted(
                 (names[ix], term_names[ix][int(term)])
-                for ix, term in enumerate(rule.antecedents) if term != -1))
+                for ix, term in zip(*rule.used_antecedents())))
             keys.add((antecedents, label))
     return sorted(keys, key=_key_order)
 
