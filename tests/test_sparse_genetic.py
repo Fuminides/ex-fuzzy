@@ -303,29 +303,35 @@ def test_a_wide_sparse_search_holds_no_rules_by_features_array():
     assert model.predict(X).shape == (len(X),)
 
 
-def test_t2_decoding_skips_the_genes_of_a_constant_categorical_column():
-    # A constant column is a categorical variable with one category, which has 2 membership genes in a Type-2
-    # chromosome. The partitions of the other variables are decoded from their own genes, as without the column.
+@pytest.mark.parametrize('kind', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+def test_decoding_skips_the_genes_of_a_constant_categorical_column(kind):
+    # A constant column is a categorical variable with one category, which has 3 membership genes in a Type-1
+    # chromosome and 2 in a Type-2 one. The partitions of the other variables are decoded from their own genes,
+    # as without the column.
     X, y = make_classification(200, 5, n_informative=3, n_redundant=0, n_classes=3, random_state=0)
     widened = np.column_stack([np.zeros(len(X)), X])
-    kind = fs.FUZZY_SETS.t2
     plain = evf.FitRuleBase(X, y, nRules=6, nAnts=2, n_classes=3, fuzzy_type=kind, n_linguistic_variables=3)
     padded = evf.FitRuleBase(widened, y, nRules=6, nAnts=2, n_classes=3, fuzzy_type=kind,
                              n_linguistic_variables=3, categorical_mask=np.r_[1, np.zeros(5)])
     assert padded.n_lv_possible[0] == 1
+    skipped = evf._partition_genes(1, kind)
+    assert skipped == (3 if kind == fs.FUZZY_SETS.t1 else 2)
     start = 2 * 6 * 2
     for gene in _genes(plain, count=5):
         memberships = gene[start:plain._consequent_pointer(kind)]
         other = np.zeros(padded.n_var, dtype=int)
-        other[start + 2:padded._consequent_pointer(kind)] = memberships
+        other[start + skipped:padded._consequent_pointer(kind)] = memberships
         other[padded._consequent_pointer(kind):] = -1  # consequents that are not membership genes
         expected = plain._decode_membership_functions(gene, kind)
         decoded = padded._decode_membership_functions(other, kind)
         assert decoded[0] is padded.categorical_variables[0]
         for variable, reference in zip(decoded[1:], expected):
             for fuzzy_set, reference_set in zip(variable.linguistic_variables, reference.linguistic_variables):
-                assert np.array_equal(fuzzy_set.secondMF_lower, reference_set.secondMF_lower)
-                assert np.array_equal(fuzzy_set.secondMF_upper, reference_set.secondMF_upper)
+                if kind == fs.FUZZY_SETS.t1:
+                    assert np.array_equal(fuzzy_set.membership_parameters, reference_set.membership_parameters)
+                else:
+                    assert np.array_equal(fuzzy_set.secondMF_lower, reference_set.secondMF_lower)
+                    assert np.array_equal(fuzzy_set.secondMF_upper, reference_set.secondMF_upper)
     model = evf.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=kind, n_gen=2, pop_size=8, random_state=0)
     model.fit(widened, y)
     assert model.predict(widened).shape == (len(y),)
