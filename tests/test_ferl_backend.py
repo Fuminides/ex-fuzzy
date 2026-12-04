@@ -9,7 +9,7 @@ from ex_fuzzy import _ferl_backend
 
 
 def require_native():
-    return pytest.importorskip('_ferl_kernels')
+    return pytest.importorskip('ex_fuzzy._ferl_kernels')
 
 
 def test_default_backend_and_clone_need_no_extension(monkeypatch):
