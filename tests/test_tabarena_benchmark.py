@@ -694,3 +694,18 @@ def test_imported_baselines_have_an_exact_rule_form_and_a_report(blobs, name, n_
 
 def test_rulefit_predicts_with_its_rules_alone():
     assert bench.REGISTRY['imodels-rulefit'].configuration['include_linear'] is False
+
+
+def test_the_harness_measures_its_own_checkout(tmp_path):
+    """Not an installed copy of ex_fuzzy (BURRITA has an old one in site-packages); the record says which."""
+    import os
+    import subprocess
+    script = ('import sys; sys.path.insert(0, sys.argv[1]); import benchmark_tabarena as b, ex_fuzzy, json; '
+              'print(json.dumps([ex_fuzzy.__file__, b.environment()["ex_fuzzy_code"]]))')
+    environment = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
+    found = subprocess.run([sys.executable, '-c', script, str(BENCHMARKS)], cwd=tmp_path, env=environment,
+                           capture_output=True, text=True, check=True)
+    imported, code = json.loads(found.stdout.strip().splitlines()[-1])
+    checkout = BENCHMARKS.parent / 'ex_fuzzy'
+    assert Path(imported).parent == checkout and code['path'] == str(checkout)
+    assert code['commit'] is None or len(code['commit']) == 40

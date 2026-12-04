@@ -80,6 +80,8 @@ import warnings
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The checkout this file belongs to is what is measured, whatever ex_fuzzy is installed, as in the tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import benchmark_keel as keel  # noqa: E402
 import beyondarena_tasks  # noqa: E402
 from beyondarena_tasks import BeyondArenaTask  # noqa: E402
