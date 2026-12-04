@@ -5,6 +5,14 @@ gives the state of the art on these tasks, but it records no model size, so the
 interpretable baselines are rerun here, on TabArena's own splits and with its
 metric, with the size of every fitted model next to its score.
 
+Two benchmarks of the TabArena code base can be run (``--benchmark``):
+``tabarena-v0.1`` (the default, ``tabarena_tasks.py``: 38 tasks, data and splits
+from OpenML) and ``beyondarena`` (``beyondarena_tasks.py``: 98 tasks, data and
+official splits from the Hugging Face dataset ``TabArena/BeyondArena``, pinned to a
+revision and checked against the file hashes in ``beyondarena_tasks.csv``). Their
+results go to separate folders, ``benchmarks/results/tabarena/`` and
+``benchmarks/results/beyondarena/``.
+
 The unit of work is one ``(task, method, repeat, fold)``. Each unit writes one JSON
 file under ``benchmarks/results/tabarena/<task>/`` and a unit that already has a
 file is skipped, so a run can be stopped, resumed and spread over several
@@ -12,21 +20,25 @@ processes (``--tasks``, ``--methods``, ``--shard i/n``). One line starting with
 ``[k/N]`` is printed per finished unit. Aggregate with
 ``benchmarks/aggregate_tabarena.py``.
 
-Protocol (see ``tabarena_tasks.py`` for the sources): the 38 classification tasks
-of TabArena-v0.1, OpenML suite 457; the stratified 3-fold cross-validation that
-each OpenML task defines, 10 repeats under 2,500 rows and 3 above (``--protocol
-full``), or the first split of every task (``--protocol lite``, the default,
-which is TabArena-Lite). TabArena's metric is ROC AUC on binary tasks and
-log-loss on multiclass ones; accuracy, balanced accuracy, log-loss and ROC AUC
-are recorded for every unit.
+Protocol of TabArena-v0.1 (see ``tabarena_tasks.py`` for the sources): the 38
+classification tasks of OpenML suite 457; the stratified 3-fold cross-validation
+that each OpenML task defines, 10 repeats under 2,500 rows and 3 above
+(``--protocol full``), or the first split of every task (``--protocol lite``, the
+default, which is TabArena-Lite). BeyondArena: the splits its curators publish per
+dataset, IID, temporal or grouped, with ``lite`` (the first split), ``core2k`` (the
+splits of its leaderboard) and ``full``. Both use ROC AUC on binary tasks and
+log-loss on multiclass ones; accuracy, balanced accuracy, log-loss and ROC AUC are
+recorded for every unit.
 
 Preprocessing is the same for every method and is fitted on the training fold
 only (:class:`Preprocessor`): numeric columns take the training median where a
 value is missing, plus a 0/1 indicator column when the training fold has missing
 values in that column; categorical columns become the integer codes of their
 levels, in the order the dataset declares them, with one extra code shared by
-missing values and levels the training fold never saw; columns that are constant
-in the training fold are dropped. Every method receives that one numeric matrix
+missing values and levels the training fold never saw; dates and times become
+seconds since 1970 and are then numeric columns; columns that are constant in the
+training fold are dropped. Text columns (9 BeyondArena datasets) are read as
+categorical columns like any other string: no method here reads text. Every method receives that one numeric matrix
 and nothing else: no categorical mask is passed on, so the Ex-Fuzzy learners
 decide by their own defaults which columns to treat as categorical, as in the
 KEEL benchmark. Logistic regression standardizes inside its own pipeline.
@@ -69,10 +81,21 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark_keel as keel  # noqa: E402
+import beyondarena_tasks  # noqa: E402
+from beyondarena_tasks import BeyondArenaTask  # noqa: E402
+import tabarena_tasks  # noqa: E402
 from tabarena_tasks import FOLDS, PROTOCOLS, TASKS, TabArenaTask, get_task  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUTPUT = ROOT / 'benchmarks' / 'results' / 'tabarena'
+#: The task table of each benchmark: a module with TASKS, get_task, PROTOCOLS, SOURCE and RETRIEVED.
+BENCHMARKS = {'tabarena-v0.1': tabarena_tasks, 'beyondarena': beyondarena_tasks}
+DEFAULT_BENCHMARK = 'tabarena-v0.1'
+#: The split source each benchmark publishes: results on it can be set next to its leaderboard split by split.
+OFFICIAL_SPLITS = {'tabarena-v0.1': 'openml', 'beyondarena': 'beyondarena'}
+DEFAULT_OUTPUTS = {'tabarena-v0.1': ROOT / 'benchmarks' / 'results' / 'tabarena',
+                   'beyondarena': ROOT / 'benchmarks' / 'results' / 'beyondarena'}
+DEFAULT_OUTPUT = DEFAULT_OUTPUTS[DEFAULT_BENCHMARK]
+ALL_PROTOCOLS = tuple(dict.fromkeys(name for module in BENCHMARKS.values() for name in module.PROTOCOLS))
 
 #: Leaf counts of the size-capped decision trees.
 TREE_SIZES = (4, 8, 16, 32)
@@ -88,10 +111,18 @@ REPORT_MAX_ENTRIES = 2 ** 25
 REPORT_MIN_SAMPLES = 500
 #: Most rules the report lists one by one; a larger model keeps the summary.
 REPORT_MAX_RULE_ROWS = 1000
-SPLIT_SOURCES = ('openml', 'local')
+SPLIT_SOURCES = ('openml', 'beyondarena', 'local')
 
 
 # --------------------------------------------------------------------------- tasks
+
+def benchmark_tasks(benchmark: str):
+    """The task table of a benchmark."""
+    try:
+        return BENCHMARKS[benchmark]
+    except KeyError:
+        raise ValueError(f'Unknown benchmark {benchmark!r}; use one of {list(BENCHMARKS)}.') from None
+
 
 @dataclass
 class TaskData:
@@ -118,16 +149,26 @@ def local_split(y: np.ndarray, repeat: int, fold: int, seed: int = 0) -> tuple:
     return list(splitter.split(np.zeros(len(y)), y))[fold]
 
 
-def load_task(task: TabArenaTask, splits: str = 'openml', cache_dir: str | None = None) -> TaskData:
-    """Download (or read from OpenML's cache) one task.
+def load_task(task, splits: str | None = None, cache_dir: str | None = None) -> TaskData:
+    """Download (or read from the cache) one task.
 
     Args:
-        task: the task to load.
-        splits: ``'openml'`` for the task's own splits, the ones TabArena uses, or
-            ``'local'`` for :func:`local_split`.
-        cache_dir: OpenML cache directory; OpenML's default (``~/.openml``) when None.
+        task: the task to load, of TabArena-v0.1 or of BeyondArena.
+        splits: TabArena-v0.1: ``'openml'`` (the default) for the task's own splits,
+            the ones TabArena uses, or ``'local'`` for :func:`local_split`.
+            BeyondArena: only its published splits, ``'beyondarena'``.
+        cache_dir: OpenML's cache directory (OpenML's default, ``~/.openml``, when
+            None) or the folder of the BeyondArena files (:func:`beyondarena_cache`).
             It must stay outside the repository.
     """
+    if isinstance(task, BeyondArenaTask):
+        if splits not in (None, 'beyondarena'):
+            raise ValueError(f'BeyondArena is run on its published splits only, not {splits!r}: they are '
+                             'temporal or grouped on some datasets, which a shuffled split would break.')
+        return load_beyondarena_task(task, cache_dir)
+    splits = splits or 'openml'
+    if splits == 'beyondarena':
+        raise ValueError('The BeyondArena splits belong to the BeyondArena tasks (--benchmark beyondarena).')
     try:
         import openml
     except ImportError as error:
@@ -165,13 +206,134 @@ def load_task(task: TabArenaTask, splits: str = 'openml', cache_dir: str | None 
     return TaskData(task, frame.reset_index(drop=True), y, [str(name) for name in class_names], split, splits)
 
 
+def beyondarena_cache(cache_dir: str | None = None) -> Path:
+    """Where the BeyondArena files are kept: ``cache_dir``, ``EX_FUZZY_BEYONDARENA_CACHE`` or
+    ``~/.cache/ex_fuzzy/beyondarena``, in a folder named after the pinned revision."""
+    root = cache_dir or os.environ.get('EX_FUZZY_BEYONDARENA_CACHE') or Path.home() / '.cache' / 'ex_fuzzy' / 'beyondarena'
+    return Path(root).expanduser() / beyondarena_tasks.HF_REVISION[:12]
+
+
+def _file_digest(path: Path, kind: str) -> str:
+    """``'sha256'``: the hash Hugging Face keeps for a large file; ``'git'``: the git blob id of a small one."""
+    import hashlib
+
+    digest = hashlib.sha256() if kind == 'sha256' else hashlib.sha1(b'blob %d\0' % path.stat().st_size)
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch_beyondarena_files(task: BeyondArenaTask, cache_dir: str | None = None) -> Path:
+    """The folder of one dataset's files, downloaded once at the pinned revision.
+
+    A file is kept only when its hash is the one in the task table, so a file in the
+    cache is the published one; a download that does not match raises.
+    """
+    import urllib.request
+
+    folder = beyondarena_cache(cache_dir) / task.path
+    expected = {beyondarena_tasks.TABLE_FILE: ('sha256', task.table_sha256),
+                beyondarena_tasks.DTYPES_FILE: ('git', task.dtypes_oid),
+                beyondarena_tasks.TASK_FILE: ('git', task.task_oid),
+                beyondarena_tasks.SPLITS_FILE: ('git', task.splits_oid)}
+    for name, (kind, digest) in expected.items():
+        target = folder / name
+        if target.exists():
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        url = (f'https://huggingface.co/datasets/{beyondarena_tasks.HF_REPO}/resolve/'
+               f'{beyondarena_tasks.HF_REVISION}/{task.path}/{name}')
+        staging = target.with_name(f'.{name}.{os.getpid()}')
+        request = urllib.request.Request(url, headers={'User-Agent': 'ex-fuzzy-benchmark'})
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response, open(staging, 'wb') as handle:
+                for block in iter(lambda: response.read(1 << 20), b''):
+                    handle.write(block)
+            found = _file_digest(staging, kind)
+            if found != digest:
+                raise ValueError(f'{task.name}: {name} from {url} has hash {found}, the task table expects '
+                                 f'{digest}.')
+            staging.replace(target)
+        finally:
+            staging.unlink(missing_ok=True)
+    return folder
+
+
+def load_beyondarena_task(task: BeyondArenaTask, cache_dir: str | None = None) -> TaskData:
+    """One BeyondArena dataset with its published splits.
+
+    The features are every column but the target and the group column(s); the
+    labels are the target's values, sorted by their text, as ``0..k-1``.
+    """
+    import pandas as pd
+
+    folder = fetch_beyondarena_files(task, cache_dir)
+    frame = pd.read_parquet(folder / beyondarena_tasks.TABLE_FILE)
+    declared = json.loads((folder / beyondarena_tasks.TASK_FILE).read_text())
+    group_on = declared.get('group_on') or []
+    group_on = (group_on,) if isinstance(group_on, str) else tuple(group_on)
+    if declared['target_column_name'] != task.target or group_on != task.group_on:
+        raise ValueError(f'{task.name}: the task file declares target {declared["target_column_name"]!r} and '
+                         f'groups {group_on}; beyondarena_tasks.csv records {task.target!r} and {task.group_on}.')
+    target = frame[task.target]
+    if target.isna().any():
+        raise ValueError(f'{task.name}: {int(target.isna().sum())} rows have no label.')
+    class_names = sorted(target.unique().tolist(), key=str)
+    lookup = {label: index for index, label in enumerate(class_names)}
+    y = np.array([lookup[label] for label in target.tolist()], dtype=int)
+    X = frame.drop(columns=[task.target, *task.group_on]).reset_index(drop=True)
+    if X.shape != (task.n_rows, task.n_features) or len(class_names) != task.n_classes:
+        raise ValueError(f'{task.name}: the table has {X.shape[0]} rows, {X.shape[1]} features and '
+                         f'{len(class_names)} classes; beyondarena_tasks.csv records {task.n_rows}, '
+                         f'{task.n_features} and {task.n_classes}.')
+    published = json.loads((folder / beyondarena_tasks.SPLITS_FILE).read_text())['splits']
+    indices = {(int(repeat), int(fold)): (np.asarray(pair[0], dtype=np.int64), np.asarray(pair[1], dtype=np.int64))
+               for repeat, folds in published.items() for fold, pair in folds.items()}
+    del published
+    if len(indices) != task.n_repeats * task.n_folds:
+        raise ValueError(f'{task.name}: {len(indices)} published splits, not {task.n_repeats} x {task.n_folds}.')
+
+    def split(repeat: int, fold: int) -> tuple:
+        try:
+            return indices[repeat, fold]
+        except KeyError:
+            raise ValueError(f'{task.name} has no split r{repeat}f{fold}.') from None
+
+    return TaskData(task, X, y, [str(name) for name in class_names], split, 'beyondarena')
+
+
 # ------------------------------------------------------------------- preprocessing
+
+def _is_numeric(column) -> bool:
+    import pandas as pd
+
+    dtype = column.dtype
+    return (pd.api.types.is_datetime64_any_dtype(dtype)
+            or (pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype)))
+
+
+def _numeric_values(column) -> np.ndarray:
+    """A numeric column as floats with NaN where missing; dates and times as seconds since 1970."""
+    import pandas as pd
+
+    if pd.api.types.is_datetime64_any_dtype(column.dtype):
+        if getattr(column.dt, 'tz', None) is not None:
+            column = column.dt.tz_convert('UTC').dt.tz_localize(None)
+        stamps = column.to_numpy(dtype='datetime64[ns]')
+        values = stamps.astype('datetime64[ns]').astype(np.int64).astype(float) / 1e9
+        values[np.isnat(stamps)] = np.nan
+        return values
+    return column.to_numpy(dtype=float, na_value=np.nan)
+
 
 class Preprocessor:
     """The one preprocessing every method shares, fitted on a training fold.
 
     Numeric columns: missing values take the training median; a column with
     missing values in the training fold also gets a ``<name>__missing`` 0/1 column.
+    Dates and times are numeric columns of seconds since 1970 (UTC when the column
+    has a time zone), so a later test date stays later than the training ones.
     Other columns (categories, strings, booleans): integer codes of the levels
     seen in the training fold, in the declared order of a pandas categorical and
     in sorted order otherwise; missing values and unseen levels share one extra
@@ -184,12 +346,13 @@ class Preprocessor:
         self.columns_ = []
         for name in frame.columns:
             column = frame[name]
-            if pd.api.types.is_numeric_dtype(column.dtype) and not pd.api.types.is_bool_dtype(column.dtype):
-                values = column.to_numpy(dtype=float, na_value=np.nan)
+            if _is_numeric(column):
+                values = _numeric_values(column)
                 present = values[~np.isnan(values)]
                 median = float(np.median(present)) if present.size else 0.0
                 self.columns_.append(dict(name=str(name), source=name, kind='numeric', median=median,
-                                          indicator=bool(np.isnan(values).any())))
+                                          indicator=bool(np.isnan(values).any()),
+                                          datetime=bool(pd.api.types.is_datetime64_any_dtype(column.dtype))))
             else:
                 if isinstance(column.dtype, pd.CategoricalDtype):
                     seen = set(column.dropna().unique().tolist())
@@ -210,7 +373,7 @@ class Preprocessor:
         for spec in self.columns_:
             column = frame[spec['source']]
             if spec['kind'] == 'numeric':
-                values = column.to_numpy(dtype=float, na_value=np.nan)
+                values = _numeric_values(column)
                 missing = np.isnan(values)
                 blocks.append(np.where(missing, spec['median'], values))
                 names.append(spec['name'])
@@ -236,6 +399,7 @@ class Preprocessor:
         return dict(n_columns_in=len(self.columns_), n_features_out=len(self.feature_names_),
                     n_categorical=int(sum(spec['kind'] == 'categorical' for spec in self.columns_)),
                     n_missing_indicators=int(sum(spec.get('indicator', False) for spec in self.columns_)),
+                    n_datetime=int(sum(spec.get('datetime', False) for spec in self.columns_)),
                     dropped_constant=list(self.dropped_constant_))
 
 
@@ -640,6 +804,7 @@ class Unit:
     method: str
     repeat: int
     fold: int
+    benchmark: str = DEFAULT_BENCHMARK
 
     @property
     def split_name(self) -> str:
@@ -648,16 +813,17 @@ class Unit:
     @property
     def split_index(self) -> int:
         """TabArena's number for the split, the ``fold`` column of its per-split results."""
-        return FOLDS * self.repeat + self.fold
+        return benchmark_tasks(self.benchmark).get_task(self.task).split_index(self.repeat, self.fold)
 
     def path(self, output_dir: Path) -> Path:
         return Path(output_dir) / self.task / f'{self.method}__{self.split_name}.json'
 
 
-def enumerate_units(tasks: list, methods: list, protocol: str = 'lite') -> list:
+def enumerate_units(tasks: list, methods: list, protocol: str = 'lite', benchmark: str = DEFAULT_BENCHMARK) -> list:
     """The grid in a fixed order: task, repeat, fold, method. A split's methods are neighbours, so its data is prepared once."""
-    return [Unit(name, method, repeat, fold)
-            for name in tasks for repeat, fold in get_task(name).splits(protocol) for method in methods]
+    table = benchmark_tasks(benchmark)
+    return [Unit(name, method, repeat, fold, benchmark)
+            for name in tasks for repeat, fold in table.get_task(name).splits(protocol) for method in methods]
 
 
 def parse_shard(text: str) -> tuple:
@@ -831,20 +997,28 @@ def _selected(values: list | None, known: tuple, what: str, parser) -> list:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--tasks', nargs='*', default=None, help='Task names; all 38 by default.')
+    parser.add_argument('--benchmark', choices=tuple(BENCHMARKS), default=DEFAULT_BENCHMARK,
+                        help='"tabarena-v0.1": 38 tasks from OpenML (default). "beyondarena": 98 tasks with '
+                             'their official splits from Hugging Face.')
+    parser.add_argument('--tasks', nargs='*', default=None, help="Task names; all the benchmark's by default.")
     parser.add_argument('--methods', nargs='*', default=None, help='Method names; the whole registry by default.')
-    parser.add_argument('--protocol', choices=PROTOCOLS, default='lite',
-                        help='"lite": repeat 0, fold 0 of every task (default). "full": every split TabArena runs.')
+    parser.add_argument('--protocol', choices=ALL_PROTOCOLS, default='lite',
+                        help='"lite": the first split of every task (default). "full": every split the '
+                             'benchmark runs. "core2k" (BeyondArena only): the splits of its leaderboard.')
     parser.add_argument('--shard', default=None, metavar='i/n',
                         help='Run only the i-th of n interleaved slices of the selected grid.')
-    parser.add_argument('--splits', choices=SPLIT_SOURCES, default='openml',
-                        help='"openml": the splits of the OpenML task, which TabArena uses (default). '
-                             '"local": seeded stratified splits, marked as such in every result.')
+    parser.add_argument('--splits', choices=SPLIT_SOURCES, default=None,
+                        help='The official splits of the benchmark by default: "openml" for TabArena-v0.1, '
+                             '"beyondarena" for BeyondArena. "local" (TabArena-v0.1 only): seeded stratified '
+                             'splits, marked as such in every result.')
     parser.add_argument('--seed', type=int, default=0,
-                        help='Base seed; a unit is seeded with seed + 3 * repeat + fold.')
-    parser.add_argument('--output-dir', type=Path, default=DEFAULT_OUTPUT)
+                        help='Base seed; a unit is seeded with seed + its split number (n_folds * repeat + fold).')
+    parser.add_argument('--output-dir', type=Path, default=None,
+                        help='Default: benchmarks/results/tabarena or benchmarks/results/beyondarena.')
     parser.add_argument('--cache-dir', default=None,
-                        help='OpenML cache directory (default: EX_FUZZY_OPENML_CACHE, then ~/.openml).')
+                        help='Data cache: OpenML\'s for TabArena-v0.1 (default: EX_FUZZY_OPENML_CACHE, then '
+                             '~/.openml); the BeyondArena files (default: EX_FUZZY_BEYONDARENA_CACHE, then '
+                             '~/.cache/ex_fuzzy/beyondarena).')
     parser.add_argument('--unit-timeout', type=float, default=None, metavar='SECONDS',
                         help='Record a unit as failed when it runs longer than this.')
     parser.add_argument('--smoke', action='store_true',
@@ -857,11 +1031,27 @@ def main(argv=None) -> int:
     parser.add_argument('--list-units', action='store_true',
                         help='Print the selected "<task> <method> <split>" grid and exit.')
     options = parser.parse_args(argv)
+    table = benchmark_tasks(options.benchmark)
+    if options.protocol not in table.PROTOCOLS:
+        parser.error(f'{options.benchmark} has the protocols {", ".join(table.PROTOCOLS)}, not {options.protocol!r}.')
+    official = OFFICIAL_SPLITS[options.benchmark]
+    options.splits = options.splits or official
+    if options.splits not in (official, 'local') or (options.splits == 'local' and options.benchmark != 'tabarena-v0.1'):
+        parser.error(f'{options.benchmark} runs on {official!r} splits' +
+                     (' or "local" ones' if options.benchmark == 'tabarena-v0.1' else '') +
+                     f', not {options.splits!r}.')
+    options.output_dir = options.output_dir or DEFAULT_OUTPUTS[options.benchmark]
 
     if options.list_tasks:
-        for task in TASKS:
-            print(f'{task.name} task={task.task_id} rows={task.n_rows} features={task.n_features} '
-                  f'classes={task.n_classes} metric={task.metric} splits_full={len(task.splits("full"))}')
+        for task in table.TASKS:
+            if isinstance(task, BeyondArenaTask):
+                print(f'{task.name} regime={task.regime} rows={task.n_rows} features={task.n_features} '
+                      f'classes={task.n_classes} metric={task.metric} splits_core2k={task.core2k} '
+                      f'splits_full={len(task.splits("full"))} text_columns={task.n_text_columns} '
+                      f'MB={task.table_bytes / 1e6:.1f}')
+            else:
+                print(f'{task.name} task={task.task_id} rows={task.n_rows} features={task.n_features} '
+                      f'classes={task.n_classes} metric={task.metric} splits_full={len(task.splits("full"))}')
         return 0
     if options.list_methods:
         for method in REGISTRY.values():
@@ -869,13 +1059,13 @@ def main(argv=None) -> int:
             print(f'{method.name} [{method.family}] {method.label}: {state}')
         return 0
 
-    tasks = _selected(options.tasks, tuple(task.name for task in TASKS), 'task(s)', parser)
+    tasks = _selected(options.tasks, tuple(task.name for task in table.TASKS), 'task(s)', parser)
     methods = _selected(options.methods, METHODS, 'method(s)', parser)
     for name in [name for name in methods if not REGISTRY[name].available()]:
         print(f'Skipping {name}: the optional package {REGISTRY[name].requires!r} is not installed '
               f'(pip install {REGISTRY[name].requires}).', flush=True)
         methods.remove(name)
-    units = enumerate_units(tasks, methods, options.protocol)
+    units = enumerate_units(tasks, methods, options.protocol, options.benchmark)
     if options.shard:
         try:
             units = shard_units(units, *parse_shard(options.shard))
@@ -894,7 +1084,7 @@ def main(argv=None) -> int:
         if not options.force and has_result(unit, options.output_dir, options.retry_failed):
             print(f'{head} skipped: result exists', flush=True)
             continue
-        task = get_task(unit.task)
+        task = table.get_task(unit.task)
         try:  # Data that cannot be had stops the run: it is not a result of any method.
             if data is None or data.task.name != unit.task:
                 data, prepared_key = load_task(task, options.splits, options.cache_dir), None
@@ -906,12 +1096,16 @@ def main(argv=None) -> int:
             return 2
 
         method = REGISTRY[unit.method]
-        record = dict(task=task.name, task_id=task.task_id, dataset_id=task.dataset_id, method=unit.method,
+        split_index = task.split_index(unit.repeat, unit.fold)
+        record = dict(benchmark=options.benchmark, task=task.name,
+                      tabarena_task_name=getattr(task, 'tabarena_name', task.name),
+                      split_regime=getattr(task, 'regime', 'iid'), task_id=task.task_id,
+                      dataset_id=task.dataset_id, method=unit.method,
                       method_label=method.label, family=method.family, repeat=unit.repeat, fold=unit.fold,
-                      tabarena_split_index=unit.split_index, problem_type=task.problem_type,
+                      tabarena_split_index=split_index, problem_type=task.problem_type,
                       n_samples=task.n_rows, n_features=task.n_features, n_classes=task.n_classes,
                       splits_source=data.splits_source, budget='smoke' if options.smoke else 'stated',
-                      seed=options.seed + unit.split_index,
+                      seed=options.seed + split_index,
                       configuration=method_configuration(unit.method, options.smoke),
                       preprocessing=prepared['preprocessing'], n_train=prepared['n_train'],
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),

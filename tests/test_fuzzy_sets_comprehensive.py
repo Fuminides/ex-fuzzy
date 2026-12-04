@@ -267,6 +267,32 @@ class TestMembershipFunctions:
         assert result[4] == 0.0  # At right base
 
 
+class TestVerticalEdgesAtLargeMagnitudes:
+    """A 1e-4 shift of a vertical edge is lost to rounding above about 1e12 (a feature measured in
+    the tens of trillions, as in a BeyondArena dataset): the edge then moves to the next float."""
+
+    CASES = (([1.3e6, 1.2e7, 8.5e13, 8.5e13], 8.5e13), ([-8.5e13, -8.5e13, -1.0e6, 0.0], -8.5e13))
+
+    @pytest.mark.parametrize('params, edge', CASES)
+    def test_membership_is_one_at_the_edge_and_never_undefined(self, params, edge):
+        import warnings
+        x = np.array([edge, np.nextafter(edge, 0.0), 2.0 * edge, 0.5 * (params[1] + params[2])])
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')  # no division by zero
+            mu = fs.trapezoidal_membership(x, params)
+        np.testing.assert_array_equal(mu, [1.0, 1.0, 0.0, 1.0])
+
+    @pytest.mark.parametrize('params, edge', CASES)
+    def test_the_genetic_objective_gives_the_same_memberships(self, params, edge):
+        torch = pytest.importorskip('torch')
+        from ex_fuzzy import _torch_fitness
+        x = np.array([edge, np.nextafter(edge, 0.0), np.nextafter(edge, 2.0 * edge), 2.0 * edge])
+        expected = fs.trapezoidal_membership(x, params)
+        found = _torch_fitness.TorchObjective._trapezoid_membership(
+            torch.tensor([[params]], dtype=torch.float64), torch.tensor(x, dtype=torch.float64))
+        np.testing.assert_array_equal(found.numpy().ravel(), expected)
+
+
 class TestTorchHelpers:
     """Test the lazy torch helpers."""
 

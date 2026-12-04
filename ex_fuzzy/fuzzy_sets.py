@@ -102,7 +102,9 @@ def trapezoidal_membership(x: np.array, params: list[float], epsilon=10E-5) -> n
         with ``a - epsilon`` instead of ``a``, and if c == d it evaluates with
         ``d + epsilon`` instead of ``d``. The membership is then exactly 1.0 at the
         edge itself (``x == a`` or ``x == d``) and falls to 0.0 over ``epsilon`` outside
-        it, instead of dividing by zero. The shift only exists inside this function:
+        it, instead of dividing by zero. Where ``epsilon`` is smaller than the float
+        spacing at the edge (above about 1e12 in float64), the shift is to the next
+        representable value instead, so the division stays defined. The shift only exists inside this function:
         the ``membership_parameters`` stored in the fuzzy set, and anything exported
         from them, keep the original, unshifted ``a`` and ``d``. The PyTorch objectives
         of the genetic fits apply the same 1e-4 shift, so both routes agree.
@@ -124,8 +126,12 @@ def trapezoidal_membership(x: np.array, params: list[float], epsilon=10E-5) -> n
 
     if b == a:
         a -= epsilon
+        if a == b:  # The shift is below the float spacing at this magnitude (|a| above about 1e12).
+            a = np.nextafter(b, -np.inf)
     if c == d:
         d += epsilon
+        if d == c:
+            d = np.nextafter(c, np.inf)
 
     aux1 = (x - a) / (b - a)
     aux2 = (d - x) / (d - c)

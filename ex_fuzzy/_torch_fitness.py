@@ -525,6 +525,9 @@ class TorchObjective:
         a, b, c, d = parameters.unbind(dim=2)
         left = torch.where(b == a, a - _TRAPEZOID_EPSILON, a)
         right = torch.where(c == d, d + _TRAPEZOID_EPSILON, d)
+        # As in trapezoidal_membership: where the shift is lost to rounding, the next representable value.
+        left = torch.where((b == a) & (left == a), torch.nextafter(a, torch.full_like(a, -float('inf'))), left)
+        right = torch.where((c == d) & (right == d), torch.nextafter(d, torch.full_like(d, float('inf'))), right)
         rising = (x - left.unsqueeze(2)) / (b - left).unsqueeze(2)
         falling = (right.unsqueeze(2) - x) / (right - c).unsqueeze(2)
         values = torch.clamp(torch.minimum(rising, falling), 0.0, 1.0)

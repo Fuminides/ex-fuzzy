@@ -109,6 +109,24 @@ class TestFastPredictionEquivalence:
 
 
 class TestTorchPopulationEvaluation:
+    def test_output_sets_with_vertical_edges_stay_defined_for_targets_in_the_thousands(self):
+        """In float32, d + 1e-4 == d from |y| of about 2,048: the output curves divided by zero."""
+        torch = pytest.importorskip("torch")
+        rng = np.random.default_rng(5)
+        X = rng.uniform(-1.0, 1.0, size=(40, 3))
+        y = 6000.0 + 1500.0 * X[:, 0] - 800.0 * X[:, 1]
+        problem = evr.FitRuleBaseRegression(X, y, nRules=6, nAnts=2, linguistic_variables=_partitions(X),
+                                            consequent_type="fuzzy", tolerance=0.05)
+        population = rng.integers(problem.xl, problem.xu + 1, size=(12, problem.n_var))
+        universe = torch.linspace(float(y.min()), float(y.max()), 101)
+        curves = problem._torch_output_curves(torch.as_tensor(population), universe, torch)
+        assert torch.isfinite(curves).all()
+        expected = {}
+        problem._evaluate(population, expected)
+        found = problem._evaluate_torch_population(population, device="cpu")
+        assert np.isfinite(found.numpy()).all()
+        np.testing.assert_allclose(found.numpy(), expected["F"].reshape(-1), rtol=1e-4, atol=1e-3)
+
     @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
     @pytest.mark.parametrize("rule_mode", ["additive", "sufficient"])
     def test_torch_objective_matches_numpy_with_forced_chunks(
