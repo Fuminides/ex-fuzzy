@@ -39,9 +39,11 @@ from . import persistence
 from . import rule_mixture
 from . import rules as rl
 
-#: How additive scores become class probabilities: 'softmax' (log-odds, boosting) or 'identity' (the scores
-#: are probabilities already, a forest's averaged votes).
-LINKS = ('softmax', 'identity')
+#: How additive scores become class probabilities: 'softmax' (log-odds, boosting), 'identity' (the scores
+#: are probabilities already, a forest's averaged votes) or 'normalize' (non-negative class votes, divided by
+#: their sum; a sample on which no rule votes takes the class priors, as in RIPPER, whose probabilities average
+#: the class frequencies of the rules that cover a sample).
+LINKS = ('softmax', 'identity', 'normalize')
 
 
 def _bound_text(value: float, precise: bool) -> str:
@@ -333,8 +335,11 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 
     def predict(self, X) -> np.ndarray:
         """Label of the winning rule of each sample (the most frequent class where no rule fires), or, for
-        an additive model, of the largest class score."""
+        an additive model, of the largest class score (of the largest probability with ``link='normalize'``,
+        where a sample without votes takes the most frequent class)."""
         if self.mixture is not None:
+            if self.link == 'normalize':
+                return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
             return self.classes_[np.argmax(self.decision_scores(X), axis=1)]
         return self.classes_[self.rule_base.winning_rule_predict(self._inputs(X))]
 
@@ -351,6 +356,10 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
             scores = self.decision_scores(X)
             if self.link == 'identity':
                 return scores
+            if self.link == 'normalize':
+                totals = scores.sum(axis=1, keepdims=True)
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    return np.where(totals > 0, scores / totals, self._priors())
             exponentials = np.exp(scores - scores.max(axis=1, keepdims=True))
             return exponentials / exponentials.sum(axis=1, keepdims=True)
         X = self._inputs(X)
@@ -535,7 +544,7 @@ def import_tree(tree, X=None, y=None, feature_names: list = None, class_names: l
         ValueError: for a multi-output tree, or a snapped import without ``X``.
     """
     rl.resolve_rule_format(rule_format, 0, 0)  # validates it before the import
-    if not hasattr(tree, 'tree_') or not hasattr(tree, 'classes_'):
+    if not hasattr(getattr(tree, 'tree_', None), 'children_left') or not hasattr(tree, 'classes_'):
         raise ValueError('import_tree needs a fitted scikit-learn DecisionTreeClassifier.')
     if getattr(tree, 'n_outputs_', 1) != 1:
         raise ValueError('Multi-output trees are not supported.')
@@ -660,11 +669,86 @@ def _snapped_ensemble(conditions: list, classes: np.ndarray, partitions: list, X
     return model
 
 
+def adaboost_rules(model, regions) -> tuple:
+    """
+    The rules of a fitted SAMME ``AdaBoostClassifier`` (scikit-learn's), as additive weights.
+
+    AdaBoost adds ``w`` to the score of the class an estimator predicts and ``-w / (K - 1)`` to the others,
+    divides by the sum of the weights, and takes a softmax of the scores (halved differences for two classes,
+    scores over ``K - 1`` for more): every step is linear, so each region where an estimator predicts one
+    label is a rule with a fixed weight vector.
+
+    Args:
+        model: the fitted ensemble, with ``estimators_``, ``estimator_weights_`` and ``classes_``.
+        regions: ``regions(estimator) -> (pieces, rest)``: ``pieces`` a list of ``(conditions, label)`` for
+            the regions where the estimator predicts ``label``, ``rest`` the label it predicts everywhere
+            else, or None when the pieces cover the whole input space (a tree's leaves).
+
+    Returns:
+        ``(weighted_rules, intercept)`` for :func:`additive_rule_classifier` with ``link='softmax'``.
+        A label is compared with ``classes_`` as AdaBoost compares it, so an estimator whose labels match no
+        class adds only its constant ``-w / (K - 1)``.
+    """
+    if getattr(model, 'algorithm', 'SAMME') != 'SAMME':
+        raise TypeError(f"AdaBoost with algorithm={model.algorithm!r} is not supported; only 'SAMME'.")
+    classes = np.asarray(model.classes_)
+    n_classes = len(classes)
+    if n_classes < 2:
+        raise TypeError('An AdaBoost model with a single class has no rules.')
+    weights = np.asarray(model.estimator_weights_, dtype=float)
+    total = weights.sum()
+    if not total > 0:
+        raise ValueError('The AdaBoost model has no positive estimator weight.')
+
+    def contribution(label, weight: float) -> np.ndarray:
+        votes = np.where(classes == label, weight, -weight / (n_classes - 1)) / total
+        if n_classes == 2:
+            difference = votes[1] - votes[0]
+            return np.array([-difference / 2, difference / 2])
+        return votes / (n_classes - 1)
+
+    weighted, intercept = [], np.zeros(n_classes)
+    for estimator, weight in zip(model.estimators_, weights):
+        pieces, rest = regions(estimator)
+        base = np.zeros(n_classes) if rest is None else contribution(rest, weight)
+        intercept = intercept + base
+        for conditions, label in pieces:
+            weighted.append((conditions, contribution(label, weight) - base))
+    return weighted, intercept
+
+
+def _tree_regions(estimator) -> tuple:
+    """A scikit-learn classification tree as AdaBoost sees it: its leaves and the label each predicts."""
+    if not (hasattr(estimator, 'tree_') and hasattr(estimator, 'classes_')):
+        raise TypeError(f'AdaBoost over {type(estimator).__name__} is not supported; it needs decision trees.')
+    conditions, leaf_values, _ = _tree_leaves(estimator.tree_)
+    labels = np.asarray(estimator.classes_)[np.argmax(leaf_values, axis=1)]
+    return list(zip(conditions, labels)), None
+
+
+def _bagged_shares(tree, features, n_classes: int, n_trees: int) -> list:
+    """The leaves of one tree of a forest or bagging ensemble with their class shares over all the classes:
+    a tree fitted on a sample that misses a class has fewer columns, and a bagged tree sees a subset of the
+    features, which ``features`` maps back to the input's columns."""
+    conditions, leaf_values, _ = _tree_leaves(tree.tree_)
+    shares = _distributions(leaf_values)
+    columns = np.asarray(tree.classes_).astype(int)
+    out = []
+    for rule_conditions, rule_shares in zip(conditions, shares):
+        weights = np.zeros(n_classes)
+        weights[columns] = rule_shares / n_trees
+        if features is not None:
+            rule_conditions = {int(features[feature]): interval for feature, interval in rule_conditions.items()}
+        out.append((rule_conditions, weights))
+    return out
+
+
 def import_ensemble(model, feature_names: list = None, X=None, partitions: list = None,
                     mixture_C: float = 1.0, non_negative: bool = False, rule_format: str = 'auto') -> RuleBasedClassifier:
     """
-    Imports a fitted scikit-learn ``RandomForestClassifier``, ``ExtraTreesClassifier`` or
-    ``GradientBoostingClassifier`` as an exact additive rule model: one rule per distinct leaf.
+    Imports a fitted scikit-learn ``RandomForestClassifier``, ``ExtraTreesClassifier``,
+    ``GradientBoostingClassifier``, ``AdaBoostClassifier`` of trees or ``BaggingClassifier`` of trees as an exact
+    additive rule model: one rule per distinct leaf.
 
     With ``partitions`` the import is snapped instead: every leaf is rewritten with the closest linguistic
     conditions on ``X`` (see :func:`import_tree`), leaves that become the same rule are merged, and, since the
@@ -674,9 +758,10 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
     ensemble's confidence as well as its decisions.
 
     A forest's rule weights are the class shares of the leaf divided by the number of trees, so the scores
-    are the forest's probabilities (``link='identity'``). A boosting model's rule weights are its leaf values
-    times the learning rate, in log-odds, and its bias is the model's initial prediction
-    (``link='softmax'``); a binary one has all its weights on the second class.
+    are the forest's probabilities (``link='identity'``); a bagging ensemble's are the same, over the features
+    each tree saw. A boosting model's rule weights are its leaf values times the learning rate, in log-odds,
+    and its bias is the model's initial prediction (``link='softmax'``); a binary one has all its weights on
+    the second class. AdaBoost's are its estimator weights (see :func:`adaboost_rules`).
 
     Args:
         model: the fitted ensemble.
@@ -712,7 +797,10 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
         feature_names = list(model.feature_names_in_)
 
     weighted = []
-    if hasattr(model, 'learning_rate') and isinstance(trees, np.ndarray):
+    if hasattr(model, 'estimator_weights_'):
+        weighted, intercept = adaboost_rules(model, _tree_regions)
+        link = 'softmax'
+    elif hasattr(model, 'learning_rate') and isinstance(trees, np.ndarray):
         # Boosting: estimators_[stage, k] adds learning_rate * leaf value to the raw score of class k.
         columns = [1] if trees.shape[1] == 1 else list(range(n_classes))
         if len(columns) != trees.shape[1]:
@@ -735,10 +823,10 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
                              'init estimator), so it has no constant bias.')
         intercept, link = baseline[0], 'softmax'
     elif all(hasattr(tree, 'tree_') and hasattr(tree, 'predict_proba') for tree in trees):
-        for tree in trees:
-            conditions, leaf_values, _ = _tree_leaves(tree.tree_)
-            for rule_conditions, shares in zip(conditions, _distributions(leaf_values)):
-                weighted.append((rule_conditions, shares / len(trees)))
+        subsets = getattr(model, 'estimators_features_', None)
+        for position, tree in enumerate(trees):
+            features = None if subsets is None else np.asarray(subsets[position])
+            weighted += _bagged_shares(tree, features, n_classes, len(trees))
         intercept, link = np.zeros(n_classes), 'identity'
     else:
         raise TypeError(f'{type(model).__name__} is not a supported ensemble.')
@@ -767,8 +855,9 @@ def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
 
     Accepts a ``RuleBasedClassifier`` (returned as it is), a ``MasterRuleBase``, an Ex-Fuzzy classifier with
     a ``rule_base``, with winning-rule or mixture inference, a fitted scikit-learn decision tree (``kwargs``
-    go to :func:`import_tree`, ``rule_format`` included) and a fitted scikit-learn forest or gradient boosting
-    classifier (:func:`import_ensemble`). Native rule bases and mixtures are shared with the model, not copied,
+    go to :func:`import_tree`, ``rule_format`` included), a fitted scikit-learn forest, bagging, gradient
+    boosting or AdaBoost classifier (:func:`import_ensemble`), and the rule models of imodels and wittgenstein
+    (:func:`ex_fuzzy.rule_adapters.import_imodels`, :func:`ex_fuzzy.rule_adapters.import_wittgenstein`). Native rule bases and mixtures are shared with the model, not copied,
     so their rule format is left as it is (``MasterRuleBase.set_rule_format`` changes it).
 
     Raises:
@@ -778,6 +867,11 @@ def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
         return model
     if isinstance(model, rl.MasterRuleBase):
         return RuleBasedClassifier(model)
+    library = type(model).__module__.split('.')[0]
+    if library in ('imodels', 'wittgenstein'):
+        from . import rule_adapters
+        importer = rule_adapters.import_imodels if library == 'imodels' else rule_adapters.import_wittgenstein
+        return importer(model, **kwargs)
     if hasattr(model, 'tree_'):
         return import_tree(model, **kwargs)
     if hasattr(model, 'estimators_'):
@@ -789,8 +883,9 @@ def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
     if isinstance(rule_base, rl.MasterRuleBase):
         mixture = model._fitted_mixture() if getattr(model, 'inference', None) == 'mixture' else None
         return RuleBasedClassifier(rule_base, classes=getattr(model, 'classes_', None), mixture=mixture)
-    raise TypeError(f'{type(model).__name__} has no rule form: pass a rule base, an Ex-Fuzzy classifier or a '
-                    'scikit-learn tree, forest or gradient boosting model, or explain it with fit_surrogate.')
+    raise TypeError(f'{type(model).__name__} has no rule form: pass a rule base, an Ex-Fuzzy classifier, a '
+                    'scikit-learn tree, forest, bagging, gradient boosting or AdaBoost model, or an imodels or '
+                    'wittgenstein rule model, or explain it with fit_surrogate.')
 
 
 def surrogate_fidelity(surrogate, model, X) -> dict:
