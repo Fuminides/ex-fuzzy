@@ -21,7 +21,8 @@ scores are not part of it.
 
 *Class of a rule*: for a winning-rule model, the label of its consequent. For an additive model, the label of
 the class with its largest weight (``argmax`` of its row of ``mixture.coef_``, the first on ties), which is
-the class the rule pushes towards most when it fires.
+the class the rule pushes towards most when it fires. For a one-vs-rest model, the class whose binary model
+holds the rule.
 
 *Spatial similarity of two rules* (the region each covers on reference data, not their term names): 0 if
 their classes differ, otherwise the fuzzy Jaccard index of their firing vectors ``a`` and ``b``,
@@ -87,6 +88,8 @@ def _rule_class_indexes(model: rule_import.RuleBasedClassifier) -> np.ndarray:
 
 
 def _inference_kind(model: rule_import.RuleBasedClassifier) -> str:
+    if isinstance(model, rule_import.OneVsRestRuleClassifier):
+        return 'one_vs_rest'
     return 'winning_rule' if model.mixture is None else 'additive'
 
 
@@ -185,7 +188,9 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
         support = matched / firing.shape[0]
         confidence = np.divide(matched, totals, out=np.zeros_like(matched), where=totals > 0)
 
-    if additive:
+    if isinstance(model, rule_import.OneVsRestRuleClassifier):
+        importance_name, importance = model.rule_importance(X)
+    elif additive:
         importance = coverage * np.abs(np.asarray(model.mixture.coef_, dtype=float)).mean(axis=1)
         importance_name = 'mean_abs_contribution'
     else:
@@ -224,8 +229,10 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
     Returns:
         dict with:
 
-        - ``inference``: ``'winning_rule'`` (the rule with the largest association degree decides) or
-          ``'additive'`` (class scores are a bias plus the weighted firing of every rule); ``link``: for an
+        - ``inference``: ``'winning_rule'`` (the rule with the largest association degree decides),
+          ``'additive'`` (class scores are a bias plus the weighted firing of every rule) or ``'one_vs_rest'``
+          (one binary rule model per class, see ``rule_import.OneVsRestRuleClassifier``; the class of a rule is
+          the class whose model holds it, and its importance is measured within that model); ``link``: for an
           additive model, how scores become probabilities, else None; ``terms``: ``'crisp'`` when every term
           is a ``fuzzy_sets.intervalFS`` (an exact import), else ``'fuzzy'`` (linguistic terms: a snapped
           import or a native model).

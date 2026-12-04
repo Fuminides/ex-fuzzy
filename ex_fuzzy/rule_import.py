@@ -40,9 +40,11 @@ from . import rule_mixture
 from . import rules as rl
 
 #: How additive scores become class probabilities: 'softmax' (log-odds, boosting), 'identity' (the scores
-#: are probabilities already, a forest's averaged votes) or 'normalize' (non-negative class votes, divided by
-#: their sum; a sample on which no rule votes takes the class priors, as in RIPPER, whose probabilities average
-#: the class frequencies of the rules that cover a sample).
+#: are probabilities already, a forest's averaged votes) or 'normalize' (non-negative class beliefs, turned into
+#: probabilities as Ex-Fuzzy turns rule beliefs, :func:`ex_fuzzy._proba.belief_probabilities` with the rule
+#: base's ``proba_weights``: divided by their sum without weights; a sample without beliefs takes the class
+#: priors. RIPPER's probabilities, which average the class frequencies of the rules that cover a sample, and the
+#: additive Mine+Search classifier are such models).
 LINKS = ('softmax', 'identity', 'normalize')
 
 
@@ -69,6 +71,10 @@ def _interval_variable(name: str, intervals: list) -> fs.fuzzyVariable:
     if len(set(names)) < len(names):
         names = [_interval_name(low, high, precise=True) for low, high in intervals]
     return fs.fuzzyVariable(name, [fs.intervalFS(term, low, high) for term, (low, high) in zip(names, intervals)])
+
+
+def _plain_labels(classes) -> list:
+    return [value.item() if hasattr(value, 'item') else value for value in np.asarray(classes)]
 
 
 def _make_rule(codes, consequent: int, n_features: int, rule_format: str) -> rl.RuleSimple:
@@ -335,12 +341,14 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 
     def predict(self, X) -> np.ndarray:
         """Label of the winning rule of each sample (the most frequent class where no rule fires), or, for
-        an additive model, of the largest class score (of the largest probability with ``link='normalize'``,
-        where a sample without votes takes the most frequent class)."""
+        an additive model, of the largest class score (with ``link='normalize'``, a sample whose scores are all
+        0 takes the most probable class of the priors)."""
         if self.mixture is not None:
+            scores = self.decision_scores(X)
+            prediction = np.argmax(scores, axis=1)
             if self.link == 'normalize':
-                return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
-            return self.classes_[np.argmax(self.decision_scores(X), axis=1)]
+                prediction[scores.max(axis=1) <= 0] = int(np.argmax(self._priors()))
+            return self.classes_[prediction]
         return self.classes_[self.rule_base.winning_rule_predict(self._inputs(X))]
 
 
@@ -355,11 +363,11 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         if self.mixture is not None:
             scores = self.decision_scores(X)
             if self.link == 'identity':
-                return scores
+                # Sums of hundreds of shares can overshoot [0, 1] by a rounding error, which is not a probability.
+                return np.clip(scores, 0.0, 1.0)
             if self.link == 'normalize':
-                totals = scores.sum(axis=1, keepdims=True)
-                with np.errstate(invalid='ignore', divide='ignore'):
-                    return np.where(totals > 0, scores / totals, self._priors())
+                return _proba.belief_probabilities(scores, self._priors(),
+                                                   getattr(self.rule_base, 'proba_weights', None))
             exponentials = np.exp(scores - scores.max(axis=1, keepdims=True))
             return exponentials / exponentials.sum(axis=1, keepdims=True)
         X = self._inputs(X)
@@ -413,6 +421,188 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         lengths = np.diff(indptr)
         return dict(n_rules=len(rules_list), n_conditions=int(lengths.sum()),
                     mean_rule_length=float(lengths.mean()), n_features_used=int(np.unique(features).size))
+
+
+def _relabeled(model: RuleBasedClassifier, classes) -> RuleBasedClassifier:
+    """``model`` (sharing its rules) with other labels for its classes."""
+    out = RuleBasedClassifier(model.rule_base, classes=np.asarray(classes), rule_distributions=model.rule_distributions,
+                              input_dtype=model.input_dtype, mixture=model.mixture, link=model.link)
+    for name in ('source_', 'fidelity_', 'dropped_linear_terms_'):
+        if hasattr(model, name):
+            setattr(out, name, getattr(model, name))
+    return out
+
+
+def _union_rule_base(members: list, class_names: list) -> tuple:
+    """
+    The rules of every member in one rule base, those of member ``k`` under consequent ``k``.
+
+    Crisp members (exact imports) are rewritten on shared interval variables; members with linguistic
+    variables must share them. Returns ``(master, origin)``, ``origin[i] = (member, rule)`` for rule ``i``.
+    """
+    n_classes = len(members)
+    rules_of = [member.rule_base.get_rules() for member in members]
+    flat_origin = [(k, index) for k, rules_list in enumerate(rules_of) for index in range(len(rules_list))]
+    n_features = len(members[0].rule_base.antecedents)
+    if any(len(member.rule_base.antecedents) != n_features for member in members):
+        raise ValueError('The members do not have the same number of features.')
+
+    crisp = all(isinstance(term, fs.intervalFS) for member in members
+                for variable in member.rule_base.antecedents for term in variable)
+    coded = []
+    if crisp:
+        interval_rules = []
+        for k, (member, rules_list) in enumerate(zip(members, rules_of)):
+            indptr, features, codes = rl.rule_condition_arrays(rules_list)
+            terms = [list(variable) for variable in member.rule_base.antecedents]
+            for index in range(len(rules_list)):
+                span = slice(indptr[index], indptr[index + 1])
+                conditions = {int(feature): (terms[feature][code].low, terms[feature][code].high)
+                              for feature, code in zip(features[span], codes[span])}
+                interval_rules.append((conditions, k))
+        if any(not conditions for conditions, _ in interval_rules):
+            raise ValueError('A member has a rule without conditions, which no rule base holds.')
+        names = [variable.name for variable in members[0].rule_base.antecedents]
+        master, order = rule_base_from_intervals(interval_rules, n_features, n_classes, feature_names=names,
+                                                 class_names=class_names)
+    else:
+        text = persistence.save_fuzzy_variables(members[0].rule_base.antecedents)
+        if any(persistence.save_fuzzy_variables(member.rule_base.antecedents) != text for member in members[1:]):
+            raise TypeError('Members with linguistic variables must share them to be combined.')
+        for k, rules_list in enumerate(rules_of):
+            indptr, features, codes = rl.rule_condition_arrays(rules_list)
+            for index in range(len(rules_list)):
+                span = slice(indptr[index], indptr[index + 1])
+                coded.append(({int(f): int(c) for f, c in zip(features[span], codes[span])}, k, None))
+        master, order = _master_rule_base(members[0].rule_base.antecedents, coded, n_classes, class_names, 1)
+    return master, np.array([flat_origin[position] for position in order], dtype=int).reshape(-1, 2)
+
+
+class OneVsRestRuleClassifier(RuleBasedClassifier):
+    """
+    One binary rule model per class, as one rule model: how binary-only rule learners (RuleFit, RIPPER, ...)
+    classify more than two classes.
+
+    Member ``k`` is a binary rule model whose second class stands for class ``k`` against the rest. The
+    probability of class ``k`` is member ``k``'s probability of its second class divided by the sum over the
+    members (uniform where every member gives 0), as scikit-learn's ``OneVsRestClassifier`` and the TabArena
+    harness combine them; the label is the most probable class. Each member keeps its own inference, so the
+    combination is exact for any members.
+
+    ``rule_base`` holds the rules of every member, member ``k``'s under consequent ``k``, on shared variables:
+    it is what the evaluation protocol reads (firing, conditions and the class of each rule, the class whose
+    model holds it). It is not used to predict.
+
+    Attributes:
+        members: the binary members, :class:`RuleBasedClassifier` instances.
+        member_rule_: ``(n_rules, 2)``, the member and the position in it of each rule of ``rule_base``.
+    """
+
+    def __init__(self, members, classes=None):
+        """
+        Args:
+            members: one fitted binary rule model per class (anything :func:`as_rule_classifier` accepts).
+            classes: label of each class; ``0..n-1`` by default.
+
+        Raises:
+            ValueError: for fewer than three members (a binary problem needs one model, see
+                :func:`one_vs_rest_classifier`), a member that is not binary, or members that read their inputs
+                at different precisions.
+        """
+        members = [as_rule_classifier(member) for member in members]
+        if len(members) < 3:
+            raise ValueError('A one-vs-rest model needs a member per class and at least three classes; a binary '
+                             'problem is the single model for its second class.')
+        if any(member.nclasses_ != 2 for member in members):
+            raise ValueError('Every member must be a binary model.')
+        dtypes = {None if member.input_dtype is None else np.dtype(member.input_dtype) for member in members}
+        if len(dtypes) != 1:
+            raise ValueError('The members read their inputs at different precisions, so their rules cannot share '
+                             'one firing matrix.')
+        labels = np.arange(len(members)) if classes is None else np.asarray(classes)
+        if len(labels) != len(members):
+            raise ValueError(f'{len(labels)} classes for {len(members)} members.')
+        master, origin = _union_rule_base(members, _plain_labels(labels))
+        super().__init__(master, classes=labels, input_dtype=members[0].input_dtype)
+        self.members = members
+        self.classes = classes
+        self.member_rule_ = origin
+
+
+    def _positive(self, X) -> np.ndarray:
+        return np.column_stack([np.asarray(member.predict_proba(X), dtype=float)[:, 1] for member in self.members])
+
+
+    def predict_proba(self, X) -> np.ndarray:
+        """Each member's probability of its class, divided by their sum (uniform where all are 0)."""
+        positive = self._positive(X)
+        totals = positive.sum(axis=1, keepdims=True)
+        return np.divide(positive, totals, out=np.full_like(positive, 1.0 / positive.shape[1]), where=totals > 0)
+
+
+    def predict(self, X) -> np.ndarray:
+        """The most probable class (the first one on ties)."""
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
+    def explainable_predict(self, X):
+        raise ValueError('No single rule decides a one-vs-rest prediction; read each member.')
+
+
+    def rule_importance(self, X) -> tuple:
+        """
+        ``(name, values)``: the importance of every rule of ``rule_base`` within its member, as the protocol
+        measures it for a member alone: the share of samples it decides for a winning-rule member
+        (``'win_share'``), its coverage times its mean absolute weight for an additive one
+        (``'mean_abs_contribution'``); ``'member_importance'`` when the members are of both kinds.
+        """
+        per_member, kinds = [], set()
+        for member in self.members:
+            n_rules = len(member.rule_base.get_rules())
+            if member.mixture is not None:
+                coverage = member.firing(X).mean(axis=0) if n_rules else np.zeros(0)
+                per_member.append(coverage * np.abs(np.asarray(member.mixture.coef_, dtype=float)).mean(axis=1))
+                kinds.add('mean_abs_contribution')
+            else:
+                winners = np.asarray(member.explainable_predict(X)[1], dtype=int)
+                per_member.append(np.bincount(winners[winners >= 0], minlength=n_rules)[:n_rules] / len(winners))
+                kinds.add('win_share')
+        values = np.array([per_member[k][index] for k, index in self.member_rule_], dtype=float)
+        return (kinds.pop() if len(kinds) == 1 else 'member_importance'), values
+
+
+    def print_rules(self, return_rules: bool = False, bootstrap_results: bool = False):
+        """The rules of each member, under the class it stands for."""
+        parts = []
+        for label, member in zip(self.classes_, self.members):
+            parts.append(f'Class {label} against the rest:\n{member.print_rules(return_rules=True)}')
+        text = '\n\n'.join(parts)
+        if return_rules:
+            return text
+        print(text)
+        return None
+
+
+def one_vs_rest_classifier(members, classes) -> RuleBasedClassifier:
+    """
+    The rule model of a one-vs-rest combination of binary rule models (see :class:`OneVsRestRuleClassifier`).
+
+    With two classes there is one member, for the second class, and the model is that member with the given
+    labels (its probabilities are ``(1 - p, p)``, which a binary member already returns).
+
+    Args:
+        members: the binary members, one per class, or a single one for two classes.
+        classes: the labels of the classes.
+    """
+    classes = np.asarray(classes)
+    if len(classes) == 2:
+        if len(members) != 1:
+            raise ValueError('Two classes take a single member, for the second class.')
+        member = as_rule_classifier(members[0])
+        if member.nclasses_ != 2:
+            raise ValueError('The member must be a binary model.')
+        return _relabeled(member, classes)
+    return OneVsRestRuleClassifier(members, classes=classes)
 
 
 def _tree_leaves(tree_) -> tuple:
@@ -856,8 +1046,10 @@ def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
     Accepts a ``RuleBasedClassifier`` (returned as it is), a ``MasterRuleBase``, an Ex-Fuzzy classifier with
     a ``rule_base``, with winning-rule or mixture inference, a fitted scikit-learn decision tree (``kwargs``
     go to :func:`import_tree`, ``rule_format`` included), a fitted scikit-learn forest, bagging, gradient
-    boosting or AdaBoost classifier (:func:`import_ensemble`), and the rule models of imodels and wittgenstein
-    (:func:`ex_fuzzy.rule_adapters.import_imodels`, :func:`ex_fuzzy.rule_adapters.import_wittgenstein`). Native rule bases and mixtures are shared with the model, not copied,
+    boosting or AdaBoost classifier (:func:`import_ensemble`), the rule models of imodels and wittgenstein
+    (:func:`ex_fuzzy.rule_adapters.import_imodels`, :func:`ex_fuzzy.rule_adapters.import_wittgenstein`), a
+    scikit-learn ``OneVsRestClassifier`` of any of these (:func:`one_vs_rest_classifier`), and any object with a
+    ``to_rule_classifier()`` method, which returns its own rule form (``kwargs`` are not passed to it). Native rule bases and mixtures are shared with the model, not copied,
     so their rule format is left as it is (``MasterRuleBase.set_rule_format`` changes it).
 
     Raises:
@@ -867,6 +1059,13 @@ def as_rule_classifier(model, **kwargs) -> RuleBasedClassifier:
         return model
     if isinstance(model, rl.MasterRuleBase):
         return RuleBasedClassifier(model)
+    if callable(getattr(model, 'to_rule_classifier', None)):
+        return model.to_rule_classifier()
+    if type(model).__name__ == 'OneVsRestClassifier' and hasattr(model, 'estimators_'):
+        if getattr(model, 'multilabel_', False):
+            raise TypeError('A multilabel OneVsRestClassifier has no single-label rule form.')
+        return one_vs_rest_classifier([as_rule_classifier(estimator, **kwargs) for estimator in model.estimators_],
+                                      model.classes_)
     library = type(model).__module__.split('.')[0]
     if library in ('imodels', 'wittgenstein'):
         from . import rule_adapters
@@ -982,12 +1181,18 @@ def save_rule_classifier(model) -> str:
     A model with dense rules is written as version 1, with the codes of every feature (``antecedents``). One
     with sparse rules (see ``ex_fuzzy.rules.RULE_FORMATS``) is written as version 2, with the
     ``[feature, code]`` pairs of each rule's conditions (``conditions``), so the text grows with the
-    conditions, not with rules x features; versions of the library before 2 reject it with a clear error.
+    conditions, not with rules x features; versions of the library before 2 reject it with a clear error. A
+    :class:`OneVsRestRuleClassifier` is written as version 3, its members as documents of their own.
 
     Raises:
         ValueError: for general Type-2 variables, which the text format does not hold.
     """
     model = as_rule_classifier(model)
+    if isinstance(model, OneVsRestRuleClassifier):
+        # Version 3: the members, each a document of its own; the shared rule base is rebuilt from them.
+        return json.dumps(dict(format='ex_fuzzy.rule_classifier', version=3, kind='one_vs_rest',
+                               classes=_plain(model.classes_),
+                               members=[json.loads(save_rule_classifier(member)) for member in model.members]))
     master = model.rule_base
     if master.fuzzy_type() == fs.FUZZY_SETS.gt2:
         raise ValueError('General Type-2 rule bases cannot be saved.')
@@ -1037,8 +1242,14 @@ def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassif
     document = json.loads(text)
     if not isinstance(document, dict) or document.get('format') != 'ex_fuzzy.rule_classifier':
         raise ValueError('Not a rule classifier written by save_rule_classifier.')
-    if document.get('version') not in (1, 2):
+    if document.get('version') not in (1, 2, 3):
         raise ValueError(f"Unknown rule classifier version {document.get('version')!r}.")
+    if document['version'] == 3:
+        if document.get('kind') != 'one_vs_rest':
+            raise ValueError(f"Unknown rule classifier kind {document.get('kind')!r}.")
+        members = [load_rule_classifier(json.dumps(member), rule_format=rule_format)
+                   for member in document['members']]
+        return OneVsRestRuleClassifier(members, classes=np.array(document['classes']))
     variables = persistence.load_fuzzy_variables(document['variables'])
     fuzzy_type = fs.FUZZY_SETS[document['fuzzy_type']]
     n_features = len(variables)

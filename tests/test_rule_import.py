@@ -316,3 +316,15 @@ def test_snapped_ensemble_refits_its_weights(wine):
     summary = ps.rule_set_stability_summary(
         [snapped.rule_base, ri.import_ensemble(other, X=X, partitions=partitions).rule_base])
     assert summary['n_fits'] == 2
+
+
+def test_forest_probabilities_stay_probabilities_after_rounding():
+    from sklearn.datasets import make_classification
+    X, y = make_classification(n_samples=600, n_features=8, n_informative=5, n_classes=3, random_state=0)
+    forest = RandomForestClassifier(n_estimators=100, random_state=0).fit(X, y)
+    imported = ri.import_ensemble(forest)
+    proba = imported.predict_proba(X)
+    assert proba.min() >= 0.0 and proba.max() <= 1.0
+    np.testing.assert_allclose(proba, forest.predict_proba(X), atol=1e-12)
+    from ex_fuzzy import rule_protocol
+    assert np.isfinite(rule_protocol.rule_report(imported, X, y, per_rule=False)['predictive']['log_loss'])

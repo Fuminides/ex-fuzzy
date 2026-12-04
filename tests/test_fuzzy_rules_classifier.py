@@ -329,3 +329,26 @@ def test_partitions_that_never_fire_select_no_rules(iris, capsys):
     assert 'No rules were selected' in capsys.readouterr().out
     with pytest.raises(ValueError, match='No rules were selected'):
         model.internal_classifier()
+
+
+@pytest.mark.parametrize("rule_mode", ["additive", "sufficient"])
+def test_rule_form_is_exact_over_the_input_columns(rule_mode):
+    from ex_fuzzy import rule_import, rule_protocol
+
+    X, y = make_classification(n_samples=240, n_features=12, n_informative=5, n_redundant=0, n_classes=3,
+                               n_clusters_per_class=1, random_state=4)
+    model = FuzzyRulesClassifier(rule_mode=rule_mode, max_features=3, n_gen=15, random_state=0).fit(X, y)
+    assert len(model.selected_features_) < X.shape[1]  # rule_base_ indexes selected features, not columns
+    imported = rule_import.as_rule_classifier(model)
+    assert len(imported.rule_base.antecedents) == X.shape[1]
+    probes = np.vstack([X, X + np.random.default_rng(0).normal(scale=0.5, size=X.shape), np.full((3, 12), 50.0)])
+    np.testing.assert_array_equal(imported.predict(probes), model.predict(probes))
+    np.testing.assert_allclose(imported.predict_proba(probes), model.predict_proba(probes), rtol=0, atol=1e-12)
+    used = {int(feature) for feature in np.concatenate([rule_import.rl.rule_condition_arrays(
+        imported.rule_base.get_rules())[1]])}
+    assert used <= {int(feature) for feature in model.selected_features_}
+    report = rule_protocol.rule_report(model, X, y)
+    assert report["inference"] == ("additive" if rule_mode == "additive" else "winning_rule")
+    assert report["size"]["n_rules"] == model.n_rules_
+    loaded = rule_import.load_rule_classifier(rule_import.save_rule_classifier(imported))
+    np.testing.assert_array_equal(loaded.predict_proba(probes), imported.predict_proba(probes))
