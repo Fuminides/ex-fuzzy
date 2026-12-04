@@ -29,6 +29,8 @@ import traceback
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The checkout this file belongs to is what is measured, whatever ex_fuzzy is installed, as in the tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from keel_datasets import available_datasets, dataset_path, load_dataset  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -288,6 +290,28 @@ def run_task(dataset: str, method: str, folds: int, seed: int, root) -> dict:
     return record
 
 
+def code_version() -> dict:
+    """The ``ex_fuzzy`` that runs: its folder and, in a git checkout, the commit and whether it has edits.
+
+    The package version alone can name an installed copy that is not the code measured.
+    """
+    import subprocess
+
+    import ex_fuzzy
+
+    folder = Path(ex_fuzzy.__file__).resolve().parent
+    info = dict(path=str(folder), commit=None, dirty=None)
+    try:
+        def git(*arguments):
+            return subprocess.run(['git', '-C', str(folder), *arguments], capture_output=True, text=True,
+                                  check=True, timeout=30).stdout.strip()
+        info['commit'] = git('rev-parse', 'HEAD')
+        info['dirty'] = bool(git('status', '--porcelain', '--untracked-files=no'))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
+
+
 def environment() -> dict:
     packages = {}
     for name in ('numpy', 'scikit-learn', 'pymoo', 'ex_fuzzy'):
@@ -303,7 +327,7 @@ def environment() -> dict:
                 cpu = line.split(':', 1)[1].strip()
                 break
     return dict(python=platform.python_version(), platform=platform.platform(),
-                node=platform.node(), cpu=cpu, packages=packages,
+                node=platform.node(), cpu=cpu, packages=packages, ex_fuzzy_code=code_version(),
                 threads={key: os.environ.get(key) for key in
                          ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS')})
 
