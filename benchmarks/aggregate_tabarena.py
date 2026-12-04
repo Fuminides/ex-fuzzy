@@ -10,7 +10,9 @@ a missing or failed unit is refused; ``--allow-partial`` publishes instead the
 tasks where every method has every split, and names the others. Results of a
 ``--smoke`` run are never aggregated, and results on local splits are refused
 unless ``--allow-local-splits`` is given, because they are not TabArena's splits;
-the tables then say so.
+the tables then say so. ``--benchmark beyondarena`` aggregates the BeyondArena
+results instead (``benchmarks/results/beyondarena`` into
+``docs/performance/beyondarena_interpretable.*``).
 
 A task's score is the mean of its splits. Methods are ranked per task on
 TabArena's error for the task (``1 - ROC AUC`` on binary tasks, log-loss on
@@ -29,18 +31,23 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aggregate_keel import rank_within  # noqa: E402
-from benchmark_tabarena import DEFAULT_OUTPUT, LABELS, METHODS, Unit, enumerate_units  # noqa: E402
-from tabarena_tasks import PROTOCOLS, RETRIEVED, SOURCE, TASKS, get_task  # noqa: E402
+from benchmark_tabarena import (ALL_PROTOCOLS, BENCHMARKS, DEFAULT_BENCHMARK, DEFAULT_OUTPUT,  # noqa: E402
+                                DEFAULT_OUTPUTS, LABELS, METHODS, OFFICIAL_SPLITS, Unit, benchmark_tasks,
+                                enumerate_units)
+from tabarena_tasks import PROTOCOLS, RETRIEVED, SOURCE, TASKS, get_task  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DESTINATION = ROOT / 'docs' / 'performance' / 'tabarena_interpretable.json'
+DEFAULT_DESTINATIONS = {'tabarena-v0.1': ROOT / 'docs' / 'performance' / 'tabarena_interpretable.json',
+                        'beyondarena': ROOT / 'docs' / 'performance' / 'beyondarena_interpretable.json'}
+DEFAULT_DESTINATION = DEFAULT_DESTINATIONS[DEFAULT_BENCHMARK]
+TITLES = {'tabarena-v0.1': 'TabArena-v0.1', 'beyondarena': 'BeyondArena'}
 #: Per-unit numbers averaged over the splits of a task.
 SCORES = ('metric_error', 'accuracy', 'balanced_accuracy', 'log_loss', 'roc_auc', 'fit_seconds',
           'predict_seconds', 'unclassified')
 SIZES = ('n_rules', 'n_conditions', 'mean_rule_length', 'n_features_used')
 
 
-def read_results(directory: Path) -> tuple[dict, list[dict], int]:
+def read_results(directory: Path, benchmark: str = DEFAULT_BENCHMARK) -> tuple[dict, list[dict], int]:
     """``{Unit: record}`` of the successes, the failures, and how many smoke results were left out."""
     successes, failures, smoke = {}, [], 0
     for path in sorted(Path(directory).glob('*/*__r*f*.json')):
@@ -48,7 +55,9 @@ def read_results(directory: Path) -> tuple[dict, list[dict], int]:
         if record.get('budget') == 'smoke':
             smoke += 1
             continue
-        unit = Unit(record['task'], record['method'], int(record['repeat']), int(record['fold']))
+        if record.get('benchmark', DEFAULT_BENCHMARK) != benchmark:
+            raise ValueError(f'{path} holds a {record.get("benchmark", DEFAULT_BENCHMARK)} result, not {benchmark}.')
+        unit = Unit(record['task'], record['method'], int(record['repeat']), int(record['fold']), benchmark)
         if record.get('status') == 'ok':
             successes[unit] = record
         else:
@@ -68,14 +77,15 @@ def _median(values: list):
 
 
 def aggregate(successes: dict, failures: list[dict], tasks: list[str], methods: list[str],
-              protocol: str) -> dict:
+              protocol: str, benchmark: str = DEFAULT_BENCHMARK) -> dict:
     """The report: complete tasks compared, the rest named.
 
     A task is complete when every method has every split of the protocol. A
     method whose units disagree on their configuration, or a grid that mixes
     split sources, is reported in ``inconsistencies``.
     """
-    expected = enumerate_units(tasks, methods, protocol)
+    table = benchmark_tasks(benchmark)
+    expected = enumerate_units(tasks, methods, protocol, benchmark)
     missing = [unit for unit in expected if unit not in successes]
     incomplete = sorted({unit.task for unit in missing}, key=tasks.index)
     complete = [name for name in tasks if name not in incomplete]
@@ -87,19 +97,19 @@ def aggregate(successes: dict, failures: list[dict], tasks: list[str], methods: 
                           for record in used if record['method'] == method}
         if len(configurations) > 1:
             inconsistencies.append(f'{method}: {len(configurations)} different configurations')
-    sources = sorted({record.get('splits_source', 'openml') for record in used})
+    sources = sorted({record.get('splits_source', OFFICIAL_SPLITS[benchmark]) for record in used})
     if len(sources) > 1:
         inconsistencies.append(f'split sources are mixed: {", ".join(sources)}')
 
     rows = []
     for name in complete:
-        task = get_task(name)
+        task = table.get_task(name)
         splits = task.splits(protocol)
         row = dict(task=name, task_id=task.task_id, n_samples=task.n_rows, n_features=task.n_features,
                    n_classes=task.n_classes, problem_type=task.problem_type, metric=task.metric,
                    n_splits=len(splits), methods={})
         for method in methods:
-            records = [successes[Unit(name, method, repeat, fold)] for repeat, fold in splits]
+            records = [successes[Unit(name, method, repeat, fold, benchmark)] for repeat, fold in splits]
             entry = {key: _mean([record.get(key) for record in records]) for key in SCORES}
             entry.update({key: _mean([record['size'].get(key) for record in records]) for key in SIZES})
             entry['size_reason'] = records[0]['size'].get('reason')
@@ -137,9 +147,10 @@ def aggregate(successes: dict, failures: list[dict], tasks: list[str], methods: 
                                   if record['method'] == method and record['task'] in complete))
 
     environments = sorted({json.dumps(record['environment'], sort_keys=True) for record in used})
-    return dict(created_utc=datetime.now(timezone.utc).isoformat(), protocol=protocol,
-                task_source=SOURCE, task_list_retrieved=RETRIEVED,
+    return dict(created_utc=datetime.now(timezone.utc).isoformat(), benchmark=benchmark, protocol=protocol,
+                task_source=table.SOURCE, task_list_retrieved=table.RETRIEVED,
                 splits_source=sources[0] if len(sources) == 1 else sources,
+                official_splits=OFFICIAL_SPLITS[benchmark],
                 methods=list(methods), method_labels={method: LABELS[method] for method in methods},
                 configurations={method: next((record['configuration'] for record in used
                                               if record['method'] == method), None) for method in methods},
@@ -158,11 +169,12 @@ def _fmt(value, spec: str, missing: str = '—') -> str:
 
 def write_table(report: dict, destination: Path) -> None:
     methods = report['methods']
-    local = report['splits_source'] != 'openml'
-    lines = ['# TabArena classification tasks: Ex-Fuzzy and interpretable baselines',
+    benchmark = report.get('benchmark', DEFAULT_BENCHMARK)
+    local = report['splits_source'] != report.get('official_splits', OFFICIAL_SPLITS[benchmark])
+    lines = [f'# {TITLES[benchmark]} classification tasks: Ex-Fuzzy and interpretable baselines',
              '',
              f'Generated {report["created_utc"]} by `benchmarks/aggregate_tabarena.py` from '
-             f'`benchmarks/results/tabarena/`. Protocol `{report["protocol"]}`: '
+             f'`{DEFAULT_OUTPUTS[benchmark].relative_to(ROOT)}/`. Protocol `{report["protocol"]}`: '
              f'{report["n_tasks_compared"]} task(s) where every method has every split, '
              f'{report["n_units_present"]}/{report["n_units_expected"]} units present. '
              'The method, the preprocessing and the size counters are described at the top of '
@@ -230,18 +242,26 @@ def write_table(report: dict, destination: Path) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--results', type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument('--output', type=Path, default=DEFAULT_DESTINATION)
-    parser.add_argument('--protocol', choices=PROTOCOLS, default='lite')
-    parser.add_argument('--tasks', nargs='*', default=None, help='Tasks of the grid; all 38 by default.')
+    parser.add_argument('--benchmark', choices=tuple(BENCHMARKS), default=DEFAULT_BENCHMARK)
+    parser.add_argument('--results', type=Path, default=None,
+                        help='Default: the benchmark\'s folder under benchmarks/results.')
+    parser.add_argument('--output', type=Path, default=None,
+                        help='Default: docs/performance/<benchmark>_interpretable.json.')
+    parser.add_argument('--protocol', choices=ALL_PROTOCOLS, default='lite')
+    parser.add_argument('--tasks', nargs='*', default=None, help="Tasks of the grid; all the benchmark's by default.")
     parser.add_argument('--methods', nargs='*', default=None, help='Methods of the grid; all by default.')
     parser.add_argument('--allow-partial', action='store_true',
                         help='Publish the complete tasks even when units are missing or failed.')
     parser.add_argument('--allow-local-splits', action='store_true',
                         help='Publish results made with --splits local, marked as such.')
     options = parser.parse_args(argv)
+    table = benchmark_tasks(options.benchmark)
+    if options.protocol not in table.PROTOCOLS:
+        parser.error(f'{options.benchmark} has the protocols {", ".join(table.PROTOCOLS)}, not {options.protocol!r}.')
+    options.results = options.results or DEFAULT_OUTPUTS[options.benchmark]
+    options.output = options.output or DEFAULT_DESTINATIONS[options.benchmark]
 
-    known_tasks = [task.name for task in TASKS]
+    known_tasks = [task.name for task in table.TASKS]
     tasks = [name for name in known_tasks if name in options.tasks] if options.tasks else known_tasks
     methods = [name for name in METHODS if name in options.methods] if options.methods else list(METHODS)
     unknown = sorted(set(options.tasks or []) - set(known_tasks)) + sorted(set(options.methods or []) - set(METHODS))
@@ -249,17 +269,20 @@ def main(argv=None) -> int:
         parser.error(f'Unknown task or method: {", ".join(unknown)}')
     if not options.results.is_dir():
         parser.error(f'No results directory at {options.results}')
-    successes, failures, smoke = read_results(options.results)
+    try:
+        successes, failures, smoke = read_results(options.results, options.benchmark)
+    except ValueError as error:
+        parser.error(str(error))
     if smoke:
         print(f'Left out {smoke} result(s) of a --smoke run: they are tests of the harness, not measurements.')
     if not successes:
         parser.error(f'No successful result in {options.results}')
-    report = aggregate(successes, failures, tasks, methods, options.protocol)
+    report = aggregate(successes, failures, tasks, methods, options.protocol, options.benchmark)
 
     if report['inconsistencies']:
         parser.error('Inconsistent results: ' + '; '.join(report['inconsistencies']))
-    if report['splits_source'] != 'openml' and not options.allow_local_splits:
-        parser.error('These results use local splits, not the OpenML splits of TabArena. '
+    if report['splits_source'] != OFFICIAL_SPLITS[options.benchmark] and not options.allow_local_splits:
+        parser.error(f'These results use local splits, not the official splits of {TITLES[options.benchmark]}. '
                      'Pass --allow-local-splits to publish them marked as such.')
     if report['missing_units'] and not options.allow_partial:
         parser.error(f'{len(report["missing_units"])} of {report["n_units_expected"]} units are missing or '

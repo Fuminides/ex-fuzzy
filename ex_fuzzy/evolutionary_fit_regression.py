@@ -960,6 +960,11 @@ class FitRuleBaseRegression(Problem):
         epsilon = 10e-5
         adjusted_a = torch.where((b == a) & ~singleton, a - epsilon, a)
         adjusted_d = torch.where((c == d) & ~singleton, d + epsilon, d)
+        # In float32 the shift is lost to rounding from |y| of about 2,048 up: then the next representable value.
+        adjusted_a = torch.where((b == a) & ~singleton & (adjusted_a == a),
+                                 torch.nextafter(a, torch.full_like(a, -float('inf'))), adjusted_a)
+        adjusted_d = torch.where((c == d) & ~singleton & (adjusted_d == d),
+                                 torch.nextafter(d, torch.full_like(d, float('inf'))), adjusted_d)
         points = universe.view(1, 1, -1)
         rising = (points - adjusted_a.unsqueeze(2)) / (
             b - adjusted_a

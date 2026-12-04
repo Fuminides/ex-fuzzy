@@ -61,6 +61,10 @@ class TabArenaTask:
     def metric(self) -> str:
         return METRICS[self.problem_type]
 
+    def split_index(self, repeat: int, fold: int) -> int:
+        """TabArena's number for a split, the ``fold`` column of its per-split results."""
+        return FOLDS * repeat + fold
+
     def splits(self, protocol: str = 'full') -> list[tuple[int, int]]:
         """``(repeat, fold)`` pairs of a protocol: ``'lite'`` is the first split only."""
         if protocol == 'lite':

@@ -172,6 +172,17 @@ Read [the KEEL protocol](../docs/performance/keel_protocol.md) before changing t
 protocol or quoting its numbers. It measures defaults plus a stated GA search
 budget, not tuned models.
 
+`benchmarks/benchmark_tabarena.py` runs the same learners and the interpretable
+baselines on two benchmarks of the TabArena code base, with
+`benchmarks/aggregate_tabarena.py` to publish them. `--benchmark tabarena-v0.1`
+(`tabarena_tasks.py`) reads data and splits from OpenML, whose split endpoint has
+failed since 2026-12-02. `--benchmark beyondarena` (`beyondarena_tasks.py`, table
+written by `make_beyondarena_tasks.py`) reads the 98 classification datasets and
+their official IID, temporal or grouped splits from the Hugging Face dataset
+`TabArena/BeyondArena`, pinned to a revision and checked against the file hashes;
+`--protocol core2k` is its leaderboard's split set. Results go to
+`benchmarks/results/<benchmark>/`, one JSON per (task, method, split).
+
 `DeepFERL` ports `LearnedFuzzyTree` from `../fuzzy_greedy_tree` (FERL-deep in
 that paper). `tests/test_ferl_deep.py` pins its trees and predictions against
 a golden fixture, and runs a live bit-for-bit comparison when that checkout exists.
