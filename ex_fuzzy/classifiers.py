@@ -589,6 +589,56 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             raise ValueError("No rules were selected, so there is no internal rule-base classifier.")
         return evf.BaseFuzzyRulesClassifier(precomputed_rules=self.rule_base_)
 
+    def to_rule_classifier(self):
+        """
+        The exact rule form of this classifier, an :class:`ex_fuzzy.rule_import.RuleBasedClassifier` over the
+        input columns, which predicts and gives the probabilities this estimator does; the evaluation protocol
+        (:mod:`ex_fuzzy.rule_protocol`) reads it through ``rule_import.as_rule_classifier``.
+
+        ``rule_base_`` holds the rules over the selected features only and decides by the winning rule; this
+        rule base holds them over every input column (a column no rule uses gets a variable with the single
+        crisp term "any"), with the rule weights. ``rule_mode="sufficient"`` is winning-rule inference on
+        weighted firing; ``rule_mode="additive"`` is an additive model whose class scores are the summed
+        weighted firing of the class's rules (``link='normalize'``). Both turn scores into probabilities with
+        ``proba_weights_`` and give uncovered samples the training class distribution, as ``predict_proba``.
+        """
+        from . import rule_import
+
+        check_is_fitted(self, attributes=['rule_base_'])
+        n_features, n_classes = int(self.n_features_in_), len(self.classes_)
+        names = (list(self.feature_names_in_) if hasattr(self, 'feature_names_in_')
+                 else [f'x{index}' for index in range(n_features)])
+        position = {int(feature): index for index, feature in enumerate(self.selected_features_)}
+        variables = [self.linguistic_variables_[position[column]] if column in position
+                     else fs.fuzzyVariable(str(names[column]), [fs.intervalFS('any')])
+                     for column in range(n_features)]
+        rows = [np.flatnonzero(self._rules['consequent'] == c) for c in range(n_classes)] \
+            if self.n_rules_ else [np.zeros(0, dtype=int)] * n_classes
+        rule_format = rules.resolve_rule_format('auto', self.n_rules_, n_features)
+        rule_bases, weights = [], []
+        for c in range(n_classes):
+            class_rules = []
+            for row in rows[c]:
+                codes = {int(self.selected_features_[feature]): int(term)
+                         for feature, term in zip(self._rules['features'][row], self._rules['terms'][row])}
+                rule = rule_import._make_rule(codes, c, n_features, rule_format)
+                rule.weight = rule.score = float(self._rules['weight'][row])
+                rule.accuracy = float(self._rules['confidence'][row])
+                class_rules.append(rule)
+                weights.append((c, float(self._rules['weight'][row])))
+            rule_bases.append(rules.RuleBaseT1(variables, class_rules))
+        master = rules.MasterRuleBase(rule_bases, [str(label) for label in self.classes_], ds_mode=2,
+                                      allow_unknown=False)
+        master.class_priors = self.class_prior_
+        master.proba_weights = getattr(self, 'proba_weights_', None)
+        if self.rule_mode == 'sufficient':
+            return rule_import.RuleBasedClassifier(master, classes=self.classes_)
+        coef = np.zeros((len(weights), n_classes))
+        for index, (c, weight) in enumerate(weights):
+            coef[index, c] = weight
+        mixture = rule_import._given_mixture(coef, np.zeros(n_classes), master)
+        return rule_import.RuleBasedClassifier(master, classes=self.classes_, mixture=mixture, link='normalize')
+
 
 class RuleFineTuneClassifier(ClassifierMixin, BaseEstimator):
     """

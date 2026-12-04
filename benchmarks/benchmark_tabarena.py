@@ -33,10 +33,17 @@ KEEL benchmark. Logistic regression standardizes inside its own pipeline.
 
 Nothing is tuned per task. The Ex-Fuzzy learners use the configurations and
 budgets of ``benchmark_keel.py``, imported from it; the baselines use their
-library defaults, except the size-capped decision trees, whose cap is the point.
-Explainable Boosting Machine, RuleFit and RIPPER need optional packages
+library defaults, except the size-capped decision trees, whose cap is the point,
+and RuleFit, which predicts with its rules alone (``include_linear=False``) so
+that it is a rule model. Explainable Boosting Machine, RuleFit, FIGS,
+hierarchical shrinkage trees, boosted rules and RIPPER need optional packages
 (``interpret``, ``imodels``, ``wittgenstein``) and are skipped with a message
 when those are missing.
+
+Every model with a rule form (``ex_fuzzy.rule_import.as_rule_classifier``,
+binary-only learners through their one-vs-rest combination) also gets the
+evaluation protocol's ``rule_report`` on its training fold: see
+:func:`attach_interpretability_report`.
 """
 from __future__ import annotations
 
@@ -73,6 +80,14 @@ TREE_SIZES = (4, 8, 16, 32)
 #: results made with it are marked and the aggregation leaves them out.
 SMOKE_GA_SEARCH = dict(n_gen=5, pop_size=20, patience=5, min_delta=1e-4)
 SIZE_KEYS = ('n_rules', 'n_conditions', 'mean_rule_length', 'n_features_used')
+#: Largest firing matrix (training samples x rules) the interpretability report
+#: computes, 256 MB of float64; a larger model is reported on a subsample.
+REPORT_MAX_ENTRIES = 2 ** 25
+#: Fewest training samples a subsampled report uses; a model with more rules
+#: than ``REPORT_MAX_ENTRIES`` allows for them gets no report.
+REPORT_MIN_SAMPLES = 500
+#: Most rules the report lists one by one; a larger model keeps the summary.
+REPORT_MAX_RULE_ROWS = 1000
 SPLIT_SOURCES = ('openml', 'local')
 
 
@@ -309,10 +324,10 @@ def size_genetic(model) -> dict:
 
 
 def size_association(model) -> dict:
-    """Mine+Search keeps its rule base in ``rule_base_``, which ``as_rule_classifier`` reads as a rule base."""
+    """Mine+Search, counted on its exact rule form (``FuzzyRulesClassifier.to_rule_classifier``)."""
     from ex_fuzzy.rule_import import as_rule_classifier
 
-    return dict(as_rule_classifier(model.rule_base_).complexity(), source='rule_import', reason=None, extra={})
+    return dict(as_rule_classifier(model).complexity(), source='rule_import', reason=None, extra={})
 
 
 def size_ferl(model) -> dict:
@@ -349,33 +364,17 @@ def size_ebm(model) -> dict:
                         n_features_used=int(len({index for term in model.term_features_ for index in term})))
 
 
-def size_rulefit(model) -> dict:
-    """Rules with a non-zero weight; the linear terms RuleFit keeps beside them are counted apart."""
-    n_rules = n_conditions = n_linear = 0
-    used = set()
-    for binary in model.models_:
-        table = binary._get_rules()
-        table = table[table['coef'] != 0]
-        n_linear += int((table['type'] == 'linear').sum())
-        for text in table.loc[table['type'] == 'rule', 'rule']:
-            conditions = str(text).split(' and ')
-            n_rules += 1
-            n_conditions += len(conditions)
-            used.update(condition.split()[0] for condition in conditions)
-    return _size(n_rules, n_conditions, len(used), 'non-zero RuleFit rules', n_linear_terms=n_linear,
-                 n_binary_models=len(model.models_))
+def size_imported(model) -> dict:
+    """A model with an exact rule form (``as_rule_classifier``), counted on it.
 
+    For the one-vs-rest learners these are the rules of all the binary models
+    (a RuleFit rule with weight 0 is not a rule of the model; RIPPER's default
+    rule has no conditions and is the fallback, not a rule).
+    """
+    from ex_fuzzy.rule_import import as_rule_classifier
 
-def size_ripper(model) -> dict:
-    """Rules of the RIPPER rule set(s); the default (else) rule has no conditions and is not counted."""
-    n_rules = n_conditions = 0
-    used = set()
-    for binary in model.models_:
-        for rule in binary.ruleset_.rules:
-            n_rules += 1
-            n_conditions += len(rule.conds)
-            used.update(condition.feature for condition in rule.conds)
-    return _size(n_rules, n_conditions, len(used), 'RIPPER rule set', n_binary_models=len(model.models_))
+    extra = {'n_binary_models': len(model.models_)} if isinstance(model, OneVsRestRules) else {}
+    return dict(as_rule_classifier(model).complexity(), source='rule_import', reason=None, extra=extra)
 
 
 # -------------------------------------------------------------------------- methods
@@ -417,6 +416,14 @@ class OneVsRestRules:
 
     def predict(self, X) -> np.ndarray:
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+    def to_rule_classifier(self):
+        """The exact rule form (``ex_fuzzy.rule_import.one_vs_rest_classifier``): the
+        binary model itself for two classes, otherwise one binary member per class
+        combined as ``predict_proba`` combines them."""
+        from ex_fuzzy.rule_import import as_rule_classifier, one_vs_rest_classifier
+
+        return one_vs_rest_classifier([as_rule_classifier(model) for model in self.models_], self.classes_)
 
 
 @dataclass(frozen=True)
@@ -474,7 +481,27 @@ def _build_ebm(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
 
 def _build_rulefit(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
     from imodels import RuleFitClassifier
-    return OneVsRestRules(lambda: RuleFitClassifier(random_state=seed)), {}
+    return OneVsRestRules(lambda: RuleFitClassifier(include_linear=False, random_state=seed)), {}
+
+
+def _build_figs(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
+    from imodels import FIGSClassifier
+    return FIGSClassifier(random_state=seed), {}
+
+
+def _build_hstree(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
+    # Before version 3, imodels returns HSTree's shrunk leaf values from predict_proba unnormalized under
+    # scikit-learn >= 1.3 (rows do not sum to 1), which would corrupt the log loss.
+    version = importlib.metadata.version('imodels')
+    if int(version.split('.')[0]) < 3:
+        raise RuntimeError(f'HSTreeClassifier needs imodels >= 3 for probabilities; this is imodels {version}.')
+    from imodels import HSTreeClassifier
+    return HSTreeClassifier(random_state=seed), {}
+
+
+def _build_boosted_rules(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
+    from imodels import BoostedRulesClassifier
+    return BoostedRulesClassifier(random_state=seed), {}
 
 
 def _build_ripper(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
@@ -502,10 +529,17 @@ def _registry() -> dict:
         Method('interpret-ebm', 'Explainable Boosting Machine', 'interpretable', _build_ebm, size_ebm,
                dict(estimator='interpret.glassbox.ExplainableBoostingClassifier', n_jobs=1,
                     library_defaults=True), requires='interpret'),
-        Method('imodels-rulefit', 'RuleFit', 'interpretable', _build_rulefit, size_rulefit,
-               dict(estimator='imodels.RuleFitClassifier', library_defaults=True,
+        Method('imodels-rulefit', 'RuleFit', 'interpretable', _build_rulefit, size_imported,
+               dict(estimator='imodels.RuleFitClassifier', include_linear=False, library_defaults=True,
                     multiclass='one model per class against the rest'), requires='imodels'),
-        Method('wittgenstein-ripper', 'RIPPER', 'interpretable', _build_ripper, size_ripper,
+        Method('imodels-figs', 'FIGS', 'interpretable', _build_figs, size_imported,
+               dict(estimator='imodels.FIGSClassifier', library_defaults=True), requires='imodels'),
+        Method('imodels-hstree', 'Hierarchical shrinkage tree', 'interpretable', _build_hstree, size_imported,
+               dict(estimator='imodels.HSTreeClassifier', library_defaults=True, imodels='>=3'),
+               requires='imodels'),
+        Method('imodels-boosted-rules', 'Boosted rules', 'interpretable', _build_boosted_rules, size_imported,
+               dict(estimator='imodels.BoostedRulesClassifier', library_defaults=True), requires='imodels'),
+        Method('wittgenstein-ripper', 'RIPPER', 'interpretable', _build_ripper, size_imported,
                dict(estimator='wittgenstein.RIPPER', library_defaults=True,
                     multiclass='one model per class against the rest'), requires='wittgenstein'),
         Method('sklearn-forest', keel.LABELS['sklearn-forest'], 'black-box', _build_forest, size_tree_model,
@@ -662,16 +696,62 @@ def write_result(record: dict, path: Path) -> None:
 # ---------------------------------------------------------------------- measurement
 
 def attach_interpretability_report(record: dict, model, X_train: np.ndarray, y_train: np.ndarray,
-                                   feature_names: list) -> None:
+                                   feature_names: list, seed: int = 0) -> None:
     """Attach what is known about how readable the fitted model is.
 
     This is the one place where a per-model interpretability report enters a
-    result. For now it stores the complexity already measured for the unit.
-    ``ex_fuzzy.rule_protocol.rule_report(model, X, y)`` is being written
-    separately and is meant to be called here, with the training fold, once it
-    exists; nothing here imports it. Keep the report JSON-serializable.
+    result. ``record['interpretability']`` holds ``complexity`` (the size record)
+    and ``report``: ``ex_fuzzy.rule_protocol.rule_report`` of the model's rule
+    form on the training fold, or None with ``reason`` when the model has no rule
+    form or is too large. Alongside it:
+
+    - ``report_samples`` and ``subsampled``: the report reads at most
+      ``REPORT_MAX_ENTRIES`` firing degrees, so a model with many rules is
+      reported on a seeded random subsample of the training fold, of at least
+      ``REPORT_MIN_SAMPLES`` samples; a model too large for that gets none.
+    - ``per_rule``: whether the rules are listed one by one (at most
+      ``REPORT_MAX_RULE_ROWS`` of them).
+    - ``rule_form_agreement``: the share of those samples on which the rule form
+      predicts what the model predicts, 1 for an exact import.
+    - ``report_seconds``.
+
+    A report that fails does not fail the unit: its error is kept in ``reason``.
     """
-    record['interpretability'] = dict(complexity=record['size'])
+    from ex_fuzzy.rule_import import as_rule_classifier
+    from ex_fuzzy.rule_protocol import rule_report
+
+    info = dict(complexity=record['size'], report=None, reason=None)
+    record['interpretability'] = info
+    n_rules = record['size'].get('n_rules')
+    if n_rules is None:
+        info['reason'] = record['size'].get('reason') or 'no rule form'
+        return
+    n_samples = len(y_train)
+    rows = n_samples if n_rules * n_samples <= REPORT_MAX_ENTRIES else REPORT_MAX_ENTRIES // max(n_rules, 1)
+    if rows < min(REPORT_MIN_SAMPLES, n_samples):
+        info['reason'] = (f'{n_rules} rules: a report on {REPORT_MIN_SAMPLES} samples would exceed '
+                          f'{REPORT_MAX_ENTRIES} firing degrees')
+        return
+    start = time.perf_counter()
+    try:
+        rule_model = as_rule_classifier(model)
+    except TypeError as error:  # counted as rules by its own counter, but with no rule base to evaluate
+        info['reason'] = f'no rule form: {error}'
+        return
+    try:
+        if rows < n_samples:
+            chosen = np.sort(np.random.default_rng(seed).choice(n_samples, size=rows, replace=False))
+            X_report, y_report = X_train[chosen], y_train[chosen]
+        else:
+            X_report, y_report = X_train, y_train
+        per_rule = n_rules <= REPORT_MAX_RULE_ROWS
+        info['report'] = rule_report(rule_model, X_report, y_report, per_rule=per_rule)
+        agreement = np.mean(np.asarray(rule_model.predict(X_report)) == np.asarray(model.predict(X_report)))
+        info.update(report_samples=int(len(y_report)), subsampled=bool(rows < n_samples), per_rule=per_rule,
+                    rule_form_agreement=float(agreement))
+    except Exception as error:  # The unit's metrics stand without the report.
+        info.update(report=None, reason=f'report failed: {type(error).__name__}: {error}')
+    info['report_seconds'] = time.perf_counter() - start
 
 
 class UnitTimeout(Exception):
@@ -714,7 +794,7 @@ def run_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.nd
     predict_seconds = time.perf_counter() - start
     record = compute_metrics(y_test, proba, predicted, problem_type)
     record.update(fit_seconds=fit_seconds, predict_seconds=predict_seconds, size=method.size(model))
-    attach_interpretability_report(record, model, X_train, y_train, feature_names)
+    attach_interpretability_report(record, model, X_train, y_train, feature_names, seed=seed)
     return record
 
 

@@ -260,7 +260,13 @@ def test_exfuzzy_sizes_have_the_same_fields(blobs):
         assert size['reason'] is None and size['n_rules'] >= 1, name
         assert size['n_conditions'] >= size['n_rules'] and 1 <= size['n_features_used'] <= 5, name
         assert size['mean_rule_length'] == pytest.approx(size['n_conditions'] / size['n_rules'])
-        assert record['interpretability'] == {'complexity': size}
+        info = record['interpretability']
+        assert info['complexity'] == size
+        if name.startswith('exfuzzy-ferl'):  # counted by its own counter, no rule base to report on
+            assert info['report'] is None and info['reason'].startswith('no rule form'), name
+        else:
+            assert info['report']['size'] == {key: size[key] for key in bench.SIZE_KEYS}, name
+            assert info['rule_form_agreement'] == 1.0 and info['report_samples'] == 160, name
         assert record['metric'] == 'log_loss' and np.isfinite(record['log_loss'])
 
 
@@ -347,13 +353,19 @@ def test_run_writes_one_result_per_unit_and_reports_progress(offline, tmp_path, 
     for key in ('accuracy', 'balanced_accuracy', 'log_loss', 'roc_auc', 'fit_seconds', 'predict_seconds'):
         assert isinstance(record[key], float), key
     assert 2 <= record['size']['n_rules'] <= 4 and record['size']['source'] == 'leaf-path count'
-    assert record['interpretability'] == {'complexity': record['size']}
+    info = record['interpretability']
+    assert info['complexity'] == record['size'] and info['reason'] is None
+    assert info['report']['inference'] == 'winning_rule' and info['report']['terms'] == 'crisp'
+    assert len(info['report']['rules']) == record['size']['n_rules'] and info['rule_form_agreement'] == 1.0
+    assert info['report_samples'] == record['n_train'] and not info['subsampled'] and info['per_rule']
     assert record['configuration'] == {'estimator': 'DecisionTreeClassifier', 'max_leaf_nodes': 4}
     assert record['preprocessing']['n_missing_indicators'] == 1
     assert record['environment']['packages']['numpy']
 
     linear = json.loads((tmp_path / 'anneal' / 'sklearn-logreg__r0f0.json').read_text())
     assert linear['size']['n_rules'] is None and linear['size']['reason']
+    assert linear['interpretability']['report'] is None
+    assert linear['interpretability']['reason'] == linear['size']['reason']
     assert linear['metric'] == 'log_loss' and linear['metric_error'] == linear['log_loss']
 
 
@@ -429,12 +441,15 @@ def test_smoke_and_local_runs_are_marked(offline, tmp_path, capsys):
     assert record['budget'] == 'smoke' and record['splits_source'] == 'local'
     assert record['configuration']['n_gen'] == bench.SMOKE_GA_SEARCH['n_gen']
     assert record['size']['source'] == 'rule_import' and record['size']['n_rules'] >= 0
+    info = record['interpretability']
+    if record['size']['n_rules']:
+        assert info['rule_form_agreement'] == 1.0 and info['report']['inference'] == 'winning_rule'
 
 
 def test_the_report_hook_receives_the_model_and_the_training_fold(offline, tmp_path, monkeypatch):
     seen = []
 
-    def hook(record, model, X_train, y_train, feature_names):
+    def hook(record, model, X_train, y_train, feature_names, seed=0):
         seen.append((type(model).__name__, X_train.shape, len(y_train), feature_names))
         record['interpretability'] = dict(complexity=record['size'], marker=True)
 
@@ -603,3 +618,79 @@ def test_a_task_without_roc_auc_ranks_nobody(tmp_path):
     assert _aggregate(results, destination) == 0
     summary = json.loads(destination.read_text())['summary']
     assert summary['sklearn-logreg']['ranked_tasks'] == 1 and summary['sklearn-tree-4']['mean_roc_auc_binary'] is None
+
+
+# ----------------------------------------------------------- rule forms and reports
+
+def test_large_models_are_reported_on_a_subsample_or_not_at_all(blobs, monkeypatch):
+    from sklearn.ensemble import RandomForestClassifier
+    X, y = blobs
+    forest = RandomForestClassifier(n_estimators=5, max_depth=4, random_state=0).fit(X, y)
+    size = bench.size_tree_model(forest)
+    monkeypatch.setattr(bench, 'REPORT_MAX_ENTRIES', size['n_rules'] * 120)
+    monkeypatch.setattr(bench, 'REPORT_MIN_SAMPLES', 100)
+    monkeypatch.setattr(bench, 'REPORT_MAX_RULE_ROWS', 10)
+    record = dict(size=size)
+    bench.attach_interpretability_report(record, forest, X, y, None, seed=3)
+    info = record['interpretability']
+    assert info['subsampled'] and info['report_samples'] == 120 and info['report']['n_samples'] == 120
+    assert not info['per_rule'] and 'rules' not in info['report']
+    assert info['rule_form_agreement'] == 1.0 and info['report']['inference'] == 'additive'
+    json.dumps(record)
+
+    monkeypatch.setattr(bench, 'REPORT_MIN_SAMPLES', 200)
+    record = dict(size=size)
+    bench.attach_interpretability_report(record, forest, X, y, None)
+    assert record['interpretability']['report'] is None and 'firing degrees' in record['interpretability']['reason']
+
+
+def test_a_failing_report_keeps_the_unit(blobs, monkeypatch):
+    from sklearn.tree import DecisionTreeClassifier
+    import ex_fuzzy.rule_protocol as protocol
+    X, y = blobs
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(protocol, 'rule_report', broken)
+    tree = DecisionTreeClassifier(max_leaf_nodes=4, random_state=0).fit(X, y)
+    record = dict(size=bench.size_tree_model(tree))
+    bench.attach_interpretability_report(record, tree, X, y, None)
+    assert record['interpretability']['report'] is None
+    assert record['interpretability']['reason'] == 'report failed: RuntimeError: boom'
+
+
+@pytest.mark.parametrize('name', ['imodels-rulefit', 'wittgenstein-ripper', 'imodels-figs', 'imodels-hstree',
+                                  'imodels-boosted-rules'])
+@pytest.mark.parametrize('n_classes', [2, 3])
+def test_imported_baselines_have_an_exact_rule_form_and_a_report(blobs, name, n_classes):
+    method = bench.REGISTRY[name]
+    if not method.available():
+        pytest.skip(f'{method.requires} is not installed')
+    if name == 'imodels-hstree':
+        import importlib.metadata
+        if int(importlib.metadata.version('imodels').split('.')[0]) < 3:
+            pytest.skip('HSTree needs imodels >= 3')
+    from ex_fuzzy.rule_import import as_rule_classifier
+    X, y = blobs
+    if n_classes == 2:
+        y = (y > 0).astype(int)
+    train, test = slice(0, 180), slice(180, None)
+    unit = bench.Unit('anneal', name, 0, 0)
+    record = bench.run_unit(unit, X[train], y[train], X[test], y[test], n_classes,
+                            'binary' if n_classes == 2 else 'multiclass', [f'x{index}' for index in range(5)])
+    info = record['interpretability']
+    assert record['size']['source'] == 'rule_import' and record['size']['n_rules'] >= 1
+    assert info['reason'] is None and info['rule_form_agreement'] == 1.0
+    assert info['report']['size'] == {key: record['size'][key] for key in bench.SIZE_KEYS}
+    if name in ('imodels-rulefit', 'wittgenstein-ripper'):
+        assert info['report']['inference'] == ('one_vs_rest' if n_classes == 3 else 'additive')
+        assert record['size']['extra']['n_binary_models'] == (3 if n_classes == 3 else 1)
+    # The rule form gives the model's probabilities, not only its labels.
+    model, fit_kwargs = method.build(0, n_classes, y[train], False)
+    model.fit(X[train], y[train], **fit_kwargs)
+    np.testing.assert_allclose(as_rule_classifier(model).predict_proba(X), model.predict_proba(X), atol=1e-12)
+
+
+def test_rulefit_predicts_with_its_rules_alone():
+    assert bench.REGISTRY['imodels-rulefit'].configuration['include_linear'] is False

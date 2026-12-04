@@ -203,3 +203,77 @@ def test_the_protocol_reports_imported_models():
         assert report['size']['n_rules'] == len(report['rules']) > 0
         expected = np.argmax(_source_probabilities(name, source, X), axis=1)
         assert report['predictive']['accuracy'] == pytest.approx(np.mean(expected == y))
+
+
+# ---------------------------------------------------------------------------------------------- one vs rest
+
+def _one_vs_rest_members(name, X, y):
+    members = []
+    for label in np.unique(y):
+        members.append(ri.as_rule_classifier(_fit(name, X, (y == label).astype(int))))
+    return members
+
+
+@pytest.mark.parametrize('name', ['RuleFit', 'RIPPER', 'SkopeRules', 'GreedyRuleList', 'BoostedRules'])
+def test_one_vs_rest_combination_is_exact(name):
+    X, y = load_wine(return_X_y=True)
+    members = _one_vs_rest_members(name, X, y)
+    model = ri.one_vs_rest_classifier(members, ['a', 'b', 'c'])
+    assert isinstance(model, ri.OneVsRestRuleClassifier)
+    positive = np.column_stack([member.predict_proba(X)[:, 1] for member in members])
+    totals = positive.sum(axis=1, keepdims=True)
+    expected = np.divide(positive, totals, out=np.full_like(positive, 1 / 3), where=totals > 0)
+    np.testing.assert_array_equal(model.predict_proba(X), expected)
+    assert np.array_equal(model.predict(X), np.array(['a', 'b', 'c'])[np.argmax(expected, axis=1)])
+    # Member k's rules are filed under class k, and the firing is the members' own.
+    sizes = [len(member.rule_base.get_rules()) for member in members]
+    assert np.bincount(model.member_rule_[:, 0], minlength=3).tolist() == sizes
+    firing = model.firing(X)
+    for column, (k, index) in enumerate(model.member_rule_):
+        np.testing.assert_array_equal(firing[:, column], members[k].firing(X)[:, index])
+    report = rp.rule_report(model, X, np.array(['a', 'b', 'c'])[y])
+    json.dumps(report)
+    assert report['inference'] == 'one_vs_rest' and len(report['rules']) == sum(sizes)
+    assert {row['class'] for row in report['rules']} <= {'a', 'b', 'c'}
+    loaded = ri.load_rule_classifier(ri.save_rule_classifier(model))
+    assert isinstance(loaded, ri.OneVsRestRuleClassifier)
+    np.testing.assert_array_equal(loaded.predict_proba(X), model.predict_proba(X))
+    assert 'Class c against the rest' in model.print_rules(return_rules=True)
+
+
+def test_sklearn_one_vs_rest_of_rule_learners_is_imported():
+    from sklearn.multiclass import OneVsRestClassifier
+    X, y = load_iris(return_X_y=True)
+    for base in (imodels.SkopeRulesClassifier(random_state=0), DecisionTreeClassifier(max_depth=2, random_state=0)):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            source = OneVsRestClassifier(base).fit(X, y)
+        imported = ri.as_rule_classifier(source)
+        np.testing.assert_allclose(imported.predict_proba(X), source.predict_proba(X), atol=1e-12)
+        assert np.array_equal(imported.predict(X), source.predict(X))
+    binary = OneVsRestClassifier(DecisionTreeClassifier(max_depth=2, random_state=0)).fit(X, (y > 0) * 5)
+    imported = ri.as_rule_classifier(binary)
+    assert imported.classes_.tolist() == [0, 5] and np.array_equal(imported.predict(X), binary.predict(X))
+
+
+def test_one_vs_rest_needs_binary_members_of_one_precision():
+    X, y = load_wine(return_X_y=True)
+    members = _one_vs_rest_members('RIPPER', X, y)
+    with pytest.raises(ValueError, match='at least three'):
+        ri.OneVsRestRuleClassifier(members[:2])
+    with pytest.raises(ValueError, match='binary'):
+        ri.OneVsRestRuleClassifier(members[:2] + [ri.import_tree(DecisionTreeClassifier().fit(X, y))])
+    tree = ri.import_tree(DecisionTreeClassifier(max_depth=2).fit(X, y == 2))
+    with pytest.raises(ValueError, match='precisions'):
+        ri.OneVsRestRuleClassifier(members[:2] + [tree])
+
+
+def test_models_can_give_their_own_rule_form():
+    X, y = load_wine(return_X_y=True)
+    tree = ri.import_tree(DecisionTreeClassifier(max_depth=2, random_state=0).fit(X, y))
+
+    class Wrapper:
+        def to_rule_classifier(self):
+            return tree
+
+    assert ri.as_rule_classifier(Wrapper()) is tree
