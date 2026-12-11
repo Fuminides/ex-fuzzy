@@ -852,3 +852,13 @@ def test_the_harness_measures_its_own_checkout(tmp_path):
     checkout = BENCHMARKS.parent / 'ex_fuzzy'
     assert Path(imported).parent == checkout and code['path'] == str(checkout)
     assert code['commit'] is None or len(code['commit']) == 40
+
+
+def test_a_pilot_keeps_each_tasks_first_splits():
+    units = bench.enumerate_units(['diabetes', 'bank-marketing'], ['sklearn-tree-4'], 'full', max_splits=3)
+    assert [(unit.task, unit.split_name) for unit in units] == [
+        ('diabetes', 'r0f0'), ('diabetes', 'r0f1'), ('diabetes', 'r0f2'),
+        ('bank-marketing', 'r0f0'), ('bank-marketing', 'r0f1'), ('bank-marketing', 'r0f2')]
+    assert len(bench.enumerate_units(['diabetes'], ['sklearn-tree-4'], 'full')) == 30
+    with pytest.raises(SystemExit):
+        bench.main(['--max-splits', '0', '--list-units'])
