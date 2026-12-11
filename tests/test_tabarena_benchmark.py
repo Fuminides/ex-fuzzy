@@ -862,3 +862,10 @@ def test_a_pilot_keeps_each_tasks_first_splits():
     assert len(bench.enumerate_units(['diabetes'], ['sklearn-tree-4'], 'full')) == 30
     with pytest.raises(SystemExit):
         bench.main(['--max-splits', '0', '--list-units'])
+
+
+def test_the_largest_tasks_can_go_first(capsys):
+    assert bench.main(['--list-units', '--largest-first', '--tasks', 'diabetes', 'Bioresponse', 'bank-marketing',
+                       '--methods', 'sklearn-tree-4']) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [
+        'Bioresponse', 'bank-marketing', 'diabetes']
