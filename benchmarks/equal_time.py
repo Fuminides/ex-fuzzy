@@ -10,8 +10,10 @@ The protocol (decided with the user on 2026-12-11):
 - **Clock.** A learner is charged for fitting and for scoring the validation part, and for nothing else:
   test scoring, sizing, reports and file writes are off the clock. Every configuration records its wall
   and CPU seconds, so contention between parallel runs shows in the results.
-- **No refit.** The training fold is split once, 80/20, stratified and seeded by the split
-  (:func:`inner_split`). Every configuration is fitted on the 80% and scored on the 20% with TabArena's
+- **No refit.** The training fold is split once, 80/20, seeded by the split and following the task's
+  regime as TabArena's holdout does (:func:`inner_split`): stratified on IID tasks, the latest fifth in
+  time on temporal ones, group-disjoint on grouped ones. Every configuration is fitted on the 80% and
+  scored on the 20% with TabArena's
   metric for the task, and the configuration chosen is reported as it is: what was validated is what is
   tested and what is read.
 - **One-shot learners search at random** (:func:`random_search`). Configuration 0 is the learner's
@@ -139,27 +141,132 @@ def describe_space(space: dict) -> dict:
 
 # ----------------------------------------------------------------------------- inner split
 
-def inner_split(y: np.ndarray, seed: int, share: float = VALIDATION_SHARE) -> tuple[np.ndarray, np.ndarray]:
-    """The rows of a training fold that fit configurations, and those that score them.
+def inner_split(y: np.ndarray, seed: int, share: float = VALIDATION_SHARE, *, time=None, groups=None,
+                group_labels: str | None = None, stratify: bool = True) -> tuple[np.ndarray, np.ndarray, dict]:
+    """The rows of a training fold that fit configurations, those that score them, and how they were split.
 
-    Stratified: every class gives ``round(share * n_c)`` of its ``n_c`` rows to validation, but always
-    keeps one for fitting, so a class with a single row is fitted on and never validated. Seeded with the
-    split's seed only, so every learner on a split sees the same two parts.
+    The split follows the task's regime, as TabArena's single holdout does
+    (``tabarena.benchmark.exec_models.autogluon_utils.resolve_holdout_split`` at TabArena cba23a7), at the
+    validation share of this protocol instead of one bagging fold:
+
+    - IID (neither ``time`` nor ``groups``): stratified; every class gives ``round(share * n_c)`` of its ``n_c``
+      rows to validation but always keeps one for fitting.
+    - temporal (``time``, the rows' times): a forward holdout. The times are cut into ``round(1 / share)``
+      contiguous intervals of about equal rows, equal times kept together (:func:`time_intervals`), and the
+      latest interval is validation, so no configuration is scored on rows older than some it was fitted on.
+      Not stratified.
+    - grouped (``groups``, the rows' groups): group-disjoint, about ``share`` of the rows. ``group_labels``
+      ``'per_group'`` (each group has one label): the groups themselves are split, stratified on their labels;
+      ``'per_sample'``: one fold of a (stratified) group k-fold sized to the holdout. If the groups are too few
+      to stratify on, they are split without stratification, and the result says so.
+
+    Seeded with the split's seed only, so every learner on a split sees the same two parts. A class can be
+    missing from a part of a temporal or grouped split; the result lists such classes.
     """
     if not 0 < share < 1:
         raise ValueError(f'The validation share is between 0 and 1, got {share}.')
+    if time is not None and groups is not None:
+        raise ValueError('A task is temporal or grouped, not both.')
     y = np.asarray(y)
     rng = np.random.default_rng([int(seed), INNER_SPLIT_STREAM])
-    fit, validation = [], []
-    for label in np.unique(y):
-        rows = rng.permutation(np.flatnonzero(y == label))
-        n_validation = min(int(round(share * len(rows))), len(rows) - 1)
-        validation.append(rows[:n_validation])
-        fit.append(rows[n_validation:])
-    fit, validation = np.sort(np.concatenate(fit)), np.sort(np.concatenate(validation))
-    if len(validation) == 0:
-        raise ValueError(f'{len(y)} training rows leave none for validation.')
-    return fit, validation
+    if time is not None:
+        intervals, n_intervals = time_intervals(time, max(2, int(round(1 / share))))
+        is_validation = intervals == intervals.max()
+        fit, validation = np.flatnonzero(~is_validation), np.flatnonzero(is_validation)
+        info = dict(kind='temporal', intervals=int(n_intervals), stratified=False)
+    elif groups is not None:
+        fit, validation, info = _grouped_holdout(y, np.asarray(groups), share, group_labels, stratify,
+                                                 int(rng.integers(2 ** 31 - 1)))
+    else:
+        fit, validation = [], []
+        for label in np.unique(y):
+            rows = rng.permutation(np.flatnonzero(y == label))
+            n_validation = min(int(round(share * len(rows))), len(rows) - 1)
+            validation.append(rows[:n_validation])
+            fit.append(rows[n_validation:])
+        fit, validation = np.sort(np.concatenate(fit)), np.sort(np.concatenate(validation))
+        info = dict(kind='iid', stratified=True)
+    if len(validation) == 0 or len(fit) == 0:
+        raise ValueError(f'{len(y)} training rows leave {len(fit)} to fit and {len(validation)} to validate.')
+    labels = np.unique(y)
+    info.update(n_fit=int(len(fit)), n_validation=int(len(validation)),
+                classes_missing_from_fit=[int(c) for c in labels if not np.any(y[fit] == c)],
+                classes_missing_from_validation=[int(c) for c in labels if not np.any(y[validation] == c)])
+    return fit, validation, info
+
+
+def time_intervals(time, goal: int) -> tuple[np.ndarray, int]:
+    """Contiguous time intervals of about equal rows: TabArena's ``split_time_index_into_intervals`` with
+    ``balance_on='rows'`` (``autogluon_utils.py`` at TabArena cba23a7, Apache-2.0).
+
+    Equal times share an interval, later times never fall in an earlier one, and the intervals are cut from
+    the data (not equal widths): ``goal`` of them, or as many as there are distinct times. Returns every row's
+    interval (0 is the earliest) and the number of intervals.
+    """
+    if goal < 2:
+        raise ValueError('At least 2 intervals are needed.')
+    time = np.asarray(time, dtype=float)
+    if np.isnan(time).any():
+        raise ValueError('The time column has missing values.')
+    values, inverse, counts = np.unique(time, return_inverse=True, return_counts=True)
+    if len(values) < 2:
+        raise ValueError('At least 2 distinct times are needed to split on time.')
+    n_intervals = min(goal, len(values))
+    cumulative = np.cumsum(counts)
+    cuts, start = [], 0
+    for interval in range(1, n_intervals):
+        target = interval * cumulative[-1] / n_intervals
+        candidates = np.arange(start, len(values) - (n_intervals - interval))
+        cut = int(candidates[np.argmin(np.abs(cumulative[candidates] - target))])
+        cuts.append(cut)
+        start = cut + 1
+    labels = np.full(len(values), len(cuts))
+    previous = 0
+    for interval, cut in enumerate(cuts):
+        labels[previous:cut + 1] = interval
+        previous = cut + 1
+    return labels[inverse.ravel()], n_intervals
+
+
+def _grouped_holdout(y, groups, share, group_labels, stratify, random_state) -> tuple:
+    """TabArena's group-disjoint single split (``get_recommended_grouped_splits`` with one split, at TabArena
+    cba23a7, Apache-2.0) of about ``share`` of the rows."""
+    from sklearn.model_selection import GroupKFold, StratifiedGroupKFold, train_test_split
+
+    if group_labels not in ('per_group', 'per_sample'):
+        raise ValueError(f"group_labels is 'per_group' or 'per_sample', got {group_labels!r}.")
+    if any(group is None or (isinstance(group, float) and np.isnan(group)) for group in groups):
+        raise ValueError('The group column has missing values.')
+    names, first, codes = np.unique(groups, return_index=True, return_inverse=True)
+    codes = codes.ravel()
+    order = np.argsort(first)  # groups in order of appearance, as pandas' groupby(sort=False)
+    sizes = np.bincount(codes, minlength=len(names))
+    test_rows = max(1, int(round(share * len(y))))
+    stratified = stratify
+    if group_labels == 'per_group':
+        group_label = np.array([np.unique(y[codes == g]) for g in range(len(names))], dtype=object)
+        if any(len(labels) != 1 for labels in group_label):
+            raise ValueError("group_labels is 'per_group', but a group has rows of more than one class.")
+        group_label = np.array([labels[0] for labels in group_label])[order]
+        test_groups = max(1, int(test_rows // sizes.mean()))
+        try:
+            _, held = train_test_split(order, test_size=test_groups, random_state=random_state,
+                                       stratify=group_label if stratify else None)
+        except ValueError:  # too few groups of a class to stratify on
+            _, held = train_test_split(order, test_size=test_groups, random_state=random_state)
+            stratified = False
+        is_validation = np.isin(codes, held)
+    else:
+        n_splits = int(max(2, min(len(names), round(len(names) / (test_rows / sizes.mean())))))
+        splitter = (StratifiedGroupKFold if stratify else GroupKFold)(n_splits=n_splits, shuffle=True,
+                                                                      random_state=random_state)
+        _, held = next(splitter.split(np.zeros(len(y)), y if stratify else None, groups=codes))
+        is_validation = np.zeros(len(y), dtype=bool)
+        is_validation[held] = True
+    fit, validation = np.flatnonzero(~is_validation), np.flatnonzero(is_validation)
+    info = dict(kind='grouped', group_labels=group_labels, stratified=bool(stratified),
+                n_groups_fit=int(len(np.unique(codes[fit]))), n_groups_validation=int(len(np.unique(codes[validation]))))
+    return fit, validation, info
 
 
 # ----------------------------------------------------------------------------- cutting fits

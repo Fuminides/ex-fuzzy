@@ -63,15 +63,83 @@ def test_the_space_is_described_as_plain_data():
 
 def test_the_inner_split_is_stratified_seeded_and_fits_on_a_class_of_one():
     y = np.array([0] * 50 + [1] * 30 + [2])
-    fit, validation = et.inner_split(y, seed=4)
+    fit, validation, info = et.inner_split(y, seed=4)
     assert np.array_equal(np.sort(np.r_[fit, validation]), np.arange(len(y)))
     assert np.bincount(y[validation], minlength=3).tolist() == [10, 6, 0]
     assert 80 in fit  # the only member of class 2
+    assert info == dict(kind='iid', stratified=True, n_fit=65, n_validation=16, classes_missing_from_fit=[],
+                        classes_missing_from_validation=[2])
     again = et.inner_split(y, seed=4)
     assert np.array_equal(again[0], fit) and np.array_equal(again[1], validation)
     assert not np.array_equal(et.inner_split(y, seed=5)[1], validation)
-    with pytest.raises(ValueError, match='none for validation'):
+    with pytest.raises(ValueError, match='0 to validate'):
         et.inner_split(np.array([0, 1]), seed=0)
+
+
+def test_time_intervals_keep_equal_times_together_and_follow_the_clock():
+    time = np.array([5, 1, 1, 2, 3, 3, 3, 4, 9, 7], dtype=float)
+    labels, n = et.time_intervals(time, 3)
+    assert n == 3 and labels.tolist() == [2, 0, 0, 0, 1, 1, 1, 1, 2, 2]  # cuts after 3 and 7 rows of 10
+    order = np.argsort(time, kind='stable')
+    assert np.all(np.diff(labels[order]) >= 0)  # later never in an earlier interval
+    assert et.time_intervals(np.array([1.0, 1.0, 2.0]), 5) == (pytest.approx([0, 0, 1]), 2)
+    with pytest.raises(ValueError, match='2 distinct'):
+        et.time_intervals(np.ones(4), 3)
+    with pytest.raises(ValueError, match='missing'):
+        et.time_intervals(np.array([1.0, np.nan]), 2)
+
+
+def test_a_temporal_task_validates_on_its_latest_fifth():
+    rng = np.random.default_rng(0)
+    time = np.repeat(np.arange(100.0), rng.integers(1, 4, 100))[rng.permutation(np.arange(100).repeat(2))[:200]]
+    y = rng.integers(0, 2, len(time))
+    fit, validation, info = et.inner_split(y, seed=3, time=time)
+    assert time[validation].min() > time[fit].max()  # forward: nothing validated is older than what is fitted
+    assert info['kind'] == 'temporal' and info['intervals'] == 5 and not info['stratified']
+    assert 0.12 < len(validation) / len(y) < 0.28
+    assert np.array_equal(et.inner_split(y, seed=9, time=time)[1], validation)  # time decides, not the seed
+    y_late = np.where(time >= np.quantile(time, 0.9), 2, y)  # a class seen only lately
+    assert et.inner_split(y_late, seed=3, time=time)[2]['classes_missing_from_fit'] == [2]
+
+
+def _grouped(per_group, n_groups=40, seed=0):
+    rng = np.random.default_rng(seed)
+    sizes = rng.integers(1, 9, n_groups)
+    groups = np.repeat([f'p{i}' for i in range(n_groups)], sizes)
+    if per_group:
+        y = np.repeat(rng.integers(0, 3, n_groups), sizes)
+    else:
+        y = rng.integers(0, 3, len(groups))
+    order = rng.permutation(len(groups))
+    return y[order], groups[order]
+
+
+@pytest.mark.parametrize('group_labels', ['per_group', 'per_sample'])
+def test_a_grouped_task_never_puts_a_group_on_both_sides(group_labels):
+    y, groups = _grouped(group_labels == 'per_group')
+    fit, validation, info = et.inner_split(y, seed=1, groups=groups, group_labels=group_labels)
+    assert not set(groups[fit]) & set(groups[validation])
+    assert np.array_equal(np.sort(np.r_[fit, validation]), np.arange(len(y)))
+    assert 0.08 < len(validation) / len(y) < 0.35
+    assert info['kind'] == 'grouped' and info['stratified'] and info['group_labels'] == group_labels
+    assert info['n_groups_fit'] + info['n_groups_validation'] == 40
+    assert set(y[validation]) == {0, 1, 2}
+    again = et.inner_split(y, seed=1, groups=groups, group_labels=group_labels)
+    assert np.array_equal(again[1], validation)
+
+
+def test_a_grouped_split_drops_stratification_only_when_it_must_and_refuses_bad_labels():
+    y, groups = _grouped(True, n_groups=12, seed=4)
+    y = np.where(groups == groups[0], 3, y)  # a class with a single group cannot be stratified on
+    fit, validation, info = et.inner_split(y, seed=0, groups=groups, group_labels='per_group')
+    assert not info['stratified'] and not set(groups[fit]) & set(groups[validation])
+    mixed_y, mixed_groups = _grouped(False)
+    with pytest.raises(ValueError, match='more than one class'):
+        et.inner_split(mixed_y, seed=0, groups=mixed_groups, group_labels='per_group')
+    with pytest.raises(ValueError, match="'per_group' or 'per_sample'"):
+        et.inner_split(mixed_y, seed=0, groups=mixed_groups, group_labels='')
+    with pytest.raises(ValueError, match='not both'):
+        et.inner_split(mixed_y, seed=0, groups=mixed_groups, group_labels='per_sample', time=np.arange(len(mixed_y)))
 
 
 # -------------------------------------------------------------------------------- stop rule
@@ -419,3 +487,38 @@ def test_claiming_workers_skip_what_another_holds_and_leave_no_claims(offline, t
     assert [p.name for p in (tmp_path / 'diabetes').glob('.*.claim')] == ['.imodels-figs__r0f0.claim']
     record = json.loads((tmp_path / 'diabetes' / 'sklearn-tree__r0f0.json').read_text())
     assert len(record['load_average']['start']) == 3 and len(record['load_average']['end']) == 3
+
+
+def _beyondarena(task, splits=None, cache_dir=None):
+    """A synthetic stand-in for a BeyondArena task, with the time column or the groups its regime needs."""
+    rng = np.random.default_rng(7)
+    n = 150
+    y = np.arange(n) % task.n_classes
+    frame = pd.DataFrame({'signal': y + rng.normal(scale=0.4, size=n), 'noise': rng.normal(size=n)})
+    if task.time_on:
+        frame[task.time_on] = pd.date_range('2021-01-01', periods=n, freq='h')
+    groups = np.array([f'g{index // 3}' for index in range(n)]) if task.group_on else None
+    if task.group_labels == 'per_group':
+        y = np.array([int(group[1:]) % task.n_classes for group in groups])
+    return bench.TaskData(task, frame, y, [str(label) for label in range(task.n_classes)],
+                          lambda repeat, fold: (np.arange(100), np.arange(100, n)), 'beyondarena', groups=groups)
+
+
+@pytest.mark.parametrize('regime', ['temporal', 'per_group', 'per_sample'])
+def test_temporal_and_grouped_tasks_run_with_their_own_inner_split(monkeypatch, tmp_path, regime):
+    import beyondarena_tasks as ba
+    monkeypatch.setattr(bench, 'load_task', _beyondarena)
+    task = next(task for task in ba.TASKS if (task.regime == 'temporal' if regime == 'temporal'
+                                              else task.group_labels == regime))
+    assert bench.main(['--benchmark', 'beyondarena', '--tasks', task.name, '--methods', 'sklearn-tree',
+                       '--equal-time', '0.2', '--min-configs', '3', '--max-configs', '6',
+                       '--output-dir', str(tmp_path)]) == 0
+    record = json.loads((tmp_path / task.name / 'sklearn-tree__r0f0.json').read_text())
+    assert record['status'] == 'ok' and record['split_regime'] == task.regime
+    split = record['inner_split']
+    assert split['kind'] == ('temporal' if regime == 'temporal' else 'grouped')
+    assert split['n_fit'] + split['n_validation'] == 100 == record['n_fit'] + record['n_validation']
+    if regime == 'temporal':
+        assert record['n_validation'] == 20  # the latest fifth of 100 hourly rows
+    else:
+        assert split['group_labels'] == regime

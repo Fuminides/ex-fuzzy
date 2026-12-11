@@ -70,6 +70,12 @@ class BeyondArenaTask:
     metric: str
     target: str
     group_on: tuple
+    #: The time column of a temporal task (a feature), else ''.
+    time_on: str
+    #: A grouped task's ``'per_group'`` (each group has one label) or ``'per_sample'``, else ''.
+    group_labels: str
+    #: The column the splits are stratified on (the target), or '' when they are not.
+    stratify_on: str
     n_rows: int
     n_features: int
     n_classes: int

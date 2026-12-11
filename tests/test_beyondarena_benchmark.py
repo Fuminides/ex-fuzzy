@@ -97,7 +97,8 @@ def _container_files(n=60):
     }
     task = ba.BeyondArenaTask(
         name='toy_grouped', tabarena_name='toy_grouped-000000000000', path='toy_grouped/0000-uuid',
-        regime='grouped', problem_type='binary', metric='roc_auc', target='label', group_on=('patient',), n_rows=n,
+        regime='grouped', problem_type='binary', metric='roc_auc', target='label', group_on=('patient',),
+        time_on='', group_labels='per_sample', stratify_on='label', n_rows=n,
         n_features=3, n_classes=2, n_repeats=1, n_folds=2, core2k=1, max_train_rows=n // 2, n_text_columns=0,
         n_datetime_columns=1, table_sha256=hashlib.sha256(files[ba.TABLE_FILE]).hexdigest(),
         table_bytes=len(files[ba.TABLE_FILE]), dtypes_oid=_git_oid(files[ba.DTYPES_FILE]),
@@ -128,6 +129,12 @@ def test_loader_reads_features_labels_and_published_splits(tmp_path):
     prepared = bench.prepare_split(data, 0, 0)
     assert prepared['preprocessing']['n_datetime'] == 1 and 'when__missing' in prepared['feature_names']
     assert np.isfinite(prepared['X_train']).all() and np.isfinite(prepared['X_test']).all()
+    assert prepared['structure'] is None  # only the equal-time protocol divides the training fold
+    assert data.groups[:4].tolist() == ['0', '0', '0', '1']  # the group column, kept out of the features
+    structure = bench.prepare_split(data, 0, 0, structure=True)['structure']
+    train = data.split(0, 0)[0]
+    assert structure['group_labels'] == 'per_sample' and structure['stratify'] is True
+    assert structure['groups'].tolist() == data.groups[train].tolist()
 
 
 def test_loader_refuses_data_that_disagree_with_the_task_table(tmp_path):

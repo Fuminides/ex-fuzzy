@@ -79,8 +79,9 @@ holds the whole trajectory (every configuration's time, validation and test scor
 and size), the model chosen within T at the top level (or the class frequencies when
 nothing finished: ``used_fallback``), the choices at shorter budgets and among the
 first 26 configurations (the TabArena column), and reports and rule forms of those.
-Results go to ``benchmarks/results/<benchmark>-equal-time/``; temporal and grouped
-tasks are skipped until the inner split follows their regime. Run several workers
+Results go to ``benchmarks/results/<benchmark>-equal-time/``. The inner split
+follows the task's regime as TabArena's holdout does: stratified on IID tasks, the
+latest fifth in time on temporal ones, group-disjoint on grouped ones. Run several workers
 with ``--claim`` on one output directory, so that every unit runs once and the
 load stays the same to the end: T holds only on the machine and at the load it
 was set at.
@@ -183,6 +184,8 @@ class TaskData:
     #: ``(repeat, fold) -> (train indices, test indices)``.
     split: Callable[[int, int], tuple]
     splits_source: str
+    #: Every row's group on a grouped task (its group column(s), which are not features), else None.
+    groups: np.ndarray | None = None
 
 
 def local_split(y: np.ndarray, repeat: int, fold: int, seed: int = 0) -> tuple:
@@ -331,6 +334,14 @@ def load_beyondarena_task(task: BeyondArenaTask, cache_dir: str | None = None) -
     lookup = {label: index for index, label in enumerate(class_names)}
     y = np.array([lookup[label] for label in target.tolist()], dtype=int)
     X = frame.drop(columns=[task.target, *task.group_on]).reset_index(drop=True)
+    groups = None
+    if task.group_on:
+        values = frame[list(task.group_on)]
+        if values.isna().any().any():
+            raise ValueError(f'{task.name}: rows without a group in {task.group_on}.')
+        groups = values.astype(str).agg('_'.join, axis=1).to_numpy()
+    if task.time_on and task.time_on not in X.columns:
+        raise ValueError(f'{task.name}: the time column {task.time_on!r} is not among the features.')
     if X.shape != (task.n_rows, task.n_features) or len(class_names) != task.n_classes:
         raise ValueError(f'{task.name}: the table has {X.shape[0]} rows, {X.shape[1]} features and '
                          f'{len(class_names)} classes; beyondarena_tasks.csv records {task.n_rows}, '
@@ -348,7 +359,7 @@ def load_beyondarena_task(task: BeyondArenaTask, cache_dir: str | None = None) -
         except KeyError:
             raise ValueError(f'{task.name} has no split r{repeat}f{fold}.') from None
 
-    return TaskData(task, X, y, [str(name) for name in class_names], split, 'beyondarena')
+    return TaskData(task, X, y, [str(name) for name in class_names], split, 'beyondarena', groups=groups)
 
 
 # ------------------------------------------------------------------- preprocessing
@@ -1545,10 +1556,12 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
                         y_test: np.ndarray, n_classes: int, problem_type: str, feature_names: list, seed: int,
                         budget: float, hard_cap: float, min_configs: int = et.MIN_CONFIGS,
                         max_configs: int = et.MAX_CONFIGS, labels_seed: int = None,
-                        output_dir: Path = None) -> dict:
+                        output_dir: Path = None, structure: dict | None = None) -> dict:
     """Run one learner of :data:`EQUAL_TIME_REGISTRY` on one prepared split under the equal-time protocol.
 
-    The training fold is split 80/20 (``equal_time.inner_split``). A one-shot learner runs a random search
+    The training fold is split 80/20 (``equal_time.inner_split``), following the task's regime as
+    ``structure`` (:func:`inner_structure`) gives it: stratified, forward in time, or group-disjoint; the
+    result keeps how (``inner_split``). A one-shot learner runs a random search
     (``equal_time.random_search``); an anytime learner one search that fills ``budget``
     (``equal_time.anytime_entries``) and, with ``tuning``, the tuning phase of ``min_configs``
     configurations. Every entry of the trajectory holds its configuration, its charged times (``finished``
@@ -1572,7 +1585,7 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
             raise ValueError('A null draw needs the seed of its shuffled labels.')
         from ex_fuzzy.rule_protocol import permuted_labels
         y_train = permuted_labels(y_train, labels_seed)
-    fit_rows, validation_rows = et.inner_split(y_train, seed)
+    fit_rows, validation_rows, split_info = et.inner_split(y_train, seed, **(structure or {}))
     X_fit, y_fit = X_train[fit_rows], y_train[fit_rows]
     X_validation, y_validation = X_train[validation_rows], y_train[validation_rows]
 
@@ -1622,7 +1635,8 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
                                 space_seed=et.SPACE_SEED,
                                 clock='wall seconds of fitting and validation scoring; test scoring, sizing and '
                                       'reports are not charged'),
-                  learner=learner.describe(), n_fit=int(len(fit_rows)), n_validation=int(len(validation_rows)))
+                  learner=learner.describe(), n_fit=int(len(fit_rows)), n_validation=int(len(validation_rows)),
+                  inner_split=split_info)
     if learner.anytime:
         config = configurations(0)
         wall, cpu = time.perf_counter(), time.process_time()
@@ -1705,15 +1719,31 @@ def environment() -> dict:
     return dict(keel.environment(), packages=packages)
 
 
-def prepare_split(data: TaskData, repeat: int, fold: int) -> dict:
-    """The arrays of one split, preprocessed with statistics of its training fold only."""
+def inner_structure(data: TaskData, train: np.ndarray) -> dict:
+    """How the equal-time protocol divides a training fold: the keyword arguments of
+    ``equal_time.inner_split`` for the task's regime (none for IID, the default)."""
+    task = data.task
+    regime = getattr(task, 'regime', 'iid')
+    if regime == 'temporal':
+        return dict(time=_numeric_values(data.X[task.time_on].iloc[train]))
+    if regime == 'grouped':
+        if data.groups is None:
+            raise ValueError(f'{task.name} is grouped, but its data has no groups.')
+        return dict(groups=data.groups[train], group_labels=task.group_labels, stratify=bool(task.stratify_on))
+    return {}
+
+
+def prepare_split(data: TaskData, repeat: int, fold: int, structure: bool = False) -> dict:
+    """The arrays of one split, preprocessed with statistics of its training fold only; with ``structure``,
+    also how its training fold divides for the equal-time protocol (:func:`inner_structure`)."""
     train, test = data.split(repeat, fold)
     train, test = np.asarray(train, dtype=int), np.asarray(test, dtype=int)
     preprocessor = Preprocessor().fit(data.X.iloc[train])
     return dict(X_train=preprocessor.transform(data.X.iloc[train]), y_train=data.y[train],
                 X_test=preprocessor.transform(data.X.iloc[test]), y_test=data.y[test],
                 feature_names=preprocessor.feature_names_, preprocessing=preprocessor.summary(),
-                n_train=int(len(train)), n_test=int(len(test)))
+                n_train=int(len(train)), n_test=int(len(test)),
+                structure=inner_structure(data, train) if structure else None)
 
 
 def _selected(values: list | None, known: tuple, what: str, parser) -> list:
@@ -1849,13 +1879,6 @@ def main(argv=None) -> int:
         print(f'Skipping {name}: the optional package {registry[name].requires!r} is not installed '
               f'(pip install {registry[name].requires}).', flush=True)
         methods.remove(name)
-    if equal_time:
-        excluded = [name for name in tasks if getattr(table.get_task(name), 'regime', 'iid') != 'iid']
-        if excluded:
-            print(f'No equal-time runs on {len(excluded)} task(s) whose split is not IID (the inner validation '
-                  f'split follows the rows at random, which a temporal or grouped task forbids): '
-                  f'{", ".join(excluded)}', flush=True)
-            tasks = [name for name in tasks if name not in excluded]
     draws = tuple(range(0 if not options.null_only else 1, options.null_draws + 1))
     if options.largest_first:
         tasks = sorted(tasks, key=lambda name: (-table.get_task(name).n_rows * table.get_task(name).n_features,
@@ -1901,7 +1924,7 @@ def main(argv=None) -> int:
             if data is None or data.task.name != unit.task:
                 data, prepared_key = load_task(task, options.splits, options.cache_dir), None
             if prepared_key != (unit.task, unit.repeat, unit.fold):
-                prepared = prepare_split(data, unit.repeat, unit.fold)
+                prepared = prepare_split(data, unit.repeat, unit.fold, structure=equal_time)
                 prepared_key = (unit.task, unit.repeat, unit.fold)
         except Exception as error:
             if options.claim:
@@ -1940,7 +1963,7 @@ def main(argv=None) -> int:
                         task.n_classes, task.problem_type, prepared['feature_names'], seed=record['seed'],
                         budget=options.equal_time, hard_cap=options.hard_cap, min_configs=options.min_configs,
                         max_configs=options.max_configs, labels_seed=record['labels_seed'],
-                        output_dir=options.output_dir))
+                        output_dir=options.output_dir, structure=prepared['structure']))
             else:
                 with _Deadline(options.unit_timeout):
                     record.update(run_unit(unit, prepared['X_train'], prepared['y_train'], prepared['X_test'],

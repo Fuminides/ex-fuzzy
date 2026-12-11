@@ -197,7 +197,11 @@ global generator before every fit. One-vs-rest rules of additive members that pu
 `--equal-time T` runs the equal-time protocol (`benchmarks/equal_time.py`, decided with the user on
 2026-12-11) on its own registry (`EQUAL_TIME_REGISTRY`: one learner per family with size searched, no black
 boxes, `exfuzzy-ga-pop100` for the pilot only) into `benchmarks/results/<benchmark>-equal-time/`: T charged
-seconds (fits and validation scoring only) per learner and split, an 80/20 inner split and no refit, a random
+seconds (fits and validation scoring only) per learner and split, an 80/20 inner split and no refit (the split
+follows the regime as TabArena's `resolve_holdout_split` at cba23a7 does: stratified for IID, the latest fifth
+in time for temporal tasks, group-disjoint for grouped ones, per `group_labels`; `time_intervals` and
+`_grouped_holdout` were checked to give TabArena's folds exactly; the BeyondArena table carries `time_on`,
+`group_labels` and `stratify_on`, and `TaskData.groups` keeps the group column), a random
 search with the default first and configuration k fixed by (learner, k), stopping once past T with at least 26
 configurations, at 200, or at the hard cap; single fits cut at T (`Cutoff`, SIGALRM, so `--unit-timeout` is
 refused with it). The genetic learner fills T with one search (`record_incumbents`; an incumbent is charged its
