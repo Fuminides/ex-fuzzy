@@ -80,7 +80,10 @@ and size), the model chosen within T at the top level (or the class frequencies 
 nothing finished: ``used_fallback``), the choices at shorter budgets and among the
 first 26 configurations (the TabArena column), and reports and rule forms of those.
 Results go to ``benchmarks/results/<benchmark>-equal-time/``; temporal and grouped
-tasks are skipped until the inner split follows their regime.
+tasks are skipped until the inner split follows their regime. Run several workers
+with ``--claim`` on one output directory, so that every unit runs once and the
+load stays the same to the end: T holds only on the machine and at the load it
+was set at.
 """
 from __future__ import annotations
 
@@ -893,11 +896,60 @@ def _logreg_build(config: dict, seed: int, n_classes: int, y_train, time_limit=N
     return make_pipeline(StandardScaler(), LogisticRegression(**settings)), {}
 
 
+class EbmTimeLimit:
+    """Stops EBM's boosting once ``seconds`` have passed since its first call, as AutoGluon's EbmCallback."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self.end = None
+
+    def __call__(self, *args, **kwargs) -> bool:
+        if self.end is None:
+            self.end = time.monotonic() + self.seconds
+            return False
+        return time.monotonic() > self.end
+
+
+class _LocalSharedMemory:
+    """What interpret's EBM asks of a ``SharedMemoryManager`` when it has a callback: one block for the flag
+    that stops the other bags. A manager is a server process, and starting one re-imports the main script
+    (about a second, charged to every fit); the block needs no server."""
+
+    def __enter__(self):
+        self.blocks = []
+        return self
+
+    def SharedMemory(self, size: int):
+        from multiprocessing import shared_memory
+        block = shared_memory.SharedMemory(create=True, size=size)
+        self.blocks.append(block)
+        return block
+
+    def __exit__(self, *exc_info):
+        for block in self.blocks:
+            block.close()
+            block.unlink()
+        return False
+
+
+def _ebm_without_manager() -> None:
+    """Give interpret's EBM the stop flag without a manager process (see :class:`_LocalSharedMemory`)."""
+    from interpret.glassbox._ebm import _ebm
+    if not hasattr(_ebm, 'SharedMemoryManager'):
+        raise RuntimeError('interpret no longer starts a SharedMemoryManager for its callback: check how it '
+                           'stops the bags before timing EBM.')
+    _ebm.SharedMemoryManager = _LocalSharedMemory
+
+
 def _ebm_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
     from interpret.glassbox import ExplainableBoostingClassifier
-    # One outer bag, as TabArena runs it: AutoGluon's wrapper sets outer_bags=1 and n_jobs=1, its own bagging
-    # standing in for interpret's (autogluon tabular/models/ebm/ebm_model.py at fa30f56).
-    return ExplainableBoostingClassifier(random_state=seed, n_jobs=1, outer_bags=1, **config), {}
+    # As TabArena runs it: AutoGluon's wrapper sets outer_bags=1 and n_jobs=1, its own bagging standing in for
+    # interpret's, and stops the boosting at the time limit (autogluon tabular/models/ebm/ebm_model.py at fa30f56).
+    callback = None
+    if time_limit is not None:
+        _ebm_without_manager()
+        callback = EbmTimeLimit(time_limit)
+    return ExplainableBoostingClassifier(random_state=seed, n_jobs=1, outer_bags=1, callback=callback, **config), {}
 
 
 def _rulefit_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
@@ -995,9 +1047,9 @@ def _equal_time_registry() -> dict:
                         "TabArena's linear model space (tabarena/models/lr/hpo.py at 54351ca) without AutoGluon's "
                         'preprocessing options; standardized as in the stated protocol'),
         SearchedLearner('interpret-ebm', 'Explainable Boosting Machine', 'interpretable', _ebm_build, size_ebm,
-                        {}, EBM_SPACE, "default = interpret's with one outer bag, as AutoGluon's wrapper runs it "
-                        "in TabArena; space = TabArena's (see EBM_SPACE)",
-                        requires='interpret'),
+                        {}, EBM_SPACE, "default = interpret's with one outer bag and boosting stopped at the "
+                        "time limit, as AutoGluon's wrapper runs it in TabArena; space = TabArena's (see EBM_SPACE)",
+                        requires='interpret', stops_itself=True),
         SearchedLearner('imodels-rulefit', 'RuleFit', 'interpretable', _rulefit_build, size_imported,
                         dict(max_rules=30, tree_size=4, n_estimators=100, memory_par=0.01),
                         dict(max_rules=et.Int(5, 100, log=True), tree_size=et.Int(2, 8),
@@ -1143,19 +1195,25 @@ class Unit:
         path = self.path(output_dir)
         return path.with_name(f'.{path.stem}.trajectory.jsonl')
 
+    def claim_path(self, output_dir: Path) -> Path:
+        """The file by which one of several workers sharing ``output_dir`` takes the unit (``--claim``)."""
+        path = self.path(output_dir)
+        return path.with_name(f'.{path.stem}.claim')
+
 
 def enumerate_units(tasks: list, methods: list, protocol: str = 'lite', benchmark: str = DEFAULT_BENCHMARK,
-                    draws=(0,)) -> list:
+                    draws=(0,), max_splits: int | None = None) -> list:
     """The grid in a fixed order: task, repeat, fold, method, draw. A split's methods are neighbours, so its data
     is prepared once. Null draws (``draw >= 1``) are left out on tasks whose split regime is not in
-    :data:`NULL_REGIMES`."""
+    :data:`NULL_REGIMES`. ``max_splits`` keeps each task's first splits of the protocol (a pilot's)."""
     table = benchmark_tasks(benchmark)
     units = []
     for name in tasks:
         task = table.get_task(name)
         allowed = [draw for draw in draws if draw == 0 or getattr(task, 'regime', 'iid') in NULL_REGIMES]
         units += [Unit(name, method, repeat, fold, benchmark, draw)
-                  for repeat, fold in task.splits(protocol) for method in methods for draw in allowed]
+                  for repeat, fold in task.splits(protocol)[:max_splits] for method in methods
+                  for draw in allowed]
     return units
 
 
@@ -1187,6 +1245,45 @@ def has_result(unit: Unit, output_dir: Path, retry_failed: bool = False) -> bool
         return json.loads(path.read_text()).get('status') == 'ok'
     except json.JSONDecodeError:
         return False
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, TypeError, ValueError):
+        return True  # another user's process, or a claim this host cannot read: leave it alone
+    return True
+
+
+def claim_unit(unit: Unit, output_dir: Path) -> bool:
+    """Take the unit for this process, so that workers sharing ``output_dir`` run each unit once.
+
+    A claim is a file created exclusively. A claim left by a process of this host that has died is taken
+    over (renamed away first, which only one worker can do); a claim of another host is never touched.
+    """
+    path = unit.claim_path(output_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            holder = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):  # being written by its claimant, or just released
+            return False
+        if holder.get('host') != platform.node() or _alive(holder.get('pid')):
+            return False
+        try:
+            os.rename(path, path.with_name(f'{path.name}.stale-{os.getpid()}'))
+        except FileNotFoundError:  # another worker took it over first
+            return False
+        path.with_name(f'{path.name}.stale-{os.getpid()}').unlink(missing_ok=True)
+        return claim_unit(unit, output_dir)
+    with os.fdopen(descriptor, 'w') as handle:
+        json.dump(dict(host=platform.node(), pid=os.getpid(), utc=datetime.now(timezone.utc).isoformat()),
+                  handle)
+    return True
 
 
 def write_result(record: dict, path: Path) -> None:
@@ -1638,6 +1735,9 @@ def main(argv=None) -> int:
     parser.add_argument('--protocol', choices=ALL_PROTOCOLS, default='lite',
                         help='"lite": the first split of every task (default). "full": every split the '
                              'benchmark runs. "core2k" (BeyondArena only): the splits of its leaderboard.')
+    parser.add_argument('--max-splits', type=int, default=None, metavar='K',
+                        help="Only each task's first K splits of the protocol (with --protocol full: the folds of "
+                             'the first repeat first), for pilots.')
     parser.add_argument('--shard', default=None, metavar='i/n',
                         help='Run only the i-th of n interleaved slices of the selected grid.')
     parser.add_argument('--splits', choices=SPLIT_SOURCES, default=None,
@@ -1678,6 +1778,10 @@ def main(argv=None) -> int:
                         help='Cut the genetic search to a token budget to test the harness. '
                              'Results are marked and are not aggregated.')
     parser.add_argument('--force', action='store_true', help='Recompute units that already have a result.')
+    parser.add_argument('--claim', action='store_true',
+                        help='Share the grid with other workers on the same output directory: each unit is '
+                             'claimed before it runs, so every worker keeps busy until the grid is done. Start as '
+                             'many processes with --claim as should run at once.')
     parser.add_argument('--retry-failed', action='store_true', help='Recompute units whose result is a failure.')
     parser.add_argument('--list-tasks', action='store_true', help='Print the task table and exit.')
     parser.add_argument('--list-methods', action='store_true', help='Print the methods and exit.')
@@ -1750,7 +1854,10 @@ def main(argv=None) -> int:
                   f'{", ".join(excluded)}', flush=True)
             tasks = [name for name in tasks if name not in excluded]
     draws = tuple(range(0 if not options.null_only else 1, options.null_draws + 1))
-    units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws)
+    if options.max_splits is not None and options.max_splits < 1:
+        parser.error('--max-splits must be at least 1')
+    units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws,
+                            max_splits=options.max_splits)
     if options.null_draws:
         excluded = [name for name in tasks if getattr(table.get_task(name), 'regime', 'iid') not in NULL_REGIMES]
         if excluded:
@@ -1775,6 +1882,14 @@ def main(argv=None) -> int:
         if not options.force and has_result(unit, options.output_dir, options.retry_failed):
             print(f'{head} skipped: result exists', flush=True)
             continue
+        if options.claim:
+            if not claim_unit(unit, options.output_dir):
+                print(f'{head} skipped: claimed by another worker', flush=True)
+                continue
+            if not options.force and has_result(unit, options.output_dir, options.retry_failed):
+                unit.claim_path(options.output_dir).unlink(missing_ok=True)  # finished while this one looked
+                print(f'{head} skipped: result exists', flush=True)
+                continue
         task = table.get_task(unit.task)
         try:  # Data that cannot be had stops the run: it is not a result of any method.
             if data is None or data.task.name != unit.task:
@@ -1783,6 +1898,8 @@ def main(argv=None) -> int:
                 prepared = prepare_split(data, unit.repeat, unit.fold)
                 prepared_key = (unit.task, unit.repeat, unit.fold)
         except Exception as error:
+            if options.claim:
+                unit.claim_path(options.output_dir).unlink(missing_ok=True)
             print(f'{head} STOPPED, no data: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
             return 2
 
@@ -1810,6 +1927,7 @@ def main(argv=None) -> int:
             if equal_time:
                 from threadpoolctl import threadpool_limits
                 record['threads'] = options.threads
+                record['load_average'] = dict(start=list(os.getloadavg()))
                 with threadpool_limits(limits=options.threads):
                     record.update(run_equal_time_unit(
                         unit, prepared['X_train'], prepared['y_train'], prepared['X_test'], prepared['y_test'],
@@ -1834,9 +1952,13 @@ def main(argv=None) -> int:
                 record['trajectory_partial'] = [json.loads(line) for line in partial.read_text().splitlines()
                                                 if line.strip()]
         record['total_seconds'] = time.perf_counter() - started
+        if 'load_average' in record:  # how busy the machine was: a budget in seconds holds at one load
+            record['load_average']['end'] = list(os.getloadavg())
         write_result(record, unit.path(options.output_dir))
         if equal_time:
             unit.trajectory_path(options.output_dir).unlink(missing_ok=True)
+        if options.claim:
+            unit.claim_path(options.output_dir).unlink(missing_ok=True)
         if record['status'] == 'ok':
             value = record['metric_value']
             line = (f'{head} {record["metric"]}={"nan" if value is None else format(value, ".4f")} '

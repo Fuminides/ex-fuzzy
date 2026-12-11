@@ -246,6 +246,52 @@ def test_every_learner_builds_its_first_configurations():
             json.dumps(config)
 
 
+def _built(learner, config):
+    """What a learner builds from ``config``: its fit arguments and the settings of the estimator (of the binary
+    estimator, for one-vs-rest wrappers), before fitting."""
+    model, fit_kwargs = learner.build(config, 0, 3, np.array([0, 1, 2] * 10), None, False)
+    if isinstance(model, bench.OneVsRestRules):
+        model = model.make_binary()
+    settings = model.get_params(deep=True) if hasattr(model, 'get_params') else {}
+    return repr(sorted(fit_kwargs.items(), key=str)), repr(sorted(settings.items(), key=str)), \
+        repr(sorted(vars(model).items(), key=str))
+
+
+@pytest.mark.parametrize('name', list(bench.EQUAL_TIME_REGISTRY))
+def test_every_searched_setting_reaches_the_estimator(name):
+    learner = bench.EQUAL_TIME_REGISTRY[name]
+    if not learner.available():
+        pytest.skip(f'{name} is not installed')
+    for key, dimension in learner.space.items():
+        a, b = (dimension.options[:2] if isinstance(dimension, et.Choice) else (dimension.low, dimension.high))
+        first = _built(learner, dict(learner.default, **{key: a}))
+        assert first == _built(learner, dict(learner.default, **{key: a})), f'{name}: building is not repeatable'
+        assert first != _built(learner, dict(learner.default, **{key: b})), f'{name}: {key} changes nothing'
+
+
+def test_ebm_stops_its_boosting_at_the_limit_without_a_manager_process():
+    pytest.importorskip('interpret')
+    from interpret.glassbox._ebm import _ebm
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 6))
+    y = (X[:, 0] + X[:, 1] * X[:, 2] > 0).astype(int)
+    learner = bench.EQUAL_TIME_REGISTRY['interpret-ebm']
+    assert learner.stops_itself
+    config = dict(interactions=0, max_rounds=300)
+    unlimited, _ = learner.build(config, 0, 2, y, None, False)
+    unlimited.fit(X, y)
+    limited, _ = learner.build(config, 0, 2, y, 1000.0, False)
+    start = time.perf_counter()
+    limited.fit(X, y)
+    assert time.perf_counter() - start < 5.0  # a manager process would cost a second here
+    assert _ebm.SharedMemoryManager is bench._LocalSharedMemory
+    np.testing.assert_allclose(limited.predict_proba(X), unlimited.predict_proba(X))
+    stopped, _ = learner.build({}, 0, 2, y, 0.05, False)
+    start = time.perf_counter()
+    stopped.fit(X, y)
+    assert time.perf_counter() - start < 1.0 and stopped.predict_proba(X).shape == (300, 2)
+
+
 def test_a_one_shot_learner_searches_chooses_on_validation_and_reports_the_choice(split, tmp_path):
     X_train, y_train, X_test, y_test = split
     unit = _unit('sklearn-tree')
@@ -337,3 +383,39 @@ def test_equal_time_options_are_checked(offline, tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'exfuzzy-ferl [exfuzzy] FERL' in out and 'sklearn-tree-4' not in out and 'searched:' in out
     assert bench.EQUAL_TIME_OUTPUTS['tabarena-v0.1'] != bench.DEFAULT_OUTPUTS['tabarena-v0.1']
+
+
+def test_workers_claim_each_unit_once_and_take_over_the_claims_of_dead_ones(tmp_path):
+    import os
+    import platform
+    import subprocess
+    unit = bench.Unit('diabetes', 'sklearn-tree', 0, 0)
+    assert bench.claim_unit(unit, tmp_path)
+    assert not bench.claim_unit(unit, tmp_path)  # held by a live process (this one)
+    path = unit.claim_path(tmp_path)
+    assert json.loads(path.read_text())['pid'] == os.getpid() and path.name.startswith('.')
+    dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+    dead.wait()
+    path.write_text(json.dumps(dict(host=platform.node(), pid=dead.pid)))
+    assert bench.claim_unit(unit, tmp_path) and json.loads(path.read_text())['pid'] == os.getpid()
+    path.write_text(json.dumps(dict(host='another-machine', pid=dead.pid)))
+    assert not bench.claim_unit(unit, tmp_path)  # a claim of another host is never touched
+    path.write_text('')  # being written
+    assert not bench.claim_unit(unit, tmp_path)
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_claiming_workers_skip_what_another_holds_and_leave_no_claims(offline, tmp_path, capsys):
+    import platform
+    held = bench.Unit('diabetes', 'imodels-figs', 0, 0)
+    held.claim_path(tmp_path).parent.mkdir(parents=True)
+    held.claim_path(tmp_path).write_text(json.dumps(dict(host=platform.node(), pid=__import__('os').getppid())))
+    assert bench.main(['--tasks', 'diabetes', '--methods', 'sklearn-tree', 'imodels-figs', '--equal-time', '0.1',
+                       '--min-configs', '2', '--max-configs', '4', '--claim', '--output-dir', str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert 'imodels-figs r0f0 skipped: claimed by another worker' in out
+    assert (tmp_path / 'diabetes' / 'sklearn-tree__r0f0.json').exists()
+    assert not (tmp_path / 'diabetes' / 'imodels-figs__r0f0.json').exists()
+    assert [p.name for p in (tmp_path / 'diabetes').glob('.*.claim')] == ['.imodels-figs__r0f0.claim']
+    record = json.loads((tmp_path / 'diabetes' / 'sklearn-tree__r0f0.json').read_text())
+    assert len(record['load_average']['start']) == 3 and len(record['load_average']['end']) == 3

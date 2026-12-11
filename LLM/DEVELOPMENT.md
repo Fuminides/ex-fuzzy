@@ -203,7 +203,15 @@ configurations, at 200, or at the hard cap; single fits cut at T (`Cutoff`, SIGA
 refused with it). The genetic learner fills T with one search (`record_incumbents`; an incumbent is charged its
 generation's end plus every finalization and validation up to it) and tunes 26 configurations apart. Results
 keep the whole trajectory, and `best_within` / `best_of_first` / `best_under_size` read any budget, the TabArena
-column or a size cap back from it; the aggregation of the stated protocol refuses these results.
+column or a size cap back from it; the aggregation of the stated protocol refuses these results. EBM runs as
+TabArena's AutoGluon wrapper runs it (one outer bag, boosting stopped at the limit by a callback); interpret
+starts a `SharedMemoryManager` process for that callback, which costs about a second per fit by re-importing the
+main script, so `_ebm_without_manager` gives it a plain shared-memory block instead. The cut is SIGALRM and lands
+between bytecodes: a long native call (saga in `LogisticRegression`) overshoots it, and the overshoot is charged.
+Parallel workers on one machine share the grid with `--claim` (an exclusive claim file per unit; a dead
+process's claim on the same host is taken over), so concurrency stays constant to the end; a budget in seconds
+holds only at the load it was set at, and records keep `load_average`. `--max-splits K` keeps each task's first
+K splits, for pilots.
 FERL and DeepFERL are sized on their rule forms, like trees: every node FERL's soft mode
 votes with is a rule (its own counter, kept in `size.extra` as `leaves` and `path_tests`,
 counted only leaves) and the tests of one feature along a path are one condition.
