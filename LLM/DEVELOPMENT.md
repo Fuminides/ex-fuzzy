@@ -211,7 +211,8 @@ between bytecodes: a long native call (saga in `LogisticRegression`) overshoots 
 Parallel workers on one machine share the grid with `--claim` (an exclusive claim file per unit; a dead
 process's claim on the same host is taken over), so concurrency stays constant to the end; a budget in seconds
 holds only at the load it was set at, and records keep `load_average`. `--max-splits K` keeps each task's first
-K splits, for pilots.
+K splits, for pilots; `--largest-first` puts the tasks with the most cells first, so a claimed grid ends on
+short units.
 FERL and DeepFERL are sized on their rule forms, like trees: every node FERL's soft mode
 votes with is a rule (its own counter, kept in `size.extra` as `leaves` and `path_tests`,
 counted only leaves) and the tests of one feature along a path are one condition.

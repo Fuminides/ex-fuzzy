@@ -1735,6 +1735,9 @@ def main(argv=None) -> int:
     parser.add_argument('--protocol', choices=ALL_PROTOCOLS, default='lite',
                         help='"lite": the first split of every task (default). "full": every split the '
                              'benchmark runs. "core2k" (BeyondArena only): the splits of its leaderboard.')
+    parser.add_argument('--largest-first', action='store_true',
+                        help='Run the tasks with the most cells (rows times features) first, so that the end of a '
+                             'grid shared by claiming workers is made of short units.')
     parser.add_argument('--max-splits', type=int, default=None, metavar='K',
                         help="Only each task's first K splits of the protocol (with --protocol full: the folds of "
                              'the first repeat first), for pilots.')
@@ -1854,6 +1857,9 @@ def main(argv=None) -> int:
                   f'{", ".join(excluded)}', flush=True)
             tasks = [name for name in tasks if name not in excluded]
     draws = tuple(range(0 if not options.null_only else 1, options.null_draws + 1))
+    if options.largest_first:
+        tasks = sorted(tasks, key=lambda name: (-table.get_task(name).n_rows * table.get_task(name).n_features,
+                                                name))
     if options.max_splits is not None and options.max_splits < 1:
         parser.error('--max-splits must be at least 1')
     units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws,
