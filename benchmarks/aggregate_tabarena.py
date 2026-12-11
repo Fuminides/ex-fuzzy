@@ -54,6 +54,9 @@ def read_results(directory: Path, benchmark: str = DEFAULT_BENCHMARK) -> tuple[d
         record = json.loads(path.read_text())
         if record.get('null_draw'):  # a refit on shuffled labels is never a score (they live under <task>/null/)
             continue
+        if record.get('budget') == 'equal-time':
+            raise ValueError(f'{path} is a result of the equal-time protocol, which this aggregation of the stated '
+                             'protocol does not read: point it at the stated results.')
         if record.get('budget') == 'smoke':
             smoke += 1
             continue
