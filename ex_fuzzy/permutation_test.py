@@ -1,11 +1,22 @@
 """
-Module to implement different boostrapping tests to evaluate the performance of the fuzzy rules and fuzzy rule based classifiers.
+Permutation tests of a fitted classifier and of each rule of a fitted rule base, after Ojala and Garriga.
+
+Every test here keeps the fitted model fixed and permutes the data it is evaluated on:
+
+- label tests permute the labels: is the model's agreement with the labels better than chance?
+- column tests permute every feature independently within each class (Ojala and Garriga's second test): does
+  the model use dependencies between features, beyond each feature's distribution within the class?
+
+A fixed model is a valid test only on data it was not fitted on. On its own training data the search that
+fitted the model is not accounted for, and the p-values are far too small: a learner fitted to random labels
+passes them too. Ojala and Garriga's tests refit the learner on every permutation; for rule models,
+``ex_fuzzy.rule_protocol.label_null_report`` does that for the rules.
 
 @authors:
     - Javier Fumanal Idocin
-    
+
 @references:
-    - Permutation Tests for studying Classifier Performance, Ojala, J., Garriga, G. (2010) JMLR 
+    - Permutation Tests for studying Classifier Performance, Ojala, M., Garriga, G. C. (2010) JMLR
 """
 
 import numpy as np
@@ -76,7 +87,8 @@ def permutation_p_compute(error_rates: np.array, og_error_rate: float):
     Returns:
         p-value of the permutation test.
     """
-    sum_random_victories = error_rates < og_error_rate
+    # Ties count as at least as extreme as the original, which keeps the p-value valid.
+    sum_random_victories = error_rates <= og_error_rate
     p_value = (np.sum(sum_random_victories)+1) / (len(error_rates)+1)
 
     return p_value
@@ -104,9 +116,20 @@ def estimate_og_error_rate(classifier, X: np.array, labels: np.array, r:int=10):
     return og_error_rate
 
 
-def permutation_labels_test(classifier, X, labels, k=100, r=10):
+def _permute_within_classes(X: np.array, groups: np.array, rng: np.random.Generator) -> np.array:
+    """``X`` with every column permuted independently within each group of rows."""
+    permuted = np.array(X, copy=True)
+    for group in np.unique(groups):
+        rows = np.flatnonzero(groups == group)
+        for column in range(permuted.shape[1]):
+            permuted[rows, column] = permuted[rows[rng.permutation(len(rows))], column]
+    return permuted
+
+
+def permutation_labels_test(classifier, X, labels, k=100, r=10, random_state=None):
     """
-    Function to perform a permutation test to evaluate the performance of a classifier.
+    Label permutation test of a fitted classifier: is its error below that of the same predictions against
+    permuted labels? The model is not refitted, so use data it was not fitted on (see the module docstring).
 
     Args:
         classifier: classifier to evaluate.
@@ -114,28 +137,30 @@ def permutation_labels_test(classifier, X, labels, k=100, r=10):
         labels: labels to evaluate.
         k: number of permutations to perform.
         r: number of repetitions to estimate the original error rate.
+        random_state: seed of the permutations.
 
     Returns:
         p-value of the permutation test.
     """
+    rng = np.random.default_rng(random_state)
     error_rates = []
     og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
     og_predictions = classifier.predict(X)
 
     for i in range(k):
-        permuted_labels = np.random.permutation(labels)
+        permuted_labels = rng.permutation(labels)
         permuted_error_rate = np.mean(permuted_labels != og_predictions)
         error_rates.append(permuted_error_rate)
 
-    
-    p_value = permutation_p_compute(np.array(error_rates), og_error_rate)
-
-    return p_value
+    return permutation_p_compute(np.array(error_rates), og_error_rate)
 
 
-def permute_columns_class_test(classifier, X:np.array, labels:np.array, k:int=100, r:int=10):
+def permute_columns_class_test(classifier, X:np.array, labels:np.array, k:int=100, r:int=10, random_state=None):
     """
-    Function to perform a permutation test to evaluate the performance of a classifier.
+    Ojala and Garriga's second test for a fitted classifier: every feature is permuted independently within each
+    class, which keeps each feature's distribution in the class and breaks the dependencies between features. A
+    small p-value says the model's error depends on those dependencies. The model is not refitted, so use data it
+    was not fitted on (see the module docstring).
 
     Args:
         classifier: classifier to evaluate.
@@ -143,92 +168,76 @@ def permute_columns_class_test(classifier, X:np.array, labels:np.array, k:int=10
         labels: labels to evaluate.
         k: number of permutations to perform.
         r: number of repetitions to estimate the original error rate.
+        random_state: seed of the permutations.
 
     Returns:
         p-value of the permutation test.
     """
+    rng = np.random.default_rng(random_state)
+    labels = np.asarray(labels)
     error_rates = []
     og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
-    classes = np.unique(labels)
 
     for i in range(k):
-        permuted_X = X.copy()
-        for clas in classes:
-            premuted_x_clas = permuted_X[labels == clas]
-            premuted_x_clas = np.random.permutation(premuted_x_clas)
-            permuted_X[labels == clas] = premuted_x_clas
-            
-        permuted_error_rate = np.mean(classifier.predict(permuted_X) != labels)
-        error_rates.append(permuted_error_rate)
+        permuted_X = _permute_within_classes(X, labels, rng)
+        error_rates.append(np.mean(classifier.predict(permuted_X) != labels))
 
-    p_value = permutation_p_compute(np.array(error_rates), og_error_rate)
-
-    return p_value
+    return permutation_p_compute(np.array(error_rates), og_error_rate)
 
 
-def rulewise_label_permutation_test(classifier: rules.MasterRuleBase, X: np.array, labels: np.array, k:int=100, r:int=10):
+def rulewise_label_permutation_test(classifier: rules.MasterRuleBase, X: np.array, labels: np.array, k:int=100,
+                                    r:int=10, random_state=None):
     """
-    Function to perform a permutation test to evaluate the performance of a classifier.
+    Label permutation test of every rule of a fitted rule base, each as a one-vs-all classifier (does the rule
+    win exactly on the samples of its class?). Stores the p-value in each rule's ``p_value_class_structure``.
+    The rules are not refitted, so use data they were not fitted on (see the module docstring).
 
     Args:
-        classifier: classifier to evaluate.
+        classifier: rule base to evaluate.
         X: data to evaluate.
         labels: labels to evaluate.
         k: number of permutations to perform.
         r: number of repetitions to estimate the original error rate.
-
-    Returns:
-        p-value of the permutation test.
+        random_state: seed of the permutations.
     """
+    rng = np.random.default_rng(random_state)
     for ix_rule, rule in enumerate(classifier.get_rules()):
         error_rates = []
-
         ruleOVA_classifier, new_labels = _aux_ova_rule_classifier(classifier, ix_rule, labels)
         og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
         og_predictions = ruleOVA_classifier.predict(X)
 
         for i in range(k):
-            permuted_labels = np.random.permutation(new_labels)
-            permuted_error_rate = np.mean(permuted_labels != og_predictions)
-            error_rates.append(permuted_error_rate)
+            permuted_labels = rng.permutation(new_labels)
+            error_rates.append(np.mean(permuted_labels != og_predictions))
 
-    
-        p_value = permutation_p_compute(np.array(error_rates), og_error_rate)
-        rule.p_value_class_structure = p_value
+        rule.p_value_class_structure = permutation_p_compute(np.array(error_rates), og_error_rate)
 
 
-def rulewise_column_permutation_test(classifier: rules.MasterRuleBase, X: np.array, labels: np.array, k:int=100, r:int=10):
+def rulewise_column_permutation_test(classifier: rules.MasterRuleBase, X: np.array, labels: np.array, k:int=100,
+                                     r:int=10, random_state=None):
     """
-    Function to perform a permutation test to evaluate the performance of a classifier.
+    Ojala and Garriga's second test for every rule of a fitted rule base, each as a one-vs-all classifier: every
+    feature is permuted independently within the rule's class and within the rest. Stores the p-value in each
+    rule's ``p_value_feature_coalitions``. The rules are not refitted, so use data they were not fitted on (see
+    the module docstring).
 
     Args:
-        classifier: classifier to evaluate.
+        classifier: rule base to evaluate.
         X: data to evaluate.
         labels: labels to evaluate.
         k: number of permutations to perform.
         r: number of repetitions to estimate the original error rate.
-
-    Returns:
-        p-value of the permutation test.
+        random_state: seed of the permutations.
     """
+    rng = np.random.default_rng(random_state)
     for ix_rule, rule in enumerate(classifier.get_rules()):
         error_rates = []
-
         ruleOVA_classifier, new_labels = _aux_ova_rule_classifier(classifier, ix_rule, labels)
         og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
-        classes = np.unique(labels)
 
         for i in range(k):
-            permuted_X = X.copy()
-            clas = classifier.get_consequents()[ix_rule]
-            premuted_x_clas = permuted_X[new_labels == clas]
-            premuted_x_clas = np.random.permutation(premuted_x_clas)
-            permuted_X[new_labels == clas] = premuted_x_clas
-                
-            permuted_error_rate = np.mean(ruleOVA_classifier.predict(permuted_X) != new_labels)
-            error_rates.append(permuted_error_rate)
+            permuted_X = _permute_within_classes(X, new_labels, rng)
+            error_rates.append(np.mean(ruleOVA_classifier.predict(permuted_X) != new_labels))
 
-        p_value = permutation_p_compute(np.array(error_rates), og_error_rate)
-        rule.p_value_feature_coalitions = p_value
-
-    
+        rule.p_value_feature_coalitions = permutation_p_compute(np.array(error_rates), og_error_rate)

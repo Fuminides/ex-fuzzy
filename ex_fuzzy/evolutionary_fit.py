@@ -26,6 +26,7 @@ Key Features:
     - Automatic handling of imbalanced datasets
     - Configurable complexity penalties to avoid overfitting
 """
+import copy
 import os 
 import time
 import warnings
@@ -173,7 +174,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                  mixture_non_negative: bool = False, mixture_search: bool = False, mixture_pruning: str = 'mixture',
                  mixture_prune_threshold: float = rule_mixture.MIXTURE_PRUNE_THRESHOLD,
                  ordinal_conditions: Union[bool, list] = False, compound_terms: Optional[dict] = None,
-                 pareto_min_score_ratio: Optional[float] = 0.8, rule_format: str = 'auto') -> None:
+                 pareto_min_score_ratio: Optional[float] = 0.8, rule_format: str = 'auto',
+                 time_limit: Optional[float] = None) -> None:
         """
         Inits the optimizer with the corresponding parameters.
 
@@ -203,6 +205,10 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 lower score bound for NSGA-II stopping. A number in (0, 1), default 0.8. None
                 measures the whole front.
             random_state: random seed of the genetic search.
+            time_limit: None (default), or the seconds a fit may search, counted from the start of ``fit``: the
+                search stops at the end of the first generation that finishes after them (``stopped_by_time_``),
+                and the rule base is then finalized. With ``patience=None`` the search spends all of them. fit
+                can override it for one call.
             var_prob: crossover probability.
             sbx_eta: eta parameter of the SBX crossover.
             mutation_eta: eta parameter of the polynomial mutation.
@@ -289,6 +295,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         self.patience = patience
         self.min_delta = min_delta
         self.random_state = random_state
+        self.time_limit = time_limit
         self.var_prob = var_prob
         self.sbx_eta = sbx_eta
         self.mutation_eta = mutation_eta
@@ -400,17 +407,22 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     @_fit_scoped_thread_runner
     def fit(self, X: np.array, y: np.array, n_gen: int = CONSTRUCTOR, pop_size: int = CONSTRUCTOR,
             checkpoints:int=0, candidate_rules:rules.MasterRuleBase=None, initial_rules:rules.MasterRuleBase=None, random_state: int = CONSTRUCTOR,
-            var_prob: float = CONSTRUCTOR, sbx_eta: float = CONSTRUCTOR, mutation_eta: float = CONSTRUCTOR, tournament_size: int = CONSTRUCTOR, bootstrap_size:int=1000, checkpoint_path:str='',
-            p_value_compute:bool=False, checkpoint_callback: Callable[[int, rules.MasterRuleBase], None] = None,
+            var_prob: float = CONSTRUCTOR, sbx_eta: float = CONSTRUCTOR, mutation_eta: float = CONSTRUCTOR, tournament_size: int = CONSTRUCTOR, checkpoint_path:str='',
+            checkpoint_callback: Callable[[int, rules.MasterRuleBase], None] = None,
             patience: Optional[int] = CONSTRUCTOR, min_delta: float = CONSTRUCTOR,
             batch_size: Optional[int] = CONSTRUCTOR, initial_data_fraction: Optional[float] = CONSTRUCTOR,
-            full_data_at: float = CONSTRUCTOR):
+            full_data_at: float = CONSTRUCTOR, time_limit: Optional[float] = CONSTRUCTOR,
+            record_incumbents: bool = False):
         """
         Fits a fuzzy rule based classifier using a genetic algorithm to the given data.
 
         The search settings (n_gen, pop_size, patience, min_delta, random_state, var_prob, sbx_eta,
-        mutation_eta, tournament_size, batch_size, initial_data_fraction and full_data_at) default to the
-        values given to the constructor; passing them here overrides them for this fit only.
+        mutation_eta, tournament_size, batch_size, initial_data_fraction, full_data_at and time_limit) default
+        to the values given to the constructor; passing them here overrides them for this fit only.
+
+        With a ``time_limit`` or ``record_incumbents``, ``search_log_`` holds, for every generation, its index,
+        the seconds since the start of ``fit`` at its end and the performance (1 - loss) of the solution the
+        search would return if it stopped there.
 
         Args:
             X: numpy array samples x features
@@ -435,6 +447,16 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             initial_data_fraction: None, or the share of the samples the first generation is scored on, growing
                 to all of them by ``full_data_at``; see the constructor.
             full_data_at: share of the generations after which every sample is used; see the constructor.
+            time_limit: seconds the search may run, counted from the start of this call; see the constructor.
+            record_incumbents: also keep, in ``incumbents_``, every solution the search would have returned had
+                it stopped at some generation (each change of its best solution, or of the first solution of
+                the front with ``algorithm='nsga2'``), finalized into a classifier of its own after the search,
+                so that one search gives the model of every shorter budget. Each entry has the ``generation``,
+                the ``seconds`` since the start of ``fit`` at its end, its ``performance``, the
+                ``finalize_seconds`` its finalization took and the ``model``: a classifier like this one with that
+                rule base (None for the last entry, which is this classifier). The search of a shorter run with
+                the same seed (``n_gen`` up to that generation, ``patience=None``) returns the same rule base,
+                unless ``initial_data_fraction`` makes the data schedule depend on ``n_gen``.
 
         Returns:
             the fitted classifier.
@@ -445,9 +467,15 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         mutation_eta = _resolve(mutation_eta, self.mutation_eta)
         tournament_size = _resolve(tournament_size, self.tournament_size)
         patience, min_delta = _resolve(patience, self.patience), _resolve(min_delta, self.min_delta)
+        fit_start = time.perf_counter()
         batch_size = _resolve(batch_size, self.batch_size)
         initial_data_fraction = _resolve(initial_data_fraction, self.initial_data_fraction)
         full_data_at = _resolve(full_data_at, self.full_data_at)
+        time_limit = _resolve(time_limit, self.time_limit)
+        if time_limit is not None and not (isinstance(time_limit, (int, float, np.integer, np.floating))
+                                           and time_limit > 0):
+            raise ValueError(f'time_limit must be None or a positive number of seconds, got {time_limit!r}.')
+        deadline = None if time_limit is None else fit_start + float(time_limit)
         _check_no_missing(X)
         ds_mode = rules.resolve_ds_mode(self.ds_mode)
         if patience is not None and patience <= 0:
@@ -594,6 +622,17 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                                                     ev_backends.EvoXBackend)
                          and self.thread_runner is None)
 
+        # The anytime record: every generation's best, and the incumbents to finalize after the search.
+        search_log, incumbents = [], []
+        on_generation = None
+        if time_limit is not None or record_incumbents:
+            def on_generation(generation: int, individual: np.ndarray, loss: float) -> None:
+                seconds = time.perf_counter() - fit_start
+                search_log.append((generation, seconds, 1.0 - loss))
+                if record_incumbents and (not incumbents or not np.array_equal(incumbents[-1]['gene'], individual)):
+                    incumbents.append(dict(generation=generation, seconds=seconds, performance=1.0 - loss,
+                                           gene=np.array(individual)))
+
         # Use backend for optimization
         if checkpoints > 0:
             # Checkpoint mode - delegate to backend if supported
@@ -630,7 +669,9 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                     patience=patience,
                     min_delta=min_delta,
                     algorithm=self.algorithm,
-                    data_schedule=data_schedule
+                    data_schedule=data_schedule,
+                    deadline=deadline,
+                    on_generation=on_generation
                 )
                 
                 best_individual = result['X']
@@ -654,7 +695,9 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                         patience=patience,
                         min_delta=min_delta,
                         algorithm=self.algorithm,
-                        data_schedule=data_schedule
+                        data_schedule=data_schedule,
+                        deadline=deadline,
+                        on_generation=on_generation
                     )
                 
                 best_individual = result['X']
@@ -676,7 +719,9 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                     patience=patience,
                     min_delta=min_delta,
                     algorithm=self.algorithm,
-                    data_schedule=data_schedule
+                    data_schedule=data_schedule,
+                    deadline=deadline,
+                    on_generation=on_generation
                 )
             
             best_individual = result['X']
@@ -685,29 +730,63 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         self.optimization_result_ = ev_backends.release_problem_data(result)
         self.n_generations_run_ = result.get('n_gen_run', n_gen)
         self.stopped_early_ = result.get('stopped_early', False)
+        self.stopped_by_time_ = result.get('stopped_by_time', False)
+        self.search_log_ = None
+        if on_generation is not None:
+            columns = list(zip(*search_log)) if search_log else [(), (), ()]
+            self.search_log_ = {key: np.array(values) for key, values in
+                                zip(('generation', 'seconds', 'performance'), columns)}
+        self.incumbents_ = None
 
         # X was converted to an array above, keeping the column names.
         self.X = X
         self.var_names = lvs_names
 
         searched_partitions = self.lvs is None
+        start = time.perf_counter()
         self.rule_base, self.eval_performance = self._finalized_rule_base(problem, best_individual, X, y)
         # With ordinal or compound conditions the rules refer to the variables of the fit (copies that offer
         # them), which the p-value and bootstrapping tools read from ``lvs``.
         self.lvs = self.rule_base.rule_bases[0].antecedents if (searched_partitions or conditions_requested) else self.lvs
 
-        if p_value_compute:
-            self.p_value_validation(bootstrap_size)
-
         self.rule_base.rename_cons(self.classes_names)
         self.mixture_ = None
         if self.inference == 'mixture':
             self._fit_mixture_indexes(X, y)
+        finalize_seconds = time.perf_counter() - start
         self.pareto_front_ = None
         self.pareto_index_ = None
         if result.get('front') is not None:
             self._store_pareto_front(problem, result['front'], X, y, searched_partitions)
+        if record_incumbents:
+            self.incumbents_ = self._finalized_incumbents(problem, incumbents, best_individual, finalize_seconds,
+                                                          X, y, searched_partitions or conditions_requested)
         return self
+
+
+    def _finalized_incumbents(self, problem, incumbents: list, best_individual: np.ndarray,
+                              finalize_seconds: float, X: np.ndarray, y: np.ndarray, own_variables: bool) -> list:
+        """The incumbents of the search, each finalized into a classifier of its own (see ``fit``)."""
+        out = []
+        for position, entry in enumerate(incumbents):
+            gene = entry.pop('gene')
+            if position == len(incumbents) - 1 and np.array_equal(gene, best_individual):
+                out.append(dict(entry, finalize_seconds=finalize_seconds, model=None))
+                continue
+            start = time.perf_counter()
+            snapshot = copy.copy(self)
+            snapshot.rule_base, snapshot.eval_performance = self._finalized_rule_base(problem, gene, X, y)
+            if own_variables:
+                snapshot.lvs = snapshot.rule_base.rule_bases[0].antecedents
+            snapshot.rule_base.rename_cons(self.classes_names)
+            snapshot.mixture_ = None
+            if self.inference == 'mixture':
+                snapshot._fit_mixture_indexes(X, y)
+            snapshot.performance = entry['performance']
+            snapshot.n_generations_run_ = entry['generation'] + 1
+            snapshot.pareto_front_ = snapshot.pareto_index_ = snapshot.incumbents_ = None
+            out.append(dict(entry, finalize_seconds=time.perf_counter() - start, model=snapshot))
+        return out
 
 
     def _finalized_rule_base(self, problem, gene: np.ndarray, X: np.ndarray, y: np.ndarray) -> tuple:
@@ -870,17 +949,37 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     
 
 
-    def p_value_validation(self, bootstrap_size:int=100):
+    def p_value_validation(self, X: np.array, y: np.array, bootstrap_size: int = 100, random_state=None) -> None:
         """
-        Computes the permutation and bootstrapping p-values for the classifier and its rules.
+        Computes the permutation and bootstrapping p-values for the classifier and its rules, after fitting.
+
+        The fitted rules are kept fixed, so the p-values are valid only on data the classifier was not fitted
+        on: pass held-out samples, as for :meth:`calibrate_proba`. On the training data they are naive: the rules
+        were chosen on those samples, so they look significant even on random labels (see
+        ``ex_fuzzy.permutation_test``). To use every sample for fitting instead, calibrate the rules against
+        refits on shuffled labels with ``ex_fuzzy.rule_protocol.label_null_report``.
+
+        Sets ``p_value_class_structure`` and ``p_value_feature_coalitions`` on the classifier and, on every rule,
+        ``boot_p_value``, ``boot_confidence_interval`` and ``boot_support_interval``.
+
+        Example:
+            >>> clf.fit(X_train, y_train)
+            >>> clf.p_value_validation(X_cal, y_cal)
 
         Args:
+            X: held-out samples.
+            y: their labels, as given to ``fit``.
             bootstrap_size: integer. Number of bootstraps samples to use.
+            random_state: seed of the permutations.
         """
-        self.p_value_class_structure, self.p_value_feature_coalitions = self.eval_performance.p_permutation_classifier_validation()
-        
-        self.eval_performance.p_bootstrapping_rules_validation(bootstrap_size)
-        
+        X = X.values if hasattr(X, 'values') else np.asarray(X)
+        _check_no_missing(X)
+        y = self._encode_labels(np.asarray(getattr(y, 'values', y)))
+        self.p_value_class_structure, self.p_value_feature_coalitions = \
+            self.eval_performance.p_permutation_classifier_validation(X=X, y=y, random_state=random_state)
+
+        self.eval_performance.p_bootstrapping_rules_validation(bootstrap_size, X=X, y=y)
+
 
     def load_master_rule_base(self, rule_base: rules.MasterRuleBase) -> None:
         """

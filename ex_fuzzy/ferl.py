@@ -1933,6 +1933,17 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         return self._predict_proba_all_nodes(X, observed_mask)
 
+    def to_rule_classifier(self, feature_names: list = None):
+        """
+        The fitted model as an exact additive rule base (``ex_fuzzy.rule_import.RuleBasedClassifier``).
+
+        Every node but the root is a rule weighted by its class distribution, so the rule form predicts what
+        ``predict`` and ``predict_proba`` do (``prediction_mode='soft'`` only); see
+        :func:`ex_fuzzy.rule_import.import_ferl`.
+        """
+        from .rule_import import import_ferl
+        return import_ferl(self, feature_names=feature_names)
+
     def firing_strength(self, X: np.array, observed_mask: np.array = None) -> np.array:
         """
         Total rule-firing strength Phi(x) = sum over non-root nodes of path membership.

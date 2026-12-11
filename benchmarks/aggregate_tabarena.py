@@ -52,6 +52,8 @@ def read_results(directory: Path, benchmark: str = DEFAULT_BENCHMARK) -> tuple[d
     successes, failures, smoke = {}, [], 0
     for path in sorted(Path(directory).glob('*/*__r*f*.json')):
         record = json.loads(path.read_text())
+        if record.get('null_draw'):  # a refit on shuffled labels is never a score (they live under <task>/null/)
+            continue
         if record.get('budget') == 'smoke':
             smoke += 1
             continue

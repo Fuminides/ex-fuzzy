@@ -105,7 +105,7 @@ def _fit(frame, labels, **kwargs):
     classifier = evf.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, n_linguistic_variables=3,
                                               fuzzy_type=fs.FUZZY_SETS.t1, tolerance=0.001,
                                               **kwargs)
-    classifier.fit(frame, labels, n_gen=3, pop_size=6, random_state=0, p_value_compute=False)
+    classifier.fit(frame, labels, n_gen=3, pop_size=6, random_state=0)
     return classifier
 
 

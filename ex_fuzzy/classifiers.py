@@ -27,6 +27,7 @@ making them suitable for applications where understanding the decision process
 is as important as predictive performance.
 """
 
+import time
 from typing import Optional
 
 import numpy as np
@@ -243,6 +244,10 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             When ``nRules`` is also set, the smaller cap applies.
         random_state (int, optional):
             Seed for feature scoring and the genetic search.
+        time_limit (float, optional):
+            Seconds a fit may take, counted from its start: the rule-selection
+            search stops at the end of the first generation that finishes after
+            them (mining is not interrupted). ``fit`` can override it.
 
     Attributes:
         classes_ (np.ndarray):
@@ -275,7 +280,8 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                  n_linguistic_variables='auto',
                  min_support: float = 0.05, min_confidence: float = 0.5, candidates_per_class: int = 50,
                  rule_mode: str = 'additive', n_gen: int = 100, pop_size: int = 60, patience: int = 20,
-                 rule_penalty: float = 1e-3, rules_per_class: int = None, random_state=None) -> None:
+                 rule_penalty: float = 1e-3, rules_per_class: int = None, random_state=None,
+                 time_limit: float = None) -> None:
         self.nRules = nRules
         self.nAnts = nAnts
         self.fuzzy_type = fuzzy_type
@@ -299,6 +305,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         self.rule_penalty = rule_penalty
         self.rules_per_class = rules_per_class
         self.random_state = random_state
+        self.time_limit = time_limit
 
     def _validate(self, n_gen, pop_size, patience):
         if self.fuzzy_type != fs.FUZZY_SETS.t1:
@@ -351,15 +358,19 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             checkpoints (int, default=0):
                 Ignored; kept for compatibility.
             **kwargs:
-                ``random_state`` and ``patience`` override the constructor values.
+                ``random_state``, ``patience`` and ``time_limit`` override the constructor values.
 
         Returns:
             FuzzyRulesClassifier
                 The fitted estimator.
         """
-        unknown = set(kwargs) - {'random_state', 'patience'}
+        fit_start = time.perf_counter()
+        unknown = set(kwargs) - {'random_state', 'patience', 'time_limit'}
         if unknown:
             raise TypeError(f"Unexpected fit arguments: {sorted(unknown)}")
+        time_limit = kwargs.get('time_limit', self.time_limit)
+        if time_limit is not None and not time_limit > 0:
+            raise ValueError(f'time_limit must be None or a positive number of seconds, got {time_limit!r}.')
         n_gen = self.n_gen if n_gen is None else n_gen
         pop_size = self.pop_size if pop_size is None else pop_size
         patience = kwargs.get('patience', self.patience)
@@ -441,7 +452,8 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         mask = association.select_rules(
             pool, y_index, n_classes, self.majority_class_, rule_mode=self.rule_mode,
             max_rules=min(caps) if caps else None, rule_penalty=self.rule_penalty, n_gen=n_gen,
-            pop_size=pop_size, patience=patience, rng=rng)
+            pop_size=pop_size, patience=patience, rng=rng,
+            deadline=None if time_limit is None else fit_start + float(time_limit))
         self._rules = association._take(pool, np.flatnonzero(mask)) if mask.size else association._empty_pool()
         self._rules['firing'] = None                            # training firing is not needed after fit
         self.n_rules_ = int(len(self._rules['consequent']))

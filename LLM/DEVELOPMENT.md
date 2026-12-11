@@ -32,20 +32,20 @@ All module paths below are relative to `ex_fuzzy/`.
 | --- | --- |
 | Fuzzy sets and linguistic variables | `fuzzy_sets.py`, `utils.py`, `centroid.py` |
 | Rule representation, inference, firing kernels | `rules.py` (dense `RuleSimple`, a code per feature; `SparseRule`, only the `(feature, code)` pairs, chosen by `rule_format` with `'auto'` switching above `DENSE_RULES_MAX_BYTES`; `rule_condition_arrays` gives any rules as CSR) |
-| Genetic classification | `evolutionary_fit.py`, `evolutionary_backends.py`, `evolutionary_search.py`, `_problem.py` (optimizer-independent problem base and pymoo wrapper), `_growing_data.py` (training subset that grows during a pymoo search, `initial_data_fraction`) |
+| Genetic classification | `evolutionary_fit.py`, `evolutionary_backends.py`, `evolutionary_search.py`, `_problem.py` (optimizer-independent problem base and pymoo wrapper), `_growing_data.py` (training subset that grows during a pymoo search, `initial_data_fraction`); anytime searches: `time_limit` (constructor or fit, seconds from the start of `fit`) stops after the generation that crosses it (`stopped_by_time_`), and the backends' `deadline` / `on_generation` hooks give `search_log_` and, with `fit(record_incumbents=True)`, `incumbents_`: every solution the search would have returned, finalized after the search into its own classifier and timed; each equals a shorter run with the same seed (`tests/test_anytime_search.py`). Mine+Search's selection (`_fuzzy_association.select_rules`) takes a `deadline` too (`FuzzyRulesClassifier(time_limit=...)`) |
 | Exact built-in objective | `_fitness.py`, `_array_fitness.py`, `_population_fitness.py` (CPU population batching), `_torch_fitness.py` (exact PyTorch population objective for EvoX devices), `_streamed_fitness.py` (the array objective with the samples streamed in batches, `batch_size`) |
 | Population route selection | `_dispatch_profile.py` |
 | Regression | `evolutionary_fit_regression.py` |
 | High-level classifiers and mining | `classifiers.py`, `rule_mining.py` |
 | Class probabilities of rule classifiers | `_proba.py` (`softmax(share_weight * share + strength_weight * beliefs)` with two weights fitted on the training data after the search; on `MasterRuleBase.proba_weights` for the genetic learner and imports, `proba_weights_` for Mine+Search; `calibrate_proba` refits them; None keeps the old division by the sum) |
 | Evaluation and visualization | `eval_tools.py`, `eval_rules.py`, `vis_rules.py` |
-| Statistical analysis | `bootstrapping_test.py`, `permutation_test.py`, `pattern_stability.py` |
+| Statistical analysis | `bootstrapping_test.py`, `permutation_test.py` (a fitted model or rule kept fixed, labels or columns permuted: valid only on data it was not fitted on; column tests permute each feature independently within each class, Ojala and Garriga's test 2; ties count as extreme), `pattern_stability.py` |
 | Persistence | `persistence.py` |
 | Conformal prediction | `conformal.py` |
 | Rule models from other learners | `rule_import.py` (`RuleBasedClassifier`; exact imports with crisp `fuzzy_sets.intervalFS` terms and `ds_mode=1`, snapped imports onto given partitions, probability surrogates, forests, bagging (feature subsets mapped back), gradient boosting and SAMME AdaBoost (`adaboost_rules`) as additive models through a `RuleMixture` with given weights; links `softmax`, `identity` and `normalize` (non-negative beliefs through `_proba.belief_probabilities` with the rule base's `proba_weights`, class priors where none fire); `OneVsRestRuleClassifier` / `one_vs_rest_classifier` combine one binary rule model per class exactly as scikit-learn's and the TabArena harness's one-vs-rest do (members keep their own inference; the shared rule base, member k's rules under consequent k, is what the protocol reads; saved as format version 3); `as_rule_classifier` also takes scikit-learn's `OneVsRestClassifier` and any object with `to_rule_classifier()`, which `FuzzyRulesClassifier` (Mine+Search) implements over the input columns, not its selected features; snapped ensembles refit those weights by distilling the ensemble's `predict_proba`, which `RuleMixture.fit` accepts as soft targets) |
 | Rule models of other libraries | `rule_adapters.py` (`import_imodels`, `import_wittgenstein`, reached through `rule_import.as_rule_classifier` by the model's top-level module; every comparison becomes a `(low, high]` interval, strict bounds moved one float down with `nextafter`; RuleFit with linear terms needs `drop_linear=True`; RIPPER/IREP use `link='normalize'`; parity, threshold-edge inputs included, in `tests/test_rule_adapters.py`) |
-| Evaluation protocol for any rule model | `rule_protocol.py` (through `rule_import.as_rule_classifier`, plain-data results: `rule_report` for size, predictive quality, coverage, overlap and per-rule values; `stability_report` / `model_set_stability` for refits at the prediction, spatial and symbolic levels; `spatial_similarity` matches rules by fuzzy Jaccard of their firing vectors on reference data, so it also compares exact imports) |
-| Other learners | `ferl.py` (compact and medium FERL), `ferl_deep.py` (`DeepFERL`), `_evidence.py` (shared Dempster--Shafer combination), `ferl_partitions.py`, `tree_learning_new/`, `cognitive_maps.py` |
+| Evaluation protocol for any rule model | `rule_protocol.py` (through `rule_import.as_rule_classifier`, plain-data results: `rule_report` for size, predictive quality, coverage, overlap and per-rule values; `stability_report` / `model_set_stability` for refits at the prediction, spatial and symbolic levels; `spatial_similarity` matches rules by fuzzy Jaccard of their firing vectors on reference data, so it also compares exact imports; `rule_evidence` tests each rule's class enrichment by permutation (exact hypergeometric for crisp rules, Monte Carlo for fuzzy ones, sums streamed in blocks of samples; valid on held-out data, naive on training data); `label_null_report` / `null_calibration` refit the learner on shuffled labels and calibrate each rule's `z` by the max-T method, `calibrated_p_values` from stored numbers. A simulation on pure noise (size-capped trees, 1,000 datasets, 19 draws) gave a family-wise rate of 0.055 for the calibrated test against 1.0 for the naive one) |
+| Other learners | `ferl.py` (compact and medium FERL), `ferl_deep.py` (`DeepFERL`); both have an exact rule form (`to_rule_classifier`, `rule_import.import_ferl` / `import_deep_ferl`: every node FERL's soft mode votes with, or every DeepFERL leaf, is a rule weighted by its class distribution, `link='normalize'`; learned splits are `fuzzy_sets.rampFS`, DeepFERL's bounded-support gates `supportFS`, and a path's tests of one feature one `productFS`, built by `rule_import.additive_fuzzy_rule_classifier`; the three sets have no domain, are written exactly by `persistence`, and the forms agree with the models to ~1e-16 in `tests/test_ferl_rule_form.py`; only FERL's `soft` mode is additive), `_evidence.py` (shared Dempster--Shafer combination), `ferl_partitions.py`, `tree_learning_new/`, `cognitive_maps.py` |
 
 PyMoo is the default backend and supports checkpoints. The fitting problems
 subclass `_problem.Problem`, not pymoo's; pymoo is imported only when the PyMoo
@@ -175,13 +175,28 @@ budget, not tuned models.
 `benchmarks/benchmark_tabarena.py` runs the same learners and the interpretable
 baselines on two benchmarks of the TabArena code base, with
 `benchmarks/aggregate_tabarena.py` to publish them. `--benchmark tabarena-v0.1`
-(`tabarena_tasks.py`) reads data and splits from OpenML, whose split endpoint has
-failed since 2026-12-02. `--benchmark beyondarena` (`beyondarena_tasks.py`, table
+(`tabarena_tasks.py`) reads data and splits from OpenML (its split endpoint failed
+from 2026-12-02 and worked again on 2026-12-10; OpenML's cache, `~/.openml` by default,
+keeps the split files once read). `--benchmark beyondarena` (`beyondarena_tasks.py`, table
 written by `make_beyondarena_tasks.py`) reads the 98 classification datasets and
 their official IID, temporal or grouped splits from the Hugging Face dataset
 `TabArena/BeyondArena`, pinned to a revision and checked against the file hashes;
 `--protocol core2k` is its leaderboard's split set. Results go to
-`benchmarks/results/<benchmark>/`, one JSON per (task, method, split).
+`benchmarks/results/<benchmark>/`, one JSON per (task, method, split). Every unit with a
+rule form also records the report on the test fold, `rule_evidence` on both folds (on at
+most `EVIDENCE_MAX_SAMPLES` rows chosen from the fold and seed only) and stores its rule
+form under `<task>/rules/`. `--null-draws B` adds B refits on shuffled training labels per
+unit under `<task>/null/` (IID tasks only, `NULL_REGIMES`), with the learner's seed
+unchanged; the aggregation of scores never reads them. A draw whose evidence is missing
+(model over the report limit: `interpretability.reason`) is not a draw without rules
+(`max_z` None): keep them apart when calibrating. imodels' `HSTreeClassifier` seeds its
+inner tree only when `max_leaf_nodes` is given, so the harness passes the default 20;
+`FIGSClassifier` ignores `random_state` on multiclass data, so `run_unit` seeds NumPy's
+global generator before every fit. One-vs-rest rules of additive members that push towards
+"the rest" speak against their class (`for_class` False) and are measured on the other labels.
+FERL and DeepFERL are sized on their rule forms, like trees: every node FERL's soft mode
+votes with is a rule (its own counter, kept in `size.extra` as `leaves` and `path_tests`,
+counted only leaves) and the tests of one feature along a path are one condition.
 
 `DeepFERL` ports `LearnedFuzzyTree` from `../fuzzy_greedy_tree` (FERL-deep in
 that paper). `tests/test_ferl_deep.py` pins its trees and predictions against

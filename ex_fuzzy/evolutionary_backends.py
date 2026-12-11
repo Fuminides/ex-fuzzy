@@ -18,6 +18,7 @@ Usage:
     clf = BaseFuzzyRulesClassifier(backend='evox')
 """
 
+import time
 from abc import ABC, abstractmethod
 from typing import Callable, Optional, Any
 import numpy as np
@@ -206,9 +207,11 @@ class PyMooBackend(EvolutionaryBackend):
                      checkpoint_callback: Optional[Callable] = None,
                      patience: Optional[int] = None,
                      min_delta: float = 0.0,
-                     data_schedule: Optional[Any] = None) -> dict:
+                     data_schedule: Optional[Any] = None,
+                     deadline: Optional[float] = None,
+                     on_generation: Optional[Callable] = None) -> dict:
         """
-        Run a pymoo GA loop with optional checkpoints and early stopping.
+        Run a pymoo GA loop with optional checkpoints, early stopping and a time limit.
 
         With several objectives, early stopping tracks the hypervolume of the
         accumulated fronts. The first objective still selects the fitted model
@@ -219,6 +222,11 @@ class PyMooBackend(EvolutionaryBackend):
         earlier subsets until the data becomes complete; then the population is
         re-scored on every sample, and the best-so-far and the patience start
         over, so early stopping and the result only compare full-data scores.
+
+        ``deadline`` (a ``time.perf_counter()`` value) stops the search at the end of the first generation
+        that finishes after it. ``on_generation(generation, individual, fitness)`` is called after every
+        generation with what the search would return if it stopped there: the best so far with a single
+        objective, the first solution of the current front with several.
         """
         algorithm.setup(problem, seed=random_state, termination=('n_gen', n_gen))
 
@@ -234,6 +242,7 @@ class PyMooBackend(EvolutionaryBackend):
         pareto_progress = _ParetoProgress(problem) if patience_enabled and problem.n_obj > 1 else None
         min_delta = max(0.0, float(min_delta))
         executed_generations = 0
+        stopped_by_time = False
 
         for gen in range(n_gen):
             if data_schedule is not None and data_schedule.advance(gen):
@@ -272,6 +281,13 @@ class PyMooBackend(EvolutionaryBackend):
             if checkpoint_freq is not None and checkpoint_callback is not None and gen % checkpoint_freq == 0:
                 checkpoint_callback(gen, best_individual.copy())
 
+            if on_generation is not None:
+                if problem.n_obj > 1:
+                    current = self._pareto_front(algorithm)
+                    on_generation(gen, current['X'][0].copy(), float(current['F'][0, 0]))
+                else:
+                    on_generation(gen, best_individual.copy(), float(best_fitness))
+
             if patience_enabled and complete and generations_without_improvement >= patience:
                 if verbose:
                     metric = 'hypervolume ' if pareto_progress is not None else ''
@@ -279,6 +295,12 @@ class PyMooBackend(EvolutionaryBackend):
                         f"Early stopping at generation {executed_generations} "
                         f"(no {metric}improvement larger than {min_delta} for {patience} generations)."
                     )
+                break
+
+            if deadline is not None and time.perf_counter() >= deadline:
+                stopped_by_time = True
+                if verbose:
+                    print(f'Time limit reached after generation {executed_generations}.')
                 break
 
         pop = algorithm.pop
@@ -298,7 +320,8 @@ class PyMooBackend(EvolutionaryBackend):
             'algorithm': algorithm,
             'res': algorithm,
             'n_gen_run': executed_generations,
-            'stopped_early': executed_generations < n_gen
+            'stopped_early': executed_generations < n_gen,
+            'stopped_by_time': stopped_by_time
         }
     
     @staticmethod
@@ -323,7 +346,8 @@ class PyMooBackend(EvolutionaryBackend):
                  mutation_eta: float = 7.0, tournament_size: int = 3,
                  sampling: Any = None, patience: Optional[int] = 10,
                  min_delta: float = 1e-4, algorithm: str = 'ga',
-                 data_schedule: Optional[Any] = None, **kwargs) -> dict:
+                 data_schedule: Optional[Any] = None, deadline: Optional[float] = None,
+                 on_generation: Optional[Callable] = None, **kwargs) -> dict:
         """
         Optimize using pymoo's genetic algorithm, or NSGA-II for two objectives.
         
@@ -341,6 +365,8 @@ class PyMooBackend(EvolutionaryBackend):
             sampling: Initial population sampling strategy
             algorithm: 'ga' (default) or 'nsga2', which needs a problem with two objectives
             data_schedule: a growing training subset (see ``_run_ga_loop``), or None
+            deadline: ``time.perf_counter()`` value after which no generation starts (see ``_run_ga_loop``)
+            on_generation: callback after every generation (see ``_run_ga_loop``)
             **kwargs: Additional pymoo-specific parameters
             
         Returns:
@@ -364,7 +390,9 @@ class PyMooBackend(EvolutionaryBackend):
             verbose=verbose,
             patience=patience,
             min_delta=min_delta,
-            data_schedule=data_schedule
+            data_schedule=data_schedule,
+            deadline=deadline,
+            on_generation=on_generation
         )
     
     def optimize_with_checkpoints(self, problem: Any, n_gen: int, pop_size: int,
@@ -374,7 +402,8 @@ class PyMooBackend(EvolutionaryBackend):
                                    mutation_eta: float = 7.0, tournament_size: int = 3,
                                    sampling: Any = None, patience: Optional[int] = 10,
                                    min_delta: float = 1e-4, algorithm: str = 'ga',
-                                   data_schedule: Optional[Any] = None, **kwargs) -> dict:
+                                   data_schedule: Optional[Any] = None, deadline: Optional[float] = None,
+                                   on_generation: Optional[Callable] = None, **kwargs) -> dict:
         """
         Optimize with checkpoint callbacks at specified intervals.
         
@@ -394,6 +423,8 @@ class PyMooBackend(EvolutionaryBackend):
             sampling: Initial population sampling strategy
             algorithm: 'ga' (default) or 'nsga2', which needs a problem with two objectives
             data_schedule: a growing training subset (see ``_run_ga_loop``), or None
+            deadline: ``time.perf_counter()`` value after which no generation starts (see ``_run_ga_loop``)
+            on_generation: callback after every generation (see ``_run_ga_loop``)
             **kwargs: Additional parameters
             
         Returns:
@@ -419,7 +450,9 @@ class PyMooBackend(EvolutionaryBackend):
             checkpoint_callback=checkpoint_callback,
             patience=patience,
             min_delta=min_delta,
-            data_schedule=data_schedule
+            data_schedule=data_schedule,
+            deadline=deadline,
+            on_generation=on_generation
         )
 
 
@@ -505,7 +538,8 @@ class EvoXBackend(EvolutionaryBackend):
                  var_prob: float = 0.3, sbx_eta: float = 20.0,
                  mutation_eta: float = 20.0, tournament_size: int = 3,
                  sampling: Any = None, patience: Optional[int] = 10,
-                 min_delta: float = 1e-4, **kwargs) -> dict:
+                 min_delta: float = 1e-4, deadline: Optional[float] = None,
+                 on_generation: Optional[Callable] = None, **kwargs) -> dict:
         """
         Optimize using EvoX's genetic algorithm with PyTorch backend.
         
@@ -520,6 +554,10 @@ class EvoXBackend(EvolutionaryBackend):
             mutation_eta: Polynomial mutation distribution index
             tournament_size: Tournament selection size
             sampling: Initial population (numpy array)
+            deadline: ``time.perf_counter()`` value after which no generation starts: the search stops at the
+                end of the first generation that finishes after it
+            on_generation: called after every generation as ``on_generation(generation, individual, fitness)``
+                with the best solution so far, which the search would return if it stopped there
             **kwargs: Additional EvoX-specific parameters
             
         Returns:
@@ -561,6 +599,7 @@ class EvoXBackend(EvolutionaryBackend):
         generations_without_improvement = 0
         patience_enabled = patience is not None and patience > 0
         min_delta = max(0.0, float(min_delta))
+        stopped_by_time = False
         
         # Convert bounds to PyTorch tensors for mutation
         lb_torch = torch.tensor(xl, dtype=torch.float32, device=device)
@@ -618,12 +657,20 @@ class EvoXBackend(EvolutionaryBackend):
                 print(f'Gen {gen:4d} | Best fitness: {fitness[best_idx]:.6f} | '
                       f'Avg fitness: {torch.mean(fitness):.6f}')
 
+            if on_generation is not None:
+                so_far = int(np.argmin(best_fitness))
+                on_generation(gen, best_solutions[so_far].astype(int), best_fitness[so_far])
+
             if patience_enabled and generations_without_improvement >= patience:
                 if verbose:
                     print(
                         f"Early stopping at generation {gen + 1} "
                         f"(no improvement larger than {min_delta} for {patience} generations)."
                     )
+                break
+
+            if deadline is not None and time.perf_counter() >= deadline:
+                stopped_by_time = True
                 break
         
         # Get final best solution
@@ -646,6 +693,7 @@ class EvoXBackend(EvolutionaryBackend):
             },
             'n_gen_run': len(best_fitness),
             'stopped_early': len(best_fitness) < n_gen,
+            'stopped_by_time': stopped_by_time,
             'device': str(device),
             'gpu_accelerated': device.type == 'cuda' and (uses_torch_fitness
                                                           or self._fitness_on_device)

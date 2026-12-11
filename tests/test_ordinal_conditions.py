@@ -636,7 +636,8 @@ def test_p_value_tools_read_the_variables_the_rules_refer_to(iris):
     X, y = iris
     clf = evf.BaseFuzzyRulesClassifier(
         nRules=12, nAnts=2, linguistic_variables=utils.construct_partitions(X, n_partitions=4), ordinal_conditions=True,
-        n_gen=20, pop_size=40, random_state=0, patience=None).fit(X, y, p_value_compute=True, bootstrap_size=5)
+        n_gen=20, pop_size=40, random_state=0, patience=None).fit(X, y)
+    clf.p_value_validation(X, y, bootstrap_size=5, random_state=0)
     assert _rules_use_ordinal(clf.rule_base)
     assert all(v.ordinal for v in clf.lvs)
     assert hasattr(clf.rule_base.get_rules()[0], 'boot_p_value')

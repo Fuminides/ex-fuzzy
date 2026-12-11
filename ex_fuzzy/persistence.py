@@ -30,6 +30,8 @@ _ORDINAL_TEXT = re.compile(r'\sIS\s+at (?:least|most) ')
 _ORDINAL_LINE = 'Ordinal conditions'
 # ``Compound;<name>;<term index>,<term index>...`` after the header: a named compound term (only if there are any).
 _COMPOUND_PREFIX = 'Compound;'
+#: Sets written on one line without a domain, as ``name;;<kind>;<parameters>`` (see :func:`print_fuzzy_variable`).
+_EXACT_KINDS = ('interval', 'ramp', 'support', 'product')
 _IF_PREFIX = re.compile(r'^IF\s+')
 _THEN_SPLIT = re.compile(r'\sTHEN\s')
 _STATISTIC = {key: re.compile(rf'(?:^|[\s,]){key}\s+([^\s,]+)') for key in ('DS', 'ACC', 'WGHT')}
@@ -301,6 +303,64 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
     return mrule_base
 
 
+def _numbers(values) -> str:
+    return ','.join(repr(float(value)) for value in values)
+
+
+def _factor_text(fuzzy_set) -> str:
+    """One factor of a product set as ``kind:parameters[:domain]``; floats are written exactly."""
+    if isinstance(fuzzy_set, fs.rampFS):
+        return f'ramp:{_numbers([fuzzy_set.center, fuzzy_set.h])},{fuzzy_set.direction}'
+    if isinstance(fuzzy_set, fs.supportFS):
+        return 'support:' + _numbers([fuzzy_set.low, fuzzy_set.high, fuzzy_set.margin])
+    if isinstance(fuzzy_set, fs.intervalFS):
+        return 'interval:' + _numbers([fuzzy_set.low, fuzzy_set.high])
+    if isinstance(fuzzy_set, fs.categoricalFS):
+        if not isinstance(fuzzy_set.category, (int, float, np.number)):
+            raise ValueError('A product set can be saved with numeric categories only, got '
+                             f'{fuzzy_set.category!r}.')
+        return 'cat:' + _numbers([fuzzy_set.category])
+    kinds = {fs.gaussianFS: 'gauss', fs.triangularFS: 'tri', fs.FS: 'trap'}
+    if type(fuzzy_set) not in kinds:
+        raise ValueError(f'A {type(fuzzy_set).__name__} cannot be saved as a factor of a product set.')
+    domain = '' if fuzzy_set.domain is None else _numbers(fuzzy_set.domain)
+    return f'{kinds[type(fuzzy_set)]}:{_numbers(fuzzy_set.membership_parameters)}:{domain}'
+
+
+def _factor_from_text(text: str):
+    kind, rest = text.split(':', 1)
+    if kind == 'ramp':
+        center, h, direction = rest.split(',')
+        return fs.rampFS('', float(center), float(h), direction)
+    if kind in ('support', 'interval', 'cat'):
+        values = [float(value) for value in rest.split(',')]
+        if kind == 'support':
+            return fs.supportFS('', *values)
+        return fs.intervalFS('', *values) if kind == 'interval' else fs.categoricalFS('', values[0])
+    classes = {'gauss': fs.gaussianFS, 'tri': fs.triangularFS, 'trap': fs.FS}
+    if kind not in classes:
+        raise ValueError(f'Unknown factor {kind!r} of a product set.')
+    parameters, domain = rest.split(':')
+    return classes[kind]('', [float(value) for value in parameters.split(',')],
+                         [float(value) for value in domain.split(',')] if domain else None)
+
+
+def _exact_set_line(fuzzy_set) -> str:
+    """A set without a domain (interval, ramp, support or product) as ``name;;<kind>;<parameters>``."""
+    if isinstance(fuzzy_set, fs.productFS):
+        return f"{fuzzy_set.name};;product;{'|'.join(_factor_text(factor) for factor in fuzzy_set.factors)}\n"
+    kind, parameters = _factor_text(fuzzy_set).split(':', 1)
+    return f'{fuzzy_set.name};;{kind};{parameters}\n'
+
+
+def _exact_set_from_line(name: str, kind: str, parameters: str):
+    if kind == 'product':
+        return fs.productFS(name, [_factor_from_text(text) for text in parameters.split('|')])
+    fuzzy_set = _factor_from_text(f'{kind}:{parameters}')
+    fuzzy_set.name = name
+    return fuzzy_set
+
+
 def load_fuzzy_variables(fuzzy_variables_printed: str) -> list:
     """
     Load fuzzy variables from a text string representation.
@@ -394,11 +454,11 @@ def load_fuzzy_variables(fuzzy_variables_printed: str) -> list:
                     constructed_fs = categorical_class(name, key_value)
                 else:
                     name, domain, membership_type, mem1 = fields[:4]
-                    mem = [float(x) for x in mem1.split(',')]
-                    if membership_type == 'interval':
-                        # A crisp interval set has no domain: ``name;;interval;low,high``.
-                        linguistic_var_fuzzy_sets.append(fs.intervalFS(name, mem[0], mem[1]))
+                    if membership_type in _EXACT_KINDS:
+                        # Interval, ramp, support and product sets have no domain: ``name;;<kind>;<parameters>``.
+                        linguistic_var_fuzzy_sets.append(_exact_set_from_line(name, membership_type, mem1))
                         continue
+                    mem = [float(x) for x in mem1.split(',')]
                     domain = [float(x) for x in domain.split(',')]
                     if len(fields) == 4:
                         fuzzy_set_class = fs.gaussianFS if membership_type == 'gauss' else fs.FS
@@ -452,7 +512,11 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
           named compound term a line ``Compound;<name>;<term index>,...`` (indexes of the covered terms)
         - Type-2 fuzzy sets include additional parameters for upper membership functions
         - Supports trapezoidal, triangular, and gaussian membership functions
-        - A crisp interval set (``fuzzy_sets.intervalFS``) is ``name;;interval;low,high``, with no domain
+        - A crisp interval set (``fuzzy_sets.intervalFS``) is ``name;;interval;low,high``, with no domain;
+          a ramp set ``name;;ramp;center,h,below|above``, a support set ``name;;support;low,high,margin`` and a
+          product set ``name;;product;<factor>|<factor>...``, each factor ``kind:parameters[:domain]``
+          (``trap``, ``tri``, ``gauss``, ``cat``, ``interval``, ``ramp`` or ``support``). Floats are written
+          exactly.
     """
     if isinstance(fuzzy_variable[0], (fs.categoricalFS, fs.categoricalIVFS)):
         fuzzy_variable_printed = '$Categorical variable: ' + fuzzy_variable.name
@@ -466,14 +530,16 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
         for fuzzy_set in fuzzy_variable:
             fuzzy_variable_printed += fuzzy_set.name + ','
         fuzzy_variable_printed += '\n'
-    elif isinstance(fuzzy_variable[0], fs.intervalFS):
+    elif isinstance(fuzzy_variable[0], (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)):
         fuzzy_variable_printed = '$$$ Linguistic variable: ' + fuzzy_variable.name
         if fuzzy_variable.units is not None:
             fuzzy_variable_printed += ' : ' + fuzzy_variable.units
         fuzzy_variable_printed += '\n'
         for fuzzy_set in fuzzy_variable.linguistic_variables:
-            fuzzy_variable_printed += (fuzzy_set.name + ';;interval;' + repr(float(fuzzy_set.low)) + ','
-                                       + repr(float(fuzzy_set.high)) + '\n')
+            if not isinstance(fuzzy_set, (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)):
+                raise ValueError(f'Variable {fuzzy_variable.name} mixes sets without a domain with a '
+                                 f'{type(fuzzy_set).__name__}, which the text format does not hold.')
+            fuzzy_variable_printed += _exact_set_line(fuzzy_set)
     else:
         fuzzy_variable_printed = '$$$ Linguistic variable: ' + fuzzy_variable.name
         if fuzzy_variable.units is not None:
