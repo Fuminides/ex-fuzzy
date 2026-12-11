@@ -159,9 +159,12 @@ class TestBootstrappingTest:
 
 class TestPermutationTest:
 
-    def test_p_value_counts_random_victories(self):
-        assert pt.permutation_p_compute(np.array([0.1, 0.5, 0.9]), 0.5) == pytest.approx(0.5)
+    def test_p_value_counts_random_victories_and_ties(self):
+        # A permuted error equal to the original counts as at least as extreme (0.5 here), or the p-value of a
+        # permutation that changes nothing would be the smallest possible instead of 1.
+        assert pt.permutation_p_compute(np.array([0.1, 0.5, 0.9]), 0.5) == pytest.approx(0.75)
         assert pt.permutation_p_compute(np.array([0.6, 0.7]), 0.5) == pytest.approx(1 / 3)
+        assert pt.permutation_p_compute(np.array([0.5, 0.5, 0.5]), 0.5) == pytest.approx(1.0)
 
     def test_original_error_rate(self):
         labels = np.array([0, 1, 1, 0])
@@ -174,9 +177,35 @@ class TestPermutationTest:
 
     def test_column_permutation_within_classes_keeps_the_class_structure(self):
         X, y = make_classification(n_samples=60, n_features=3, n_informative=2, n_redundant=0, random_state=0)
-        np.random.seed(0)
-        # Permuting rows inside a class cannot beat the original error rate of a deterministic classifier.
-        assert pt.permute_columns_class_test(_FirstColumnSign(), X, y, k=10, r=2) >= 1 / 11
+        # A classifier that reads one feature does not use dependencies between features: permuting each feature
+        # within its class leaves its error as it is, so the test finds nothing.
+        assert pt.permute_columns_class_test(_FirstColumnSign(), X, y, k=10, r=2, random_state=0) == pytest.approx(1.0)
+
+    def test_column_permutation_detects_a_classifier_that_uses_feature_dependencies(self):
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(200, 2))
+        y = (np.sign(X[:, 0]) == np.sign(X[:, 1])).astype(int)  # the class is the agreement of two signs
+
+        class Agreement:
+            def predict(self, X):
+                return (np.sign(X[:, 0]) == np.sign(X[:, 1])).astype(int)
+
+        p_value = pt.permute_columns_class_test(Agreement(), X, y, k=19, r=1, random_state=0)
+        assert p_value == pytest.approx(1 / 20)
+        assert p_value == pt.permute_columns_class_test(Agreement(), X, y, k=19, r=1, random_state=0)
+
+    def test_columns_are_permuted_independently_within_each_group(self):
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(50, 3))
+        groups = np.repeat([0, 1, 2], [20, 20, 10])
+        permuted = pt._permute_within_classes(X, groups, rng)
+        assert not np.array_equal(permuted, X)
+        for group in range(3):
+            rows = groups == group
+            for column in range(3):
+                assert sorted(permuted[rows, column]) == sorted(X[rows, column])
+        # Columns move separately, so the rows are not kept whole.
+        assert not {tuple(row) for row in permuted} <= {tuple(row) for row in X}
 
     def test_rule_wrapper_predicts_whether_a_rule_wins(self, iris, fitted):
         X, y = iris

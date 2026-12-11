@@ -54,8 +54,17 @@ when those are missing.
 
 Every model with a rule form (``ex_fuzzy.rule_import.as_rule_classifier``,
 binary-only learners through their one-vs-rest combination) also gets the
-evaluation protocol's ``rule_report`` on its training fold: see
+evaluation protocol's ``rule_report`` on its training and test folds, the
+evidence of each rule (``rule_evidence``: naive on the training fold, valid on
+the test fold), and its rule form stored under ``<task>/rules/``: see
 :func:`attach_interpretability_report`.
+
+Null draws (``--null-draws B``): every unit is also run B times on shuffled
+training labels, with everything else unchanged, the learner's seed included;
+they go to ``<task>/null/`` and are never aggregated as scores. They calibrate
+the rules' training evidence for the search that chose them
+(``ex_fuzzy.rule_protocol.calibrated_p_values``). Shuffling assumes exchangeable
+rows, so tasks whose split is temporal or grouped get none.
 """
 from __future__ import annotations
 
@@ -101,6 +110,8 @@ ALL_PROTOCOLS = tuple(dict.fromkeys(name for module in BENCHMARKS.values() for n
 
 #: Leaf counts of the size-capped decision trees.
 TREE_SIZES = (4, 8, 16, 32)
+#: Leaves of the tree inside imodels' HSTreeClassifier: its default.
+HSTREE_LEAVES = 20
 #: Genetic search budget of ``--smoke``. It only proves that the harness runs:
 #: results made with it are marked and the aggregation leaves them out.
 SMOKE_GA_SEARCH = dict(n_gen=5, pop_size=20, patience=5, min_delta=1e-4)
@@ -113,6 +124,15 @@ REPORT_MAX_ENTRIES = 2 ** 25
 REPORT_MIN_SAMPLES = 500
 #: Most rules the report lists one by one; a larger model keeps the summary.
 REPORT_MAX_RULE_ROWS = 1000
+#: Most samples of a fold that the rule evidence (``ex_fuzzy.rule_protocol.rule_evidence``) reads. A larger
+#: fold is read on a seeded subsample of this size that depends on the fold and the seed only, never on the
+#: model, so a fit and its refits on shuffled labels are tested on the same samples.
+EVIDENCE_MAX_SAMPLES = 50_000
+#: Permutations of the Monte Carlo test of fuzzy rules in the rule evidence.
+EVIDENCE_PERMUTATIONS = 1999
+#: Split regimes on which labels may be shuffled: rows are exchangeable only when the split is IID. The
+#: temporal and grouped BeyondArena tasks get no null draws.
+NULL_REGIMES = ('iid',)
 SPLIT_SOURCES = ('openml', 'beyondarena', 'local')
 
 
@@ -497,24 +517,27 @@ def size_association(model) -> dict:
 
 
 def size_ferl(model) -> dict:
-    """FERL leaves and their path lengths, counted as in the KEEL benchmark."""
+    """FERL counted on its exact rule form (``FERL.to_rule_classifier``), as trees are.
+
+    Soft inference votes with every node but the root, so every such node is a
+    rule, and the tests of one feature along a path are one condition, as a
+    tree's are. The KEEL counter's leaves and path tests go in ``extra``.
+    """
+    from ex_fuzzy.rule_import import as_rule_classifier
+
     counted = keel._size_exfuzzy_ferl(model)
-    leaves = [name for name, node in model.node_dict_access.items()
-              if name != 'root' and not node.get('children')]
-    used = {int(index) for name in leaves for index in re.findall(r'_F(\d+)_L', name)}
-    return _size(counted['rules'], counted['conditions'], len(used), 'benchmark_keel._size_exfuzzy_ferl')
+    return dict(as_rule_classifier(model).complexity(), source='rule_import', reason=None,
+                extra=dict(leaves=counted['rules'], path_tests=counted['conditions']))
 
 
 def size_deep_ferl(model) -> dict:
-    """DeepFERL leaves and their depths, counted as in the KEEL benchmark."""
+    """DeepFERL counted on its exact rule form (``DeepFERL.to_rule_classifier``): a rule per leaf, the
+    tests of one feature along its path one condition. The KEEL counter's path tests go in ``extra``."""
+    from ex_fuzzy.rule_import import as_rule_classifier
+
     counted = keel._size_deep_ferl(model)
-    used, stack = set(), [model.root_]
-    while stack:
-        node = stack.pop()
-        if not node['leaf']:
-            used.add(int(node['f']))
-            stack += [node['L'], node['R']]
-    return _size(counted['rules'], counted['conditions'], len(used), 'benchmark_keel._size_deep_ferl')
+    return dict(as_rule_classifier(model).complexity(), source='rule_import', reason=None,
+                extra=dict(leaves=counted['rules'], path_tests=counted['conditions']))
 
 
 def size_logreg(model) -> dict:
@@ -662,7 +685,9 @@ def _build_hstree(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
     if int(version.split('.')[0]) < 3:
         raise RuntimeError(f'HSTreeClassifier needs imodels >= 3 for probabilities; this is imodels {version}.')
     from imodels import HSTreeClassifier
-    return HSTreeClassifier(random_state=seed), {}
+    # max_leaf_nodes is the library's default (20), given so that HSTree passes random_state on to the tree it
+    # wraps: it does only then, and an unseeded tree breaks ties between equal splits at random.
+    return HSTreeClassifier(max_leaf_nodes=HSTREE_LEAVES, random_state=seed), {}
 
 
 def _build_boosted_rules(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
@@ -701,7 +726,8 @@ def _registry() -> dict:
         Method('imodels-figs', 'FIGS', 'interpretable', _build_figs, size_imported,
                dict(estimator='imodels.FIGSClassifier', library_defaults=True), requires='imodels'),
         Method('imodels-hstree', 'Hierarchical shrinkage tree', 'interpretable', _build_hstree, size_imported,
-               dict(estimator='imodels.HSTreeClassifier', library_defaults=True, imodels='>=3'),
+               dict(estimator='imodels.HSTreeClassifier', library_defaults=True, max_leaf_nodes=HSTREE_LEAVES,
+                    imodels='>=3'),
                requires='imodels'),
         Method('imodels-boosted-rules', 'Boosted rules', 'interpretable', _build_boosted_rules, size_imported,
                dict(estimator='imodels.BoostedRulesClassifier', library_defaults=True), requires='imodels'),
@@ -807,10 +833,16 @@ class Unit:
     repeat: int
     fold: int
     benchmark: str = DEFAULT_BENCHMARK
+    #: 0 for the real labels; ``b >= 1`` for the ``b``-th refit on shuffled training labels (a null draw).
+    draw: int = 0
 
     @property
     def split_name(self) -> str:
         return f'r{self.repeat}f{self.fold}'
+
+    @property
+    def stem(self) -> str:
+        return f'{self.method}__{self.split_name}' + (f'__d{self.draw}' if self.draw else '')
 
     @property
     def split_index(self) -> int:
@@ -818,14 +850,35 @@ class Unit:
         return benchmark_tasks(self.benchmark).get_task(self.task).split_index(self.repeat, self.fold)
 
     def path(self, output_dir: Path) -> Path:
-        return Path(output_dir) / self.task / f'{self.method}__{self.split_name}.json'
+        """The result: ``<task>/<method>__<split>.json``, or ``<task>/null/<method>__<split>__d<draw>.json`` for
+        a null draw, a folder the aggregation of scores never reads."""
+        folder = Path(output_dir) / self.task
+        return (folder / 'null' if self.draw else folder) / f'{self.stem}.json'
+
+    def rule_form_path(self, output_dir: Path) -> Path:
+        """The fitted model's rule form (``ex_fuzzy.rule_import.save_rule_classifier``, gzipped):
+        ``<task>/rules/<method>__<split>[__d<draw>].json.gz``."""
+        return Path(output_dir) / self.task / 'rules' / f'{self.stem}.json.gz'
 
 
-def enumerate_units(tasks: list, methods: list, protocol: str = 'lite', benchmark: str = DEFAULT_BENCHMARK) -> list:
-    """The grid in a fixed order: task, repeat, fold, method. A split's methods are neighbours, so its data is prepared once."""
+def enumerate_units(tasks: list, methods: list, protocol: str = 'lite', benchmark: str = DEFAULT_BENCHMARK,
+                    draws=(0,)) -> list:
+    """The grid in a fixed order: task, repeat, fold, method, draw. A split's methods are neighbours, so its data
+    is prepared once. Null draws (``draw >= 1``) are left out on tasks whose split regime is not in
+    :data:`NULL_REGIMES`."""
     table = benchmark_tasks(benchmark)
-    return [Unit(name, method, repeat, fold, benchmark)
-            for name in tasks for repeat, fold in table.get_task(name).splits(protocol) for method in methods]
+    units = []
+    for name in tasks:
+        task = table.get_task(name)
+        allowed = [draw for draw in draws if draw == 0 or getattr(task, 'regime', 'iid') in NULL_REGIMES]
+        units += [Unit(name, method, repeat, fold, benchmark, draw)
+                  for repeat, fold in task.splits(protocol) for method in methods for draw in allowed]
+    return units
+
+
+def shuffle_seed(base_seed: int, split_index: int, draw: int) -> int:
+    """Seed of the shuffled training labels of a null draw, from the run's base seed, the split and the draw."""
+    return int(np.random.SeedSequence([int(base_seed), int(split_index), int(draw)]).generate_state(1)[0])
 
 
 def parse_shard(text: str) -> tuple:
@@ -863,8 +916,44 @@ def write_result(record: dict, path: Path) -> None:
 
 # ---------------------------------------------------------------------- measurement
 
+def _evidence_rows(n_samples: int, seed: int, stream: int) -> np.ndarray | None:
+    """Rows of a fold that the rule evidence reads: all of them, or a seeded subsample of
+    ``EVIDENCE_MAX_SAMPLES`` that depends on the fold size and the seed only (None means all)."""
+    if n_samples <= EVIDENCE_MAX_SAMPLES:
+        return None
+    return np.sort(np.random.default_rng([int(seed), stream]).choice(n_samples, size=EVIDENCE_MAX_SAMPLES,
+                                                                      replace=False))
+
+
+def _report_rows(n_samples: int, n_rules: int) -> int:
+    """Samples a report can read: all, or as many as ``REPORT_MAX_ENTRIES`` firing degrees allow."""
+    return n_samples if n_rules * n_samples <= REPORT_MAX_ENTRIES else REPORT_MAX_ENTRIES // max(n_rules, 1)
+
+
+def _store_rule_form(info: dict, rule_model, path: Path, X_check: np.ndarray) -> None:
+    """Write the rule form, gzipped, through a temporary file; reload it and check its predictions."""
+    import gzip
+    from ex_fuzzy.rule_import import load_rule_classifier, save_rule_classifier
+
+    try:
+        text = save_rule_classifier(rule_model)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f'.{path.name}.{os.getpid()}')
+        with gzip.open(staging, 'wt', encoding='utf-8') as handle:
+            handle.write(text)
+        staging.replace(path)
+        reloaded = load_rule_classifier(text)
+        agreement = float(np.mean(np.asarray(reloaded.predict(X_check)) == np.asarray(rule_model.predict(X_check))))
+        info['rule_form'] = dict(file=f'{path.parent.name}/{path.name}', bytes=int(path.stat().st_size),
+                                 reload_agreement=agreement)
+    except Exception as error:  # The unit stands without its stored rule form.
+        info['rule_form'] = None
+        info['rule_form_reason'] = f'rule form not stored: {type(error).__name__}: {error}'
+
+
 def attach_interpretability_report(record: dict, model, X_train: np.ndarray, y_train: np.ndarray,
-                                   feature_names: list, seed: int = 0) -> None:
+                                   feature_names: list, seed: int = 0, X_test: np.ndarray = None,
+                                   y_test: np.ndarray = None, rule_form_path: Path = None) -> None:
     """Attach what is known about how readable the fitted model is.
 
     This is the one place where a per-model interpretability report enters a
@@ -883,10 +972,35 @@ def attach_interpretability_report(record: dict, model, X_train: np.ndarray, y_t
       predicts what the model predicts, 1 for an exact import.
     - ``report_seconds``.
 
+    With the test fold (``X_test``, ``y_test``):
+
+    - ``report_test``, ``report_test_samples``, ``report_test_subsampled``: the
+      same report on the test fold, where coverage, support and confidence of the
+      rules are measured on data the model did not see.
+    - ``evidence``: ``ex_fuzzy.rule_protocol.rule_evidence`` of the rules on
+      ``train`` (the naive p-values: the rules were chosen on these samples;
+      their ``max_z`` is what null draws are compared with) and on ``test`` (valid
+      p-values: is each rule's region enriched in its class on new data?), each on
+      at most ``EVIDENCE_MAX_SAMPLES`` samples (``evidence_samples``) chosen from
+      the fold size and the seed only, so null draws read the same samples. The
+      list of rules is kept when ``per_rule``. ``evidence_seconds``; a failure
+      leaves ``evidence`` None and says why in ``evidence_reason``.
+
+    A model over the report limit gets neither report nor evidence (``reason``
+    says why): for a null draw that is a missing draw, not a draw without rules
+    (whose ``max_z`` is None).
+
+    With ``rule_form_path``, the rule form is written there (gzipped JSON of
+    ``ex_fuzzy.rule_import.save_rule_classifier``), so stability across splits and
+    null calibration can be computed later without refitting: ``rule_form`` holds
+    its ``file`` (relative to the task folder), ``bytes`` and ``reload_agreement``
+    (the reloaded form's predictions against the rule form's on the report
+    samples, 1 when nothing was lost), or is None with ``rule_form_reason``.
+
     A report that fails does not fail the unit: its error is kept in ``reason``.
     """
     from ex_fuzzy.rule_import import as_rule_classifier
-    from ex_fuzzy.rule_protocol import rule_report
+    from ex_fuzzy.rule_protocol import rule_evidence, rule_report
 
     info = dict(complexity=record['size'], report=None, reason=None)
     record['interpretability'] = info
@@ -895,7 +1009,7 @@ def attach_interpretability_report(record: dict, model, X_train: np.ndarray, y_t
         info['reason'] = record['size'].get('reason') or 'no rule form'
         return
     n_samples = len(y_train)
-    rows = n_samples if n_rules * n_samples <= REPORT_MAX_ENTRIES else REPORT_MAX_ENTRIES // max(n_rules, 1)
+    rows = _report_rows(n_samples, n_rules)
     if rows < min(REPORT_MIN_SAMPLES, n_samples):
         info['reason'] = (f'{n_rules} rules: a report on {REPORT_MIN_SAMPLES} samples would exceed '
                           f'{REPORT_MAX_ENTRIES} firing degrees')
@@ -920,6 +1034,40 @@ def attach_interpretability_report(record: dict, model, X_train: np.ndarray, y_t
     except Exception as error:  # The unit's metrics stand without the report.
         info.update(report=None, reason=f'report failed: {type(error).__name__}: {error}')
     info['report_seconds'] = time.perf_counter() - start
+
+    if X_test is not None and info['report'] is not None:
+        try:
+            test_rows = _report_rows(len(y_test), n_rules)
+            if test_rows < len(y_test):
+                chosen = np.sort(np.random.default_rng(seed + 1).choice(len(y_test), size=test_rows, replace=False))
+                X_seen, y_seen = X_test[chosen], y_test[chosen]
+            else:
+                X_seen, y_seen = X_test, y_test
+            info.update(report_test=rule_report(rule_model, X_seen, y_seen, per_rule=info['per_rule']),
+                        report_test_samples=int(len(y_seen)), report_test_subsampled=bool(test_rows < len(y_test)),
+                        report_test_reason=None)
+        except Exception as error:
+            info.update(report_test=None, report_test_reason=f'report failed: {type(error).__name__}: {error}')
+
+    if X_test is not None and info['report'] is not None:
+        start = time.perf_counter()
+        try:
+            evidence, samples = {}, {}
+            for name, X_fold, y_fold, stream in (('train', X_train, y_train, 1), ('test', X_test, y_test, 2)):
+                chosen = _evidence_rows(len(y_fold), seed, stream)
+                if chosen is not None:
+                    X_fold, y_fold = X_fold[chosen], y_fold[chosen]
+                result = rule_evidence(rule_model, X_fold, y_fold, n_permutations=EVIDENCE_PERMUTATIONS,
+                                       random_state=[int(seed), stream])
+                if not info['per_rule']:
+                    result.pop('rules')
+                evidence[name], samples[name] = result, int(len(y_fold))
+            info.update(evidence=evidence, evidence_samples=samples, evidence_reason=None)
+        except Exception as error:
+            info.update(evidence=None, evidence_reason=f'evidence failed: {type(error).__name__}: {error}')
+        info['evidence_seconds'] = time.perf_counter() - start
+    if rule_form_path is not None and info['report'] is not None:
+        _store_rule_form(info, rule_model, Path(rule_form_path), X_report)
 
 
 class UnitTimeout(Exception):
@@ -949,10 +1097,24 @@ class _Deadline:
 
 
 def run_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray, y_test: np.ndarray,
-             n_classes: int, problem_type: str, feature_names: list, seed: int = 0, smoke: bool = False) -> dict:
-    """Fit one method on one prepared split and measure it."""
+             n_classes: int, problem_type: str, feature_names: list, seed: int = 0, smoke: bool = False,
+             labels_seed: int = None, rule_form_path: Path = None) -> dict:
+    """Fit one method on one prepared split and measure it.
+
+    A null draw (``unit.draw >= 1``) runs exactly the same way on training labels shuffled with
+    ``labels_seed``: the fit, the scores on the (real) test fold and the reports. Its training evidence is
+    then measured on the shuffled labels the learner saw.
+    """
     method = REGISTRY[unit.method]
+    if unit.draw:
+        if labels_seed is None:
+            raise ValueError('A null draw needs the seed of its shuffled labels.')
+        from ex_fuzzy.rule_protocol import permuted_labels
+        y_train = permuted_labels(y_train, labels_seed)
     model, fit_kwargs = method.build(seed, n_classes, y_train, smoke)
+    # Learners that ignore their own random_state somewhere (imodels' FIGS on more than two classes) draw from
+    # NumPy's global generator: seeding it makes every unit reproducible.
+    np.random.seed(int(seed) % 2 ** 32)
     start = time.perf_counter()
     model.fit(X_train, y_train, **fit_kwargs)
     fit_seconds = time.perf_counter() - start
@@ -962,7 +1124,8 @@ def run_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.nd
     predict_seconds = time.perf_counter() - start
     record = compute_metrics(y_test, proba, predicted, problem_type)
     record.update(fit_seconds=fit_seconds, predict_seconds=predict_seconds, size=method.size(model))
-    attach_interpretability_report(record, model, X_train, y_train, feature_names, seed=seed)
+    attach_interpretability_report(record, model, X_train, y_train, feature_names, seed=seed, X_test=X_test,
+                                   y_test=y_test, rule_form_path=rule_form_path)
     return record
 
 
@@ -1021,6 +1184,11 @@ def main(argv=None) -> int:
                         help='Data cache: OpenML\'s for TabArena-v0.1 (default: EX_FUZZY_OPENML_CACHE, then '
                              '~/.openml); the BeyondArena files (default: EX_FUZZY_BEYONDARENA_CACHE, then '
                              '~/.cache/ex_fuzzy/beyondarena).')
+    parser.add_argument('--null-draws', type=int, default=0, metavar='B',
+                        help='Also run every unit B times on shuffled training labels (null draws, written under '
+                             '<task>/null/), on IID tasks only. 19 is the fewest that can give p < 0.05.')
+    parser.add_argument('--null-only', action='store_true',
+                        help='Run only the null draws of the selected grid (the real units are left alone).')
     parser.add_argument('--unit-timeout', type=float, default=None, metavar='SECONDS',
                         help='Record a unit as failed when it runs longer than this.')
     parser.add_argument('--smoke', action='store_true',
@@ -1031,8 +1199,10 @@ def main(argv=None) -> int:
     parser.add_argument('--list-tasks', action='store_true', help='Print the task table and exit.')
     parser.add_argument('--list-methods', action='store_true', help='Print the methods and exit.')
     parser.add_argument('--list-units', action='store_true',
-                        help='Print the selected "<task> <method> <split>" grid and exit.')
+                        help='Print the selected "<task> <method> <split>[ d<draw>]" grid and exit.')
     options = parser.parse_args(argv)
+    if options.null_draws < 0 or (options.null_only and options.null_draws < 1):
+        parser.error('--null-draws takes a number of draws >= 0, and --null-only needs at least one.')
     table = benchmark_tasks(options.benchmark)
     if options.protocol not in table.PROTOCOLS:
         parser.error(f'{options.benchmark} has the protocols {", ".join(table.PROTOCOLS)}, not {options.protocol!r}.')
@@ -1067,7 +1237,13 @@ def main(argv=None) -> int:
         print(f'Skipping {name}: the optional package {REGISTRY[name].requires!r} is not installed '
               f'(pip install {REGISTRY[name].requires}).', flush=True)
         methods.remove(name)
-    units = enumerate_units(tasks, methods, options.protocol, options.benchmark)
+    draws = tuple(range(0 if not options.null_only else 1, options.null_draws + 1))
+    units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws)
+    if options.null_draws:
+        excluded = [name for name in tasks if getattr(table.get_task(name), 'regime', 'iid') not in NULL_REGIMES]
+        if excluded:
+            print(f'No null draws on {len(excluded)} task(s) whose split is not IID: {", ".join(excluded)}',
+                  flush=True)
     if options.shard:
         try:
             units = shard_units(units, *parse_shard(options.shard))
@@ -1075,14 +1251,15 @@ def main(argv=None) -> int:
             parser.error(str(error))
     if options.list_units:
         for unit in units:
-            print(f'{unit.task} {unit.method} {unit.split_name}')
+            print(f'{unit.task} {unit.method} {unit.split_name}' + (f' d{unit.draw}' if unit.draw else ''))
         return 0
 
     system = environment()
     total, failures = len(units), 0
     data, prepared, prepared_key = None, None, None
     for position, unit in enumerate(units, start=1):
-        head = f'[{position}/{total}] {unit.task} {unit.method} {unit.split_name}'
+        head = f'[{position}/{total}] {unit.task} {unit.method} {unit.split_name}' + (
+            f' null d{unit.draw}' if unit.draw else '')
         if not options.force and has_result(unit, options.output_dir, options.retry_failed):
             print(f'{head} skipped: result exists', flush=True)
             continue
@@ -1107,7 +1284,9 @@ def main(argv=None) -> int:
                       tabarena_split_index=split_index, problem_type=task.problem_type,
                       n_samples=task.n_rows, n_features=task.n_features, n_classes=task.n_classes,
                       splits_source=data.splits_source, budget='smoke' if options.smoke else 'stated',
-                      seed=options.seed + split_index,
+                      seed=options.seed + split_index, null_draw=unit.draw,
+                      labels='shuffled' if unit.draw else 'real',
+                      labels_seed=shuffle_seed(options.seed, split_index, unit.draw) if unit.draw else None,
                       configuration=method_configuration(unit.method, options.smoke),
                       preprocessing=prepared['preprocessing'], n_train=prepared['n_train'],
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),
@@ -1117,7 +1296,9 @@ def main(argv=None) -> int:
             with _Deadline(options.unit_timeout):
                 record.update(run_unit(unit, prepared['X_train'], prepared['y_train'], prepared['X_test'],
                                        prepared['y_test'], task.n_classes, task.problem_type,
-                                       prepared['feature_names'], seed=record['seed'], smoke=options.smoke))
+                                       prepared['feature_names'], seed=record['seed'], smoke=options.smoke,
+                                       labels_seed=record['labels_seed'],
+                                       rule_form_path=unit.rule_form_path(options.output_dir)))
             record['status'] = 'ok'
         except Exception as error:  # A failed unit must stay visible, not vanish.
             record.update(status='failed', error=f'{type(error).__name__}: {error}',

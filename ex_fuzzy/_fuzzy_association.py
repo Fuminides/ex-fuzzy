@@ -23,6 +23,7 @@ Rule firing uses the product t-norm, matching Ex-Fuzzy's Type-1 rule bases.
 from __future__ import annotations
 
 import itertools
+import time
 
 import numpy as np
 
@@ -371,7 +372,7 @@ def _population_predictions(association: np.ndarray, masks: np.ndarray, run_star
 def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class: int,
                  rule_mode: str = "additive", max_rules: int = None, rule_penalty: float = 1e-3,
                  n_gen: int = 100, pop_size: int = 60, patience: int = 20, rng=None,
-                 memory_budget: int = MEMORY_BUDGET) -> np.ndarray:
+                 memory_budget: int = MEMORY_BUDGET, deadline: float = None) -> np.ndarray:
     """
     Genetic selection of a rule subset maximizing training accuracy.
 
@@ -380,7 +381,9 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
     highest-quality rules. The algorithm keeps the best ``pop_size`` of parents
     and children each generation, uses binary tournaments, uniform crossover
     and bit-flip mutation, and stops after ``patience`` generations without
-    improvement. The pool must be sorted by consequent.
+    improvement, or at the end of the first generation that finishes after
+    ``deadline`` (a ``time.perf_counter()`` value). The pool must be sorted by
+    consequent.
     """
     rng = np.random.default_rng(rng)
     n_rules = len(pool['consequent'])
@@ -449,4 +452,6 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
             stale += 1
             if stale >= patience:
                 break
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
     return population[int(np.argmax(fitness))].copy()

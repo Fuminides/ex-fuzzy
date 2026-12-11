@@ -504,23 +504,33 @@ class evalRuleBase():
         return effective_rules / possible_rules
 
 
-    def p_permutation_classifier_validation(self, n=100, r=10) -> float:
+    def p_permutation_classifier_validation(self, n=100, r=10, X: np.array = None, y: np.array = None,
+                                            random_state=None) -> float:
         """
-        Performs a boostrap test to evaluate the performance of the rule base.
-        Returns the p-valuefor the label permutation test and the feature coalition test.
+        Permutation tests of the rule base and of each rule (see ``ex_fuzzy.permutation_test``).
+        Returns the p-value for the label permutation test and the feature coalition test.
+
+        The rules are kept fixed, so the p-values are valid only on data the rule base was not fitted on. The
+        evaluator's own samples are used by default; when those are the training samples, the values are naive.
 
         Args:
-            n: int. Number of boostrap samples.
+            n: int. Number of permutations.
             r: int. Number of repetitions to estimate the original error rate.
+            X: evaluation samples; the evaluator's samples by default.
+            y: their labels (consequent indexes); the evaluator's labels by default.
+            random_state: seed of the permutations.
 
         Returns:
             p-value of the permutation test.
         """
-        test1 = pt.permutation_labels_test(self.mrule_base, self.X, self.y, k=n, r=r)
-        test2 = pt.permute_columns_class_test(self.mrule_base, self.X, self.y, k=n, r=r)
+        X = self.X if X is None else X
+        y = self.y if y is None else y
+        rng = np.random.default_rng(random_state)
+        test1 = pt.permutation_labels_test(self.mrule_base, X, y, k=n, r=r, random_state=rng)
+        test2 = pt.permute_columns_class_test(self.mrule_base, X, y, k=n, r=r, random_state=rng)
 
-        pt.rulewise_label_permutation_test(self.mrule_base, self.X, self.y, k=n, r=r)
-        pt.rulewise_column_permutation_test(self.mrule_base, self.X, self.y, k=n, r=r)
+        pt.rulewise_label_permutation_test(self.mrule_base, X, y, k=n, r=r, random_state=rng)
+        pt.rulewise_column_permutation_test(self.mrule_base, X, y, k=n, r=r, random_state=rng)
 
         self.mrule_base.p_value_class_structure = test1
         self.mrule_base.p_value_feature_coalition = test2
@@ -528,14 +538,21 @@ class evalRuleBase():
         return test1, test2
     
 
-    def p_bootstrapping_rules_validation(self, n=100) -> float:
-        rules_p_values =  bt.compute_rule_p_value(self.mrule_base, self.X, self.y, n).flatten()
+    def p_bootstrapping_rules_validation(self, n=100, X: np.array = None, y: np.array = None) -> float:
+        """
+        Bootstrap p-value of every rule against random rules, and bootstrap intervals of its confidence and
+        support, on the evaluator's samples or on the given ones (valid only on data the rules were not chosen
+        on; see :meth:`p_permutation_classifier_validation`).
+        """
+        X = self.X if X is None else X
+        y = self.y if y is None else y
+        rules_p_values =  bt.compute_rule_p_value(self.mrule_base, X, y, n).flatten()
 
         for jx, rule in enumerate(self.mrule_base.get_rules()):
             rule.boot_p_value = rules_p_values[jx]
-        
-        confidence_interval = self.bootstrap_confidence_confinterval(self.X, self.y, n)
-        support_interval = self.bootstrap_support_confinterval(self.X, self.y, n)
+
+        confidence_interval = self.bootstrap_confidence_confinterval(X, y, n)
+        support_interval = self.bootstrap_support_confinterval(X, y, n)
 
         for jx, rule in enumerate(self.mrule_base.get_rules()):
             rule.boot_confidence_interval = confidence_interval[:, jx]

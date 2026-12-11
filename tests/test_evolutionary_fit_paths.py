@@ -148,14 +148,54 @@ def test_checkpoints_are_skipped_with_non_pymoo_backends(iris, capsys):
 
 def test_p_value_validation_annotates_the_model(iris, capsys):
     X, y = iris
-    np.random.seed(0)
-    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2)
-    model.fit(X, y, n_gen=2, pop_size=6, random_state=0, p_value_compute=True, bootstrap_size=5)
+    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2, verbose=False)
+    model.fit(X, y, n_gen=2, pop_size=6, random_state=0)
+    assert not hasattr(model, 'p_value_class_structure')
+    model.p_value_validation(X, y, bootstrap_size=5, random_state=0)
 
     assert 0 < model.p_value_class_structure <= 1
     assert 0 < model.p_value_feature_coalitions <= 1
     model.print_rule_bootstrap_results()
     assert 'Rules for consequent' in capsys.readouterr().out
+
+
+def test_fit_no_longer_computes_p_values(iris):
+    X, y = iris
+    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2, verbose=False)
+    with pytest.raises(TypeError):
+        model.fit(X, y, n_gen=2, pop_size=6, random_state=0, p_value_compute=True)
+
+
+def test_p_value_validation_runs_on_held_out_data(iris):
+    X, y = iris
+    names = np.array(['setosa', 'versicolor', 'virginica'])[y]
+    train, held_out = np.arange(0, 150, 2), np.arange(1, 150, 2)
+    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2, verbose=False)
+    model.fit(X[train], names[train], n_gen=2, pop_size=6, random_state=0)
+    classes = model.classes_.copy()
+    model.p_value_validation(X[held_out], names[held_out], bootstrap_size=5, random_state=0)
+    first = (model.p_value_class_structure, model.p_value_feature_coalitions)
+    assert 0 < first[0] <= 1 and 0 < first[1] <= 1
+    assert np.array_equal(model.classes_, classes)
+    model.p_value_validation(X[held_out], names[held_out], bootstrap_size=5, random_state=0)
+    assert (model.p_value_class_structure, model.p_value_feature_coalitions) == first
+    with pytest.raises(TypeError):
+        model.p_value_validation(X[held_out])
+    missing = X[held_out].copy()
+    missing[0, 0] = np.nan
+    with pytest.raises(ValueError, match='missing'):
+        model.p_value_validation(missing, names[held_out], bootstrap_size=5)
+
+
+def test_p_value_validation_takes_held_out_frames_with_categories():
+    rng = np.random.default_rng(0)
+    frame = pd.DataFrame({'colour': rng.choice(['red', 'green', 'blue'], 120), 'size': rng.normal(size=120)})
+    labels = np.where(frame['colour'] == 'red', 'hot', 'cold')
+    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2, verbose=False)
+    model.fit(frame.iloc[:80], labels[:80], n_gen=2, pop_size=6, random_state=0)
+    model.p_value_validation(frame.iloc[80:], labels[80:], bootstrap_size=5, random_state=0)
+    assert 0 < model.p_value_class_structure <= 1
+    assert all(hasattr(rule, 'boot_p_value') for rule in model.rule_base.get_rules())
 
 
 def test_general_type_2_partitions_cannot_be_optimized(iris):

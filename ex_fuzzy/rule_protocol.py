@@ -11,6 +11,13 @@ and returns plain data: dicts of Python floats, ints, strings and lists, which `
   predictions, the regions the rules cover (*spatial* stability) and the rules as written (*symbolic*
   stability). :func:`model_set_stability` does the comparison for models that are already fitted.
 - :func:`spatial_similarity` and :func:`match_rules`: the spatial comparison of two rule models.
+- :func:`rule_evidence`: whether the region each rule covers holds more of its class than chance, as a
+  permutation test per rule: valid on held-out data, *naive* on the training data, where the search that chose
+  the rules is not accounted for.
+- :func:`label_null_report` and :func:`null_calibration`: the learner refitted on shuffled labels, which
+  calibrates the naive evidence for that search (a null model in the sense of Méloux et al., "The Dead Salmons
+  of AI Interpretability", arXiv 2512.18792); :func:`calibrated_p_values` does the comparison from stored
+  numbers.
 
 Definitions used throughout
 ---------------------------
@@ -22,7 +29,9 @@ scores are not part of it.
 *Class of a rule*: for a winning-rule model, the label of its consequent. For an additive model, the label of
 the class with its largest weight (``argmax`` of its row of ``mixture.coef_``, the first on ties), which is
 the class the rule pushes towards most when it fires. For a one-vs-rest model, the class whose binary model
-holds the rule.
+holds the rule; a rule of an additive member that pushes that member towards "the rest" (its largest weight is
+on the rest) speaks *against* its class, and its support, confidence and evidence are measured for the other
+labels (``for_class`` is False in its rows).
 
 *Spatial similarity of two rules* (the region each covers on reference data, not their term names): 0 if
 their classes differ, otherwise the fuzzy Jaccard index of their firing vectors ``a`` and ``b``,
@@ -62,6 +71,9 @@ _CHUNK_ELEMENTS = 2 ** 24
 
 RESAMPLES = ('bootstrap', 'subsample')
 
+#: Default number of label permutations of the Monte Carlo test of fuzzy rules in :func:`rule_evidence`.
+EVIDENCE_PERMUTATIONS = 1999
+
 
 def _plain(value):
     return value.item() if isinstance(value, np.generic) else value
@@ -85,6 +97,23 @@ def _rule_class_indexes(model: rule_import.RuleBasedClassifier) -> np.ndarray:
         coef = np.asarray(model.mixture.coef_, dtype=float)
         return np.argmax(coef, axis=1).astype(int) if len(coef) else np.zeros(0, dtype=int)
     return np.asarray(model.rule_base.get_consequents(), dtype=int)
+
+
+def _rule_for_class(model: rule_import.RuleBasedClassifier) -> np.ndarray:
+    """Whether each rule speaks for its class (True) or against it (False, see the module docstring)."""
+    n_rules = len(model.rule_base.get_rules())
+    if not isinstance(model, rule_import.OneVsRestRuleClassifier) or n_rules == 0:
+        return np.ones(n_rules, dtype=bool)
+    # Within member k, class 1 is class k and class 0 the rest.
+    member_classes = [_rule_class_indexes(member) for member in model.members]
+    return np.array([member_classes[k][position] == 1 for k, position in model.member_rule_], dtype=bool)
+
+
+def _target_matrix(y_index: np.ndarray, class_indexes: np.ndarray, for_class: np.ndarray) -> np.ndarray:
+    """``samples x rules``: 1 where the sample's label is what the rule speaks for (its class, or any other
+    label for a rule against its class; an unknown label is not the class)."""
+    match = y_index[:, None] == class_indexes[None, :]
+    return np.where(for_class[None, :], match, ~match).astype(float)
 
 
 def _inference_kind(model: rule_import.RuleBasedClassifier) -> str:
@@ -174,15 +203,17 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
     consequents = np.asarray(model.rule_base.get_consequents(), dtype=int)
     class_indexes = _rule_class_indexes(model)
 
+    for_class = _rule_for_class(model)
+
     coverage = firing.mean(axis=0)
-    if np.array_equal(class_indexes, consequents):
+    if np.array_equal(class_indexes, consequents) and for_class.all():
         evaluator = eval_rules.evalRuleBase(model.rule_base, model.prepare_inputs(X), y_index)
         support = np.asarray(evaluator.compute_pattern_support(), dtype=float)
         confidence = np.asarray(evaluator.compute_pattern_confidence(), dtype=float)
     else:
-        # An additive rule filed under another class than that of its largest weight: evalRuleBase's
-        # definitions, with the class of the rule in place of its consequent.
-        match = (y_index[:, None] == class_indexes[None, :]).astype(float)
+        # An additive rule filed under another class than that of its largest weight, or a one-vs-rest rule
+        # against its class: evalRuleBase's definitions, with what the rule speaks for in place of its consequent.
+        match = _target_matrix(y_index, class_indexes, for_class)
         matched = (firing * match).sum(axis=0)
         totals = firing.sum(axis=0)
         support = matched / firing.shape[0]
@@ -206,6 +237,7 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
             'index': index,
             'rule': rl.antecedent_text(rule, model.rule_base.antecedents),
             'class': _plain(model.classes_[class_indexes[index]]),
+            'for_class': bool(for_class[index]),
             'n_conditions': int(n_conditions[index]),
             'coverage': float(coverage[index]),
             'support': float(support[index]),
@@ -264,8 +296,9 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
             For crisp rules the two fuzzy values equal the two crisp ones.
 
         - ``rules``: one dict per rule, in ``rule_base.get_rules()`` order: ``index``; ``rule`` (its
-          antecedent as text); ``class`` (see the module docstring); ``n_conditions``; ``coverage``, the mean
-          firing strength; ``support``, the mean of firing times [label = class of the rule];
+          antecedent as text); ``class`` (see the module docstring); ``for_class`` (False for a one-vs-rest
+          rule against its class, which is then measured on the other labels); ``n_conditions``; ``coverage``,
+          the mean firing strength; ``support``, the mean of firing times [label = class of the rule];
           ``confidence``, the firing-weighted share of the rule's own class among what it fires on (0 for a
           rule that never fires), the last two as ``eval_rules.evalRuleBase`` computes them; and
 
@@ -299,6 +332,390 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
     if per_rule:
         report['rules'] = _rule_rows(model, X, y_index, firing)
     return report
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Evidence for each rule: is the region it covers enriched in its class?
+# ----------------------------------------------------------------------------------------------------------
+
+def _labels_index(model: rule_import.RuleBasedClassifier, y) -> np.ndarray:
+    y = np.asarray(getattr(y, 'values', y)).ravel()
+    lookup = {label: index for index, label in enumerate(model.classes_.tolist())}
+    return np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
+
+
+def _firing_blocks(model: rule_import.RuleBasedClassifier, X):
+    """The firing matrix in blocks of samples of about ``rules.FIRING_BLOCK_BYTES``: ``(start, stop, block)``."""
+    X = _array(X)
+    rows = max(1, rl.FIRING_BLOCK_BYTES // (8 * max(len(model.rule_base.get_rules()), 1)))
+    for start in range(0, X.shape[0], rows):
+        stop = min(start + rows, X.shape[0])
+        yield start, stop, np.asarray(_firing(model, X[start:stop]), dtype=float)
+
+
+def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray) -> dict:
+    """The sums the enrichment statistics need, accumulated over blocks of samples.
+
+    ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test)."""
+    n_rules = len(model.rule_base.get_rules())
+    n_classes = int(model.nclasses_)
+    class_indexes = _rule_class_indexes(model)
+    for_class = _rule_for_class(model)
+    by_class = np.zeros((n_rules, n_classes))
+    total, squares = np.zeros(n_rules), np.zeros(n_rules)
+    covered = np.zeros(n_rules, dtype=np.int64)
+    crisp = np.ones(n_rules, dtype=bool)
+    kept = []
+    for start, stop, block in _firing_blocks(model, X):
+        labels = y_index[start:stop]
+        onehot = np.zeros((stop - start, n_classes))
+        known = labels >= 0
+        onehot[np.flatnonzero(known), labels[known]] = 1.0
+        by_class += block.T @ onehot
+        total += block.sum(axis=0)
+        squares += np.square(block).sum(axis=0)
+        covered += (block > 0).sum(axis=0)
+        crisp &= np.all((block == 0) | (block == 1), axis=0)
+        if keep.any():
+            kept.append(block[:, keep])
+    of_class = by_class[np.arange(n_rules), class_indexes] if n_rules else np.zeros(0)
+    # A rule against its class speaks for every other label (unknown labels included).
+    observed = np.where(for_class, of_class, total - of_class)
+    return dict(class_indexes=class_indexes, for_class=for_class, observed=observed, total=total, squares=squares,
+                covered=covered, crisp=crisp, kept=np.concatenate(kept) if kept else None)
+
+
+def _enrichment_z(observed: np.ndarray, total: np.ndarray, squares: np.ndarray, n_class: np.ndarray,
+                  n_samples: int) -> np.ndarray:
+    """Standardised firing-weighted count of each rule's class, with the exact mean and variance of its
+    distribution under a random permutation of the labels."""
+    n = float(n_samples)
+    expected = n_class / n * total
+    if n_samples < 2:
+        return np.zeros_like(observed)
+    spread = np.clip(squares - np.square(total) / n, 0.0, None)  # sum of (f_i - mean f)^2
+    variance = n_class * (n - n_class) / (n * (n - 1.0)) * spread
+    with np.errstate(divide='ignore', invalid='ignore'):
+        z = np.where(variance > 0, (observed - expected) / np.sqrt(variance), 0.0)
+    return z
+
+
+def _benjamini_hochberg(p_values: np.ndarray) -> np.ndarray:
+    m = len(p_values)
+    if m == 0:
+        return p_values
+    order = np.argsort(p_values)
+    ranked = p_values[order] * m / np.arange(1, m + 1)
+    adjusted = np.minimum.accumulate(ranked[::-1])[::-1]
+    out = np.empty(m)
+    out[order] = np.clip(adjusted, 0.0, 1.0)
+    return out
+
+
+def _monte_carlo_log10_p(kept: np.ndarray, kept_classes: np.ndarray, kept_for_class: np.ndarray,
+                         observed: np.ndarray, y_index: np.ndarray, n_permutations: int,
+                         rng: np.random.Generator) -> np.ndarray:
+    """One-sided Monte Carlo p-values (log10) of the firing-weighted class counts of the kept rules: the share
+    of label permutations, the observed labels counted as one, whose count is at least the observed one."""
+    n_samples = len(y_index)
+    at_least = np.zeros(len(observed))
+    tolerance = 1e-9 * np.maximum(1.0, np.abs(observed))
+    chunk = max(1, min(int(n_permutations), _CHUNK_ELEMENTS // 8 // max(n_samples, 1)))
+    done = 0
+    while done < n_permutations:
+        size = min(chunk, int(n_permutations) - done)
+        permuted = y_index[rng.permuted(np.tile(np.arange(n_samples), (size, 1)), axis=1)]  # size x samples
+        for label in np.unique(kept_classes):
+            is_label = permuted == label
+            for direction in (True, False):
+                rules_of = np.flatnonzero((kept_classes == label) & (kept_for_class == direction))
+                if len(rules_of) == 0:
+                    continue
+                target = is_label if direction else ~is_label
+                counts = kept[:, rules_of].T @ target.T.astype(float)  # rules x permutations
+                at_least[rules_of] += (counts >= (observed[rules_of] - tolerance[rules_of])[:, None]).sum(axis=1)
+        done += size
+    return np.log10((1.0 + at_least) / (int(n_permutations) + 1.0))
+
+
+def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDENCE_PERMUTATIONS,
+                  max_kept_entries: int = _CHUNK_ELEMENTS, random_state=None) -> dict:
+    """
+    Tests, for every rule, whether the samples it fires on hold more of its class than chance would give.
+
+    The statistic of a rule ``r`` of class ``c`` is its firing-weighted count of class ``c``,
+    ``S_r = sum_n F[n, r] * [y_n = c]``, and the null hypothesis is that the labels are exchangeable with respect
+    to the rule's firing: the p-value is the probability that a random permutation of ``y`` gives a count of
+    at least ``S_r``. For a crisp rule (firing 0 or 1 on every sample, as every exact import) that is the exact
+    hypergeometric tail; for a fuzzy one it is a Monte Carlo estimate over ``n_permutations`` permutations,
+    which is a valid p-value at any number of permutations but cannot go below ``1 / (n_permutations + 1)``.
+    Both test the same hypothesis, so their decisions can be compared.
+
+    Read the result according to the data:
+
+    - On data the model was not fitted on, the p-values are valid: they say whether each rule's region is
+      enriched in its class on new data.
+    - On the training data they are the *naive* p-values a reader would compute from the rule base. They do
+      not account for the search that chose the rules from many candidates, and a learner fitted to shuffled
+      labels also returns rules with small naive p-values. :func:`label_null_report` calibrates them.
+
+    Args:
+        model: anything :func:`ex_fuzzy.rule_import.as_rule_classifier` accepts.
+        X: samples (samples x features).
+        y: their labels, in the model's label space. Labels the model does not know count as no class.
+        alpha: level of the counts of significant rules.
+        n_permutations: permutations of the Monte Carlo test of fuzzy rules.
+        max_kept_entries: largest ``samples x fuzzy rules`` firing matrix kept for the Monte Carlo test;
+            above it the fuzzy rules get no p-value (``p_method`` 'none') and the result says why.
+        random_state: seed of the permutations.
+
+    Returns:
+        dict with:
+
+        - ``n_samples``, ``n_rules``, ``n_rules_firing`` (rules with firing > 0 on some sample: only these are
+          tested), ``alpha``, ``n_permutations``.
+        - ``n_significant``: rules whose Benjamini--Hochberg adjusted p-value (``q_value``) is at most ``alpha``
+          among the rules tested; ``share_significant``: that count over ``n_rules``;
+          ``coverage_significant``: share of samples that fire at least one of those rules.
+        - ``max_z``: the largest ``z`` of any rule (None without rules); the statistic that
+          :func:`label_null_report` compares with refits on shuffled labels.
+        - ``monte_carlo_skipped``: why fuzzy rules got no p-value, or None.
+        - ``rules``: one dict per rule, in ``rule_base.get_rules()`` order: ``index``, ``class``, ``for_class``
+          (False for a one-vs-rest rule against its class: then the labels it speaks for are all the others,
+          and ``base_rate`` and ``confidence`` are theirs), ``n_covered``
+          (samples with firing > 0), ``firing_total`` (``sum_n F[n, r]``), ``n_effective`` (Kish's effective
+          number of samples, ``firing_total ** 2 / sum_n F[n, r] ** 2``, ``n_covered`` for a crisp rule),
+          ``confidence`` (``S_r / firing_total``), ``base_rate`` (share of class ``c`` in ``y``), ``lift``
+          (``confidence / base_rate``), ``z`` (``S_r`` standardised with its exact mean and variance under
+          permutation), ``log10_p_value``, ``p_value``, ``p_method`` ('exact', 'monte_carlo', or 'none' for a
+          rule that never fires) and ``q_value``. Values that do not exist are None.
+
+    Raises:
+        ValueError: if ``X`` and ``y`` disagree in length or are empty, or for a bad argument.
+    """
+    from scipy.stats import hypergeom
+
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f'alpha must be in (0, 1), got {alpha}.')
+    if int(n_permutations) < 1:
+        raise ValueError(f'n_permutations must be at least 1, got {n_permutations}.')
+    model = rule_import.as_rule_classifier(model)
+    y_index = _labels_index(model, y)
+    n_samples = _array(X).shape[0]
+    if n_samples == 0 or len(y_index) != n_samples:
+        raise ValueError(f'X has {n_samples} samples and y {len(y_index)}; both must be the same, and not empty.')
+    rules_list = model.rule_base.get_rules()
+    n_rules = len(rules_list)
+
+    # The Monte Carlo test needs the whole firing column of every fuzzy rule. When every column fits, one pass
+    # keeps them all; otherwise a first pass finds the fuzzy rules and a second keeps theirs, if they fit.
+    keep_all = n_samples * n_rules <= max_kept_entries
+    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all))
+    fuzzy = ~sums['crisp'] & (sums['covered'] > 0)
+    skipped = None
+    if keep_all:
+        if sums['kept'] is not None:
+            sums['kept'] = sums['kept'][:, fuzzy]
+    elif fuzzy.any() and n_samples * int(fuzzy.sum()) > max_kept_entries:
+        skipped = (f'{int(fuzzy.sum())} fuzzy rules on {n_samples} samples exceed max_kept_entries='
+                   f'{max_kept_entries}: their Monte Carlo test was not run.')
+        fuzzy = np.zeros(n_rules, dtype=bool)
+    elif fuzzy.any():
+        sums = _enrichment_sums(model, X, y_index, keep=fuzzy)
+    kept_rules = fuzzy
+
+    class_indexes, for_class = sums['class_indexes'], sums['for_class']
+    class_counts = np.bincount(y_index[y_index >= 0], minlength=int(model.nclasses_)).astype(float)
+    n_class = class_counts[class_indexes] if n_rules else np.zeros(0)
+    n_class = np.where(for_class, n_class, n_samples - n_class)  # samples with a label the rule speaks for
+    observed, total = sums['observed'], sums['total']
+    z = _enrichment_z(observed, total, sums['squares'], n_class, n_samples)
+
+    log10_p = np.full(n_rules, np.nan)
+    method = np.array(['none'] * n_rules, dtype=object)
+    exact = sums['crisp'] & (sums['covered'] > 0)
+    if exact.any():
+        successes = np.rint(observed[exact]).astype(np.int64)
+        draws = np.rint(total[exact]).astype(np.int64)
+        log10_p[exact] = hypergeom.logsf(successes - 1, n_samples, n_class[exact].astype(np.int64), draws) / np.log(10)
+        method[exact] = 'exact'
+    if kept_rules.any():
+        rng = np.random.default_rng(random_state)
+        log10_p[kept_rules] = _monte_carlo_log10_p(sums['kept'], class_indexes[kept_rules], for_class[kept_rules],
+                                                   observed[kept_rules], y_index, n_permutations, rng)
+        method[kept_rules] = 'monte_carlo'
+    log10_p = np.minimum(log10_p, 0.0)  # rounding of the hypergeometric tail
+
+    tested = np.flatnonzero(method != 'none')
+    q_values = np.full(n_rules, np.nan)
+    q_values[tested] = _benjamini_hochberg(np.power(10.0, log10_p[tested]))
+    significant = tested[q_values[tested] <= alpha]
+    coverage_significant = 0.0
+    if len(significant):
+        fired = np.zeros(n_samples, dtype=bool)
+        for start, stop, block in _firing_blocks(model, X):
+            fired[start:stop] = (block[:, significant] > 0).any(axis=1)
+        coverage_significant = float(fired.mean())
+
+    def number(value):
+        return None if value is None or not np.isfinite(value) else float(value)
+
+    base_rates = n_class / n_samples
+    rows = []
+    for index in range(n_rules):
+        fired_total = float(total[index])
+        confidence = observed[index] / fired_total if fired_total > 0 else None
+        rows.append(dict(
+            index=index, **{'class': _plain(model.classes_[class_indexes[index]])},
+            for_class=bool(for_class[index]),
+            n_covered=int(sums['covered'][index]), firing_total=fired_total,
+            n_effective=fired_total ** 2 / sums['squares'][index] if sums['squares'][index] > 0 else 0.0,
+            confidence=number(confidence), base_rate=float(base_rates[index]),
+            lift=number(confidence / base_rates[index]) if confidence is not None and base_rates[index] > 0 else None,
+            z=float(z[index]), log10_p_value=number(log10_p[index]),
+            p_value=number(np.power(10.0, log10_p[index])) if np.isfinite(log10_p[index]) else None,
+            p_method=str(method[index]), q_value=number(q_values[index])))
+    return dict(n_samples=int(n_samples), n_rules=int(n_rules), n_rules_firing=int(len(tested)), alpha=float(alpha),
+                n_permutations=int(n_permutations), n_significant=int(len(significant)),
+                share_significant=float(len(significant) / n_rules) if n_rules else 0.0,
+                coverage_significant=coverage_significant,
+                max_z=float(z.max()) if n_rules else None, monte_carlo_skipped=skipped, rules=rows)
+
+
+def calibrated_p_values(observed_z, null_max_z) -> list:
+    """
+    Selection-aware p-values of rules from refits on shuffled labels (the single-step max-T method).
+
+    Args:
+        observed_z: the ``z`` of every rule of the fitted model on its training data (:func:`rule_evidence`).
+        null_max_z: for every refit of the same learner on the same data with shuffled labels, the largest
+            ``z`` of its rules on that data and those labels (``max_z``); None for a refit without rules.
+
+    Returns:
+        one p-value per rule, ``(1 + #{draws whose max_z >= z}) / (draws + 1)``. Each is valid for its rule
+        whatever the number of draws, and comparing every rule with the null maximum controls the chance of
+        any false discovery in the rule base (family-wise), so no further correction is needed. The smallest
+        attainable value is ``1 / (draws + 1)``.
+
+    Raises:
+        ValueError: without draws.
+    """
+    null = np.array([-np.inf if value is None else float(value) for value in null_max_z])
+    if len(null) == 0:
+        raise ValueError('At least one refit on shuffled labels is needed.')
+    observed = np.asarray(observed_z, dtype=float)
+    at_least = (null[None, :] >= observed[:, None]).sum(axis=1) if len(observed) else np.zeros(0)
+    return [float(value) for value in (1.0 + at_least) / (len(null) + 1.0)]
+
+
+def permuted_labels(y, random_state):
+    """``y`` in a random order (an array, or a Series with the original index), the class counts kept."""
+    rng = np.random.default_rng(random_state)
+    values = np.asarray(getattr(y, 'values', y)).ravel()
+    shuffled = values[rng.permutation(len(values))]
+    if hasattr(y, 'index') and hasattr(y, 'iloc'):
+        return type(y)(shuffled, index=y.index, name=getattr(y, 'name', None))
+    return shuffled
+
+
+def null_calibration(model, X, y, null_models: list, null_labels: list, alpha: float = 0.05,
+                     n_permutations: int = EVIDENCE_PERMUTATIONS, random_state=None) -> dict:
+    """
+    Compares a fitted rule model with refits of its learner on shuffled labels: the dead-salmon test of a
+    rule base.
+
+    A learner run on data whose labels carry no information still returns rules, and some of them look
+    significant on the data they were chosen on. The refits measure how much in-sample evidence the learner's
+    search produces on such data, and every rule of the real model is compared with that.
+
+    Args:
+        model: the rule model fitted on ``(X, y)`` (anything ``as_rule_classifier`` accepts).
+        X: its training samples.
+        y: its training labels.
+        null_models: the same learner, run the same way, on ``(X, null_labels[b])``.
+        null_labels: the shuffled labels of every refit (:func:`permuted_labels`), in the same order.
+        alpha: level of the counts.
+        n_permutations: permutations of the naive Monte Carlo test of fuzzy rules (:func:`rule_evidence`).
+        random_state: seed of those permutations.
+
+    Returns:
+        dict with:
+
+        - ``n_draws``, ``alpha``.
+        - ``naive``: :func:`rule_evidence` of the model on its training data, the p-values a reader would
+          compute, each rule's ``calibrated_p_value`` added to its row.
+        - ``n_naive_significant``: rules significant by the naive test (adjusted for the number of rules);
+          ``n_calibrated_significant``: rules whose calibrated p-value is at most ``alpha``.
+        - ``null_max_z``: the largest ``z`` of each refit (None for one without rules); ``observed_max_z``.
+        - ``null_n_naive_significant``: for each refit, how many of its rules the naive test calls
+          significant on the shuffled labels it was fitted on: the false discoveries a reader would make.
+        - ``balanced_accuracy``: the model's balanced accuracy on its training data, ``null_balanced_accuracy``
+          that of each refit on its own shuffled labels, and ``balanced_accuracy_p_value``, the Monte Carlo
+          p-value of the first among them.
+
+    Raises:
+        ValueError: if the numbers of refits and label vectors differ, or there are none.
+    """
+    if len(null_models) != len(null_labels) or not null_models:
+        raise ValueError(f'{len(null_models)} refits and {len(null_labels)} label vectors; they must match and '
+                         'not be empty.')
+    from sklearn.metrics import balanced_accuracy_score
+
+    model = rule_import.as_rule_classifier(model)
+    rng = np.random.default_rng(random_state)
+    naive = rule_evidence(model, X, y, alpha=alpha, n_permutations=n_permutations, random_state=rng)
+    null_max, null_found, null_accuracy = [], [], []
+    for null_model, labels in zip(null_models, null_labels):
+        null_model = rule_import.as_rule_classifier(null_model)
+        evidence = rule_evidence(null_model, X, labels, alpha=alpha, n_permutations=n_permutations, random_state=rng)
+        null_max.append(evidence['max_z'])
+        null_found.append(evidence['n_significant'])
+        null_accuracy.append(float(balanced_accuracy_score(np.asarray(getattr(labels, 'values', labels)).ravel(),
+                                                           null_model.predict(X))))
+    calibrated = calibrated_p_values([row['z'] for row in naive['rules']], null_max)
+    for row, value in zip(naive['rules'], calibrated):
+        row['calibrated_p_value'] = value
+    accuracy = float(balanced_accuracy_score(np.asarray(getattr(y, 'values', y)).ravel(), model.predict(X)))
+    return dict(n_draws=len(null_models), alpha=float(alpha), naive=naive,
+                n_naive_significant=naive['n_significant'],
+                n_calibrated_significant=int(sum(value <= alpha for value in calibrated)),
+                observed_max_z=naive['max_z'], null_max_z=null_max, null_n_naive_significant=null_found,
+                balanced_accuracy=accuracy, null_balanced_accuracy=null_accuracy,
+                balanced_accuracy_p_value=float((1 + sum(value >= accuracy for value in null_accuracy))
+                                                / (len(null_accuracy) + 1)))
+
+
+def label_null_report(fit: Callable, X, y, n_draws: int = 19, model=None, alpha: float = 0.05,
+                      n_permutations: int = EVIDENCE_PERMUTATIONS, random_state=None) -> dict:
+    """
+    Refits a learner on ``n_draws`` shufflings of the labels and calibrates its rules against them
+    (:func:`null_calibration`).
+
+    Args:
+        fit: ``fit(X_train, y_train)`` returns a fitted rule model (anything ``as_rule_classifier`` accepts).
+            It must run the learner exactly as it produced ``model``: same settings, same search budget, same
+            seed policy; only the labels change.
+        X: training samples.
+        y: training labels.
+        n_draws: refits on shuffled labels. 19 is the smallest number that can give a p-value below 0.05.
+        model: the model fitted on ``(X, y)``; ``fit(X, y)`` by default.
+        alpha: level of the counts.
+        n_permutations: permutations of the naive Monte Carlo test of fuzzy rules.
+        random_state: seed of the shufflings and the permutations. The learner's own seed is the business of
+            ``fit``.
+
+    Returns:
+        the dict of :func:`null_calibration`.
+    """
+    if int(n_draws) < 1:
+        raise ValueError(f'n_draws must be at least 1, got {n_draws}.')
+    seeds = np.random.SeedSequence(random_state).spawn(int(n_draws) + 1)
+    if model is None:
+        model = fit(X, y)
+    labels = [permuted_labels(y, seed) for seed in seeds[1:]]
+    null_models = [fit(X, shuffled) for shuffled in labels]
+    return null_calibration(model, X, y, null_models, labels, alpha=alpha, n_permutations=n_permutations,
+                            random_state=seeds[0])
 
 
 # ----------------------------------------------------------------------------------------------------------

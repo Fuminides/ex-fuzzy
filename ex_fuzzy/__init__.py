@@ -42,6 +42,8 @@ _EXPORTS = {
     'rule_report': 'rule_protocol',
     'stability_report': 'rule_protocol',
     'spatial_similarity': 'rule_protocol',
+    'rule_evidence': 'rule_protocol',
+    'label_null_report': 'rule_protocol',
     'FERL': 'ferl',
     'DeepFERL': 'ferl_deep',
     'learn_partitions_mdlp': 'ferl_partitions',

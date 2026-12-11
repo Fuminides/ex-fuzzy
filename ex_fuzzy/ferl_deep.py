@@ -333,6 +333,16 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         """Predict the most probable class for each sample."""
         return self.classes_[self.predict_proba(X, observed_mask).argmax(1)]
 
+    def to_rule_classifier(self, feature_names: list = None):
+        """
+        The fitted model as an exact additive rule base (``ex_fuzzy.rule_import.RuleBasedClassifier``).
+
+        Every leaf is a rule weighted by its class distribution; see
+        :func:`ex_fuzzy.rule_import.import_deep_ferl`.
+        """
+        from .rule_import import import_deep_ferl
+        return import_deep_ferl(self, feature_names=feature_names)
+
     def _collect(self, node, X, m, name, acc, observed):
         if name != "r":
             acc.append((name, m, node["dist"], node["support"]))

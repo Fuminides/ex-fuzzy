@@ -5,6 +5,7 @@ tables. The measurement itself is opt-in and is not run; what is checked is the
 grid, the sharding and resuming, the shared preprocessing, the metrics, the size
 counters and the aggregation that turn into published numbers.
 """
+import gzip
 import json
 from pathlib import Path
 import sys
@@ -262,11 +263,11 @@ def test_exfuzzy_sizes_have_the_same_fields(blobs):
         assert size['mean_rule_length'] == pytest.approx(size['n_conditions'] / size['n_rules'])
         info = record['interpretability']
         assert info['complexity'] == size
-        if name.startswith('exfuzzy-ferl'):  # counted by its own counter, no rule base to report on
-            assert info['report'] is None and info['reason'].startswith('no rule form'), name
-        else:
-            assert info['report']['size'] == {key: size[key] for key in bench.SIZE_KEYS}, name
-            assert info['rule_form_agreement'] == 1.0 and info['report_samples'] == 160, name
+        assert info['report']['size'] == {key: size[key] for key in bench.SIZE_KEYS}, name
+        assert info['rule_form_agreement'] == 1.0 and info['report_samples'] == 160, name
+        if name.startswith('exfuzzy-ferl'):  # counted on the rule form; FERL's own counter in extra
+            assert size['source'] == 'rule_import' and size['extra']['leaves'] >= 1, name
+            assert size['extra']['leaves'] <= size['n_rules'], name
         assert record['metric'] == 'log_loss' and np.isfinite(record['log_loss'])
 
 
@@ -449,8 +450,10 @@ def test_smoke_and_local_runs_are_marked(offline, tmp_path, capsys):
 def test_the_report_hook_receives_the_model_and_the_training_fold(offline, tmp_path, monkeypatch):
     seen = []
 
-    def hook(record, model, X_train, y_train, feature_names, seed=0):
+    def hook(record, model, X_train, y_train, feature_names, seed=0, X_test=None, y_test=None, rule_form_path=None):
         seen.append((type(model).__name__, X_train.shape, len(y_train), feature_names))
+        assert X_test.shape == (30, 4) and len(y_test) == 30
+        assert rule_form_path == tmp_path / 'diabetes' / 'rules' / 'sklearn-tree-4__r0f0.json.gz'
         record['interpretability'] = dict(complexity=record['size'], marker=True)
 
     monkeypatch.setattr(bench, 'attach_interpretability_report', hook)
@@ -471,6 +474,102 @@ def test_listing_prints_the_grid_without_running(tmp_path, capsys):
     assert len(capsys.readouterr().out.splitlines()) == len(bench.METHODS)
     with pytest.raises(SystemExit):
         bench.main(['--tasks', 'iris'])
+
+
+def test_units_store_rule_forms_and_rule_evidence(offline, tmp_path):
+    import gzip
+    from ex_fuzzy.rule_import import load_rule_classifier
+    assert bench.main(['--tasks', 'diabetes', '--methods', 'sklearn-tree-4', 'sklearn-logreg',
+                       '--output-dir', str(tmp_path)]) == 0
+    record = json.loads((tmp_path / 'diabetes' / 'sklearn-tree-4__r0f0.json').read_text())
+    assert record['null_draw'] == 0 and record['labels'] == 'real' and record['labels_seed'] is None
+    info = record['interpretability']
+    assert info['report_test']['n_samples'] == record['n_test'] == info['report_test_samples']
+    assert info['evidence_samples'] == {'train': record['n_train'], 'test': record['n_test']}
+    for fold in ('train', 'test'):
+        evidence = info['evidence'][fold]
+        assert evidence['n_rules'] == record['size']['n_rules'] and len(evidence['rules']) == evidence['n_rules']
+        assert evidence['max_z'] == pytest.approx(max(row['z'] for row in evidence['rules']))
+        assert {row['p_method'] for row in evidence['rules']} <= {'exact', 'none'}
+    stored = info['rule_form']
+    assert stored['file'] == 'rules/sklearn-tree-4__r0f0.json.gz' and stored['reload_agreement'] == 1.0
+    with gzip.open(tmp_path / 'diabetes' / stored['file'], 'rt') as handle:
+        model = load_rule_classifier(handle.read())
+    assert len(model.rule_base.get_rules()) == record['size']['n_rules']
+    linear = json.loads((tmp_path / 'diabetes' / 'sklearn-logreg__r0f0.json').read_text())
+    assert 'rule_form' not in linear['interpretability'] and 'evidence' not in linear['interpretability']
+    assert not (tmp_path / 'diabetes' / 'rules' / 'sklearn-logreg__r0f0.json.gz').exists()
+
+
+def test_null_draws_refit_on_shuffled_labels_beside_the_real_units(offline, tmp_path, capsys):
+    assert bench.main(['--tasks', 'diabetes', '--methods', 'sklearn-tree-4', '--null-draws', '2',
+                       '--output-dir', str(tmp_path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in lines] == ['[1/3]', '[2/3]', '[3/3]'] and 'null d2' in lines[2]
+    files = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob('*.json*'))
+    assert files == ['diabetes/null/sklearn-tree-4__r0f0__d1.json', 'diabetes/null/sklearn-tree-4__r0f0__d2.json',
+                     'diabetes/rules/sklearn-tree-4__r0f0.json.gz', 'diabetes/rules/sklearn-tree-4__r0f0__d1.json.gz',
+                     'diabetes/rules/sklearn-tree-4__r0f0__d2.json.gz', 'diabetes/sklearn-tree-4__r0f0.json']
+    real = json.loads((tmp_path / 'diabetes' / 'sklearn-tree-4__r0f0.json').read_text())
+    nulls = [json.loads((tmp_path / 'diabetes' / 'null' / f'sklearn-tree-4__r0f0__d{draw}.json').read_text())
+             for draw in (1, 2)]
+    assert [null['null_draw'] for null in nulls] == [1, 2] and {null['labels'] for null in nulls} == {'shuffled'}
+    assert [null['labels_seed'] for null in nulls] == [bench.shuffle_seed(0, 0, draw) for draw in (1, 2)]
+    assert nulls[0]['labels_seed'] != nulls[1]['labels_seed']
+    # Same learner seed and samples; only the training labels differ, and the learner no longer finds the signal.
+    assert {null['seed'] for null in nulls} == {real['seed']}
+    assert all(null['n_train'] == real['n_train'] for null in nulls)
+    real_z = real['interpretability']['evidence']['train']['max_z']
+    assert all(null['interpretability']['evidence']['train']['max_z'] < real_z for null in nulls)
+    assert all(null['roc_auc'] < real['roc_auc'] for null in nulls)
+
+    # --null-only runs the draws alone; finished draws are skipped like any unit.
+    capsys.readouterr()
+    assert bench.main(['--tasks', 'diabetes', '--methods', 'sklearn-tree-4', '--null-draws', '3', '--null-only',
+                       '--output-dir', str(tmp_path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 3 and sum('skipped' in line for line in lines) == 2 and 'null d3' in lines[2]
+
+
+def test_null_draws_skip_tasks_whose_split_is_not_iid():
+    units = bench.enumerate_units(['hepatitis_survival_prediction', 'dementia_prediction'], ['sklearn-tree-4'],
+                                  'lite', 'beyondarena', draws=(0, 1, 2))
+    assert [(unit.task, unit.draw) for unit in units] == [('hepatitis_survival_prediction', 0),
+                                                         ('hepatitis_survival_prediction', 1),
+                                                         ('hepatitis_survival_prediction', 2),
+                                                         ('dementia_prediction', 0)]
+    assert bench.main(['--benchmark', 'beyondarena', '--tasks', 'dementia_prediction', '--null-draws', '1',
+                       '--null-only', '--methods', 'sklearn-tree-4', '--list-units']) == 0
+
+
+def test_evidence_reads_the_same_samples_for_any_model(monkeypatch):
+    monkeypatch.setattr(bench, 'EVIDENCE_MAX_SAMPLES', 50)
+    assert bench._evidence_rows(40, 3, 1) is None
+    rows = bench._evidence_rows(200, 3, 1)
+    assert len(rows) == 50 and np.array_equal(rows, bench._evidence_rows(200, 3, 1))
+    assert not np.array_equal(rows, bench._evidence_rows(200, 3, 2))
+
+
+def test_a_null_draw_needs_its_label_seed(blobs):
+    X, y = blobs
+    with pytest.raises(ValueError, match='seed of its shuffled labels'):
+        bench.run_unit(bench.Unit('anneal', 'sklearn-tree-4', 0, 0, draw=1), X[:100], y[:100], X[100:], y[100:], 3,
+                       'multiclass', None)
+
+
+def test_aggregation_never_reads_null_draws(tmp_path):
+    results, destination = tmp_path / 'results', tmp_path / 'out.json'
+    _fill(results)
+    assert _aggregate(results, destination) == 0
+    first = json.loads(destination.read_text())
+    for path in list(results.glob('*/*.json')):
+        record = json.loads(path.read_text())
+        record.update(null_draw=1, metric_error=0.0)
+        (path.parent / 'null').mkdir(exist_ok=True)
+        (path.parent / 'null' / path.name.replace('.json', '__d1.json')).write_text(json.dumps(record))
+    assert _aggregate(results, destination) == 0
+    second = json.loads(destination.read_text())
+    assert second['summary'] == first['summary']
 
 
 @pytest.mark.skipif(not hasattr(bench.signal, 'SIGALRM'), reason='needs POSIX timers')
@@ -690,6 +789,50 @@ def test_imported_baselines_have_an_exact_rule_form_and_a_report(blobs, name, n_
     model, fit_kwargs = method.build(0, n_classes, y[train], False)
     model.fit(X[train], y[train], **fit_kwargs)
     np.testing.assert_allclose(as_rule_classifier(model).predict_proba(X), model.predict_proba(X), atol=1e-12)
+
+
+def test_hierarchical_shrinkage_tree_is_seeded():
+    method = bench.REGISTRY['imodels-hstree']
+    if not method.available():
+        pytest.skip('imodels is not installed')
+    import importlib.metadata
+    if int(importlib.metadata.version('imodels').split('.')[0]) < 3:
+        pytest.skip('HSTree needs imodels >= 3')
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(300, 2))
+    X = np.hstack([base] * 6)  # every split has five equally good copies
+    y = (base[:, 0] + 0.5 * base[:, 1] > 0).astype(int)
+    features = []
+    for _ in range(4):
+        model, _ = method.build(7, 2, y, False)
+        model.fit(X, y)
+        assert model.estimator_.random_state == 7
+        features.append(model.estimator_.tree_.feature.tolist())
+    assert all(feature == features[0] for feature in features)
+
+
+@pytest.mark.parametrize('name', ['imodels-figs', 'imodels-boosted-rules', 'imodels-rulefit', 'wittgenstein-ripper',
+                                  'imodels-hstree', 'sklearn-tree-8'])
+@pytest.mark.parametrize('n_classes', [2, 3])
+def test_units_are_reproducible_on_tied_splits(name, n_classes, tmp_path):
+    method = bench.REGISTRY[name]
+    if not method.available():
+        pytest.skip(f'{method.requires} is not installed')
+    import importlib.metadata
+    if name == 'imodels-hstree' and int(importlib.metadata.version('imodels').split('.')[0]) < 3:
+        pytest.skip('HSTree needs imodels >= 3')
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(240, 2))
+    X = np.hstack([base] * 4)  # every split has three equally good copies
+    score = base[:, 0] + 0.5 * base[:, 1]
+    y = (score > 0).astype(int) if n_classes == 2 else np.digitize(score, [-0.5, 0.5])
+    stored = []
+    for attempt in range(3):
+        path = tmp_path / f'{attempt}.json.gz'
+        bench.run_unit(bench.Unit('anneal', name, 0, 0), X[:180], y[:180], X[180:], y[180:], n_classes,
+                       'binary' if n_classes == 2 else 'multiclass', None, seed=5, rule_form_path=path)
+        stored.append(gzip.decompress(path.read_bytes()))
+    assert stored[0] == stored[1] == stored[2]
 
 
 def test_rulefit_predicts_with_its_rules_alone():

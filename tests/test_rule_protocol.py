@@ -355,3 +355,172 @@ def test_stability_reports_both_spatial_scores(wine):
     # Small leaves vary between fits, large regions less: weighting by coverage raises the score.
     assert report['spatial']['mean'] < report['spatial_weighted']['mean'] <= 1.0
     json.dumps(report)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Evidence for each rule and the null of shuffled labels
+# ----------------------------------------------------------------------------------------------------------
+
+def _all_permutation_counts(firing, y, label):
+    """The firing-weighted count of ``label`` under every permutation of ``y`` (tiny data only)."""
+    import itertools
+    return np.array([(firing * (y[list(order)] == label)).sum() for order in itertools.permutations(range(len(y)))])
+
+
+def test_evidence_of_crisp_rules_is_the_exact_permutation_test():
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(8, 2)), np.array([0, 0, 0, 1, 1, 1, 1, 0])
+    tree = DecisionTreeClassifier(max_depth=2, random_state=0).fit(X, y)
+    evidence = rp.rule_evidence(tree, X, y)
+    json.dumps(evidence)
+    model = ri.as_rule_classifier(tree)
+    firing, classes = model.firing(X), rp._rule_class_indexes(model)
+    assert evidence['n_rules'] == evidence['n_rules_firing'] == firing.shape[1]
+    for index, row in enumerate(evidence['rules']):
+        counts = _all_permutation_counts(firing[:, index], y, classes[index])
+        observed = (firing[:, index] * (y == classes[index])).sum()
+        assert row['p_method'] == 'exact'
+        assert row['p_value'] == pytest.approx(np.mean(counts >= observed - 1e-12), abs=1e-12)
+        assert row['z'] == pytest.approx((observed - counts.mean()) / counts.std() if counts.std() > 0 else 0.0)
+        assert row['n_covered'] == row['n_effective'] == row['firing_total'] == firing[:, index].sum()
+        assert row['confidence'] == pytest.approx(observed / firing[:, index].sum())
+        assert row['lift'] == pytest.approx(row['confidence'] / np.mean(y == classes[index]))
+
+
+def test_evidence_of_fuzzy_rules_is_a_monte_carlo_permutation_test(wine, partitions):
+    X, y = wine
+    snapped = ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions)
+    rows = np.r_[0:3, 70:73, 140:142]
+    Xs, ys = X[rows], y[rows]
+    evidence = rp.rule_evidence(snapped, Xs, ys, n_permutations=20000, random_state=0)
+    assert evidence == rp.rule_evidence(snapped, Xs, ys, n_permutations=20000, random_state=0)
+    firing, classes = snapped.firing(Xs), rp._rule_class_indexes(snapped)
+    checked = 0
+    for index, row in enumerate(evidence['rules']):
+        if row['p_method'] != 'monte_carlo':
+            continue
+        counts = _all_permutation_counts(firing[:, index], ys, classes[index])
+        observed = (firing[:, index] * (ys == classes[index])).sum()
+        assert row['p_value'] == pytest.approx(np.mean(counts >= observed - 1e-9), abs=0.015)
+        assert row['z'] == pytest.approx((observed - counts.mean()) / counts.std())
+        assert row['p_value'] >= 1 / 20001
+        checked += 1
+    assert checked > 0
+
+
+def test_evidence_is_computed_in_blocks_and_checks_its_arguments(wine, partitions, monkeypatch):
+    X, y = wine
+    snapped = ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions)
+    forest = RandomForestClassifier(n_estimators=5, max_depth=3, random_state=0).fit(X, y)
+    whole = [rp.rule_evidence(model, X, y, random_state=0) for model in (snapped, forest)]
+    monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * 40)  # a few samples per block
+    blocked = [rp.rule_evidence(model, X, y, random_state=0) for model in (snapped, forest)]
+    for first, second in zip(whole, blocked):
+        assert first['n_significant'] == second['n_significant']
+        for a, b in zip(first['rules'], second['rules']):
+            assert a.keys() == b.keys()
+            for key in a:
+                assert a[key] == (pytest.approx(b[key]) if isinstance(a[key], float) else b[key])
+
+    skipped = rp.rule_evidence(snapped, X, y, max_kept_entries=10)
+    assert skipped['monte_carlo_skipped'] and {row['p_method'] for row in skipped['rules']} <= {'none', 'exact'}
+    with pytest.raises(ValueError):
+        rp.rule_evidence(snapped, X, y[:-1])
+    with pytest.raises(ValueError):
+        rp.rule_evidence(snapped, X, y, alpha=1.5)
+
+
+def test_evidence_of_an_additive_model_uses_the_class_of_each_rule(wine):
+    X, y = wine
+    boosting = GradientBoostingClassifier(n_estimators=5, max_depth=2, random_state=0).fit(X, y)
+    model = ri.as_rule_classifier(boosting)
+    evidence = rp.rule_evidence(model, X, y)
+    json.dumps(evidence)
+    assert [row['class'] for row in evidence['rules']] == model.classes_[rp._rule_class_indexes(model)].tolist()
+    assert evidence['max_z'] == pytest.approx(max(row['z'] for row in evidence['rules']))
+    assert 0 <= evidence['coverage_significant'] <= 1
+
+
+def test_calibrated_p_values_follow_the_max_t_formula():
+    assert rp.calibrated_p_values([5.0, 2.0, -1.0], [1.0, 3.0, None, 4.0]) == pytest.approx([1 / 5, 3 / 5, 4 / 5])
+    assert rp.calibrated_p_values([], [1.0]) == []
+    with pytest.raises(ValueError):
+        rp.calibrated_p_values([1.0], [])
+
+
+def test_permuted_labels_keep_the_class_counts():
+    import pandas as pd
+    y = pd.Series(['a', 'b', 'b', 'c', 'c', 'c'], index=[10, 11, 12, 13, 14, 15], name='target')
+    shuffled = rp.permuted_labels(y, 0)
+    assert list(shuffled.index) == list(y.index) and shuffled.name == 'target'
+    assert sorted(shuffled) == sorted(y)
+    assert rp.permuted_labels(y.values, 0).tolist() == shuffled.tolist()
+
+
+def _small_tree(X, y):
+    return DecisionTreeClassifier(max_leaf_nodes=8, min_samples_leaf=5, random_state=0).fit(X, y)
+
+
+def test_label_null_rejects_rules_found_in_noise_and_keeps_real_ones():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 6))
+    noise = rng.integers(0, 2, size=300)
+    report = rp.label_null_report(_small_tree, X, noise, n_draws=19, random_state=0)
+    json.dumps(report)
+    assert report['n_draws'] == 19 and len(report['null_max_z']) == 19
+    # The naive test, run on the data that chose the rules, finds rules in pure noise; the calibrated one does not.
+    assert report['n_naive_significant'] > 0 and report['n_calibrated_significant'] == 0
+    assert all(count > 0 for count in report['null_n_naive_significant'])
+    assert report == rp.label_null_report(_small_tree, X, noise, n_draws=19, random_state=0)
+
+    signal = (X[:, 0] > 0).astype(int)
+    real = rp.label_null_report(_small_tree, X, signal, n_draws=19, random_state=0)
+    assert real['n_calibrated_significant'] > 0
+    assert real['balanced_accuracy_p_value'] == pytest.approx(1 / 20)
+    rows = real['naive']['rules']
+    assert [row['calibrated_p_value'] for row in rows] == rp.calibrated_p_values([row['z'] for row in rows],
+                                                                                    real['null_max_z'])
+
+
+def test_null_calibration_checks_its_refits(wine):
+    X, y = wine
+    with pytest.raises(ValueError):
+        rp.null_calibration(_tree(X, y), X, y, [], [])
+    with pytest.raises(ValueError):
+        rp.null_calibration(_tree(X, y), X, y, [_tree(X, y)], [])
+    with pytest.raises(ValueError):
+        rp.label_null_report(_small_tree, X, y, n_draws=0)
+
+
+def test_evidence_names_are_exported():
+    assert ex_fuzzy.rule_evidence is rp.rule_evidence
+    assert ex_fuzzy.label_null_report is rp.label_null_report
+
+
+def test_one_vs_rest_rules_against_their_class_are_measured_on_the_other_labels(wine):
+    from scipy.stats import hypergeom
+    X, y = wine
+    members = [ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=3, max_depth=2, random_state=0)
+                                     .fit(X, (y == label).astype(int))) for label in range(3)]
+    model = ri.one_vs_rest_classifier(members, np.arange(3))
+    for_class = rp._rule_for_class(model)
+    assert for_class.any() and not for_class.all()  # boosting leaves push both ways
+
+    firing, classes = model.firing(X), rp._rule_class_indexes(model)
+    speaks_for = np.where(for_class[None, :], y[:, None] == classes[None, :], y[:, None] != classes[None, :])
+    totals = firing.sum(axis=0)
+    expected_confidence = np.divide((firing * speaks_for).sum(axis=0), totals, out=np.zeros_like(totals),
+                                    where=totals > 0)
+    report = rp.rule_report(model, X, y)
+    assert [row['for_class'] for row in report['rules']] == for_class.tolist()
+    assert [row['confidence'] for row in report['rules']] == pytest.approx(expected_confidence)
+
+    evidence = rp.rule_evidence(model, X, y)
+    for index, row in enumerate(evidence['rules']):
+        assert row['for_class'] == for_class[index]
+        if row['p_method'] == 'none':
+            continue
+        n_target = int(speaks_for[:, index].sum())
+        observed = int((firing[:, index] * speaks_for[:, index]).sum())
+        assert row['base_rate'] == pytest.approx(n_target / len(y))
+        assert row['p_value'] == pytest.approx(hypergeom.sf(observed - 1, len(y), n_target, int(totals[index])))

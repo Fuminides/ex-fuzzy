@@ -23,6 +23,11 @@ does not change its predictions. A tree ensemble (:func:`import_ensemble`) is ad
 with one weight per class and the class scores are ``bias + sum of the weights of the rules that fire``,
 which is the mixture-of-rules inference of :mod:`ex_fuzzy.rule_mixture` with given, not fitted, weights.
 A snapped ensemble cannot keep those weights; they are refitted by distilling the ensemble's probabilities.
+
+A fuzzy tree (:func:`import_ferl`, :func:`import_deep_ferl`) is additive too, with fuzzy conditions: every node
+it votes with is a rule weighted by its class distribution, and the scores are divided by their sum
+(``link='normalize'``). A path that tests one feature more than once becomes one condition on it, the product
+of those tests (:class:`ex_fuzzy.fuzzy_sets.productFS`).
 """
 from __future__ import annotations
 
@@ -814,6 +819,214 @@ def additive_rule_classifier(weighted_rules: list, intercept, n_features: int, c
     coef = np.array(list(merged.values()), dtype=float).reshape(len(merged), n_classes)[order]
     return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
                                mixture=_given_mixture(coef, intercept, master))
+
+
+#: Sets a rule-form variable holds as they are: they have no domain, so the variable does not clip its inputs.
+_UNCLIPPED_SETS = (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)
+
+
+def _unclipped(fuzzy_set) -> fs.FS:
+    """The set itself, or, for a set with a domain, a product of it alone, which the variable does not clip."""
+    return fuzzy_set if isinstance(fuzzy_set, _UNCLIPPED_SETS) else fs.productFS(fuzzy_set.name, [fuzzy_set])
+
+
+def additive_fuzzy_rule_classifier(weighted_rules: list, n_features: int, classes=None, link: str = 'normalize',
+                                   intercept=None, feature_names: list = None, input_dtype=None,
+                                   rule_format: str = 'auto') -> RuleBasedClassifier:
+    """
+    Builds an exact additive rule model from rules whose conditions are Type-1 fuzzy sets.
+
+    The firing of a rule is the product of its conditions' memberships (product t-norm), each evaluated on
+    the raw feature value: a set with a domain is wrapped in a :class:`ex_fuzzy.fuzzy_sets.productFS` of it
+    alone, so the variable does not clip the inputs to that domain.
+
+    Args:
+        weighted_rules: one ``(conditions, weights)`` per rule: ``conditions`` maps a feature index to a
+            Type-1 fuzzy set (one per feature; combine several tests of a feature with a ``productFS``) and
+            ``weights`` is a vector with one entry per class.
+        n_features: number of input features.
+        classes: label of each class; their indexes by default.
+        link: how the scores become probabilities (see :data:`LINKS`); 'normalize' by default, for
+            non-negative class votes divided by their sum.
+        intercept: bias of each class; zeros by default.
+        feature_names: names of the features.
+        input_dtype: see :class:`RuleBasedClassifier`.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'``.
+
+    Returns:
+        a :class:`RuleBasedClassifier` with additive inference. Rules with the same conditions (the same
+        sets, by their saved text) are merged, their weights added, and a rule without conditions goes into
+        the bias. Each rule is filed under the class of its largest weight.
+
+    Raises:
+        ValueError: for a feature outside ``0..n_features - 1`` or weights of the wrong length.
+    """
+    if not weighted_rules and classes is None and intercept is None:
+        raise ValueError('Give the classes or an intercept for a model without rules.')
+    n_classes = (len(classes) if classes is not None
+                 else len(intercept) if intercept is not None else len(weighted_rules[0][1]))
+    intercept = np.zeros(n_classes) if intercept is None else np.array(intercept, dtype=float)
+    terms = [dict() for _ in range(n_features)]
+    merged = {}
+    for conditions, weights in weighted_rules:
+        weights = np.asarray(weights, dtype=float)
+        if weights.shape != (n_classes,):
+            raise ValueError(f'A rule has weights of shape {weights.shape}; expected {(n_classes,)}.')
+        keyed = {}
+        for feature, fuzzy_set in dict(conditions).items():
+            feature = int(feature)
+            if not 0 <= feature < n_features:
+                raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
+            fuzzy_set = _unclipped(fuzzy_set)
+            # The saved text without the name: two sets that compute the same are one term.
+            key = persistence._exact_set_line(fuzzy_set).split(';', 1)[1]
+            terms[feature].setdefault(key, fuzzy_set)
+            keyed[feature] = key
+        if not keyed:
+            intercept = intercept + weights
+            continue
+        rule_key = tuple(sorted(keyed.items()))
+        merged[rule_key] = merged[rule_key] + weights if rule_key in merged else weights
+    names = list(feature_names) if feature_names is not None else [f'x{ix}' for ix in range(n_features)]
+    if len(names) != n_features:
+        raise ValueError(f'{len(names)} feature names for {n_features} features.')
+    antecedents, codes_of = [], []
+    for name, keyed_sets in zip(names, terms):
+        sets = list(keyed_sets.values())
+        seen = {}
+        for fuzzy_set in sets:
+            # Term names are what rules print: keep them distinct within a variable.
+            count = seen.get(fuzzy_set.name, 0)
+            seen[fuzzy_set.name] = count + 1
+            if count:
+                fuzzy_set.name = f'{fuzzy_set.name} #{count + 1}'
+        antecedents.append(fs.fuzzyVariable(str(name), sets or [fs.intervalFS('any')]))
+        codes_of.append({key: code for code, key in enumerate(keyed_sets)})
+    coded = [({feature: codes_of[feature][key] for feature, key in rule_key}, int(np.argmax(weights)), None)
+             for rule_key, weights in merged.items()]
+    class_names = (list(range(n_classes)) if classes is None
+                   else [value.item() if hasattr(value, 'item') else value for value in np.asarray(classes)])
+    master, order = _master_rule_base(antecedents, coded, n_classes, class_names, ds_mode=1,
+                                      rule_format=rule_format)
+    coef = np.array(list(merged.values()), dtype=float).reshape(len(merged), n_classes)[order]
+    return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
+                               mixture=_given_mixture(coef, intercept, master))
+
+
+def _short(value: float) -> str:
+    return f'{float(value):.4g}'
+
+
+def _ramp_set(center: float, h: float, direction: str) -> fs.rampFS:
+    word = 'below' if direction == 'below' else 'above'
+    return fs.rampFS(f'{word} {_short(center)}', center, h, direction)
+
+
+def _condition(factors: list) -> fs.FS:
+    """One condition from the tests of a feature along a path, in path order."""
+    if len(factors) == 1:
+        return _unclipped(factors[0])
+    return fs.productFS(' and '.join(factor.name for factor in factors), factors)
+
+
+def import_ferl(model, feature_names: list = None) -> RuleBasedClassifier:
+    """
+    The exact rule form of a fitted :class:`ex_fuzzy.ferl.FERL` with ``prediction_mode='soft'``.
+
+    Soft inference is ``P(c|x) = sum_k m_k(x) p_k(c) / sum_k m_k(x)`` over every node but the root, ``m_k``
+    the product of the memberships along the node's path and ``p_k`` its class distribution. Each such node
+    becomes a rule with ``p_k`` as its weights, and the model uses ``link='normalize'``; a sample no rule
+    fires gets the uniform distribution, as in FERL. Learned splits become :class:`ex_fuzzy.fuzzy_sets.rampFS`
+    terms and the tests of one feature along a path one :class:`ex_fuzzy.fuzzy_sets.productFS` condition.
+    Predictions and probabilities are FERL's up to the rounding of the products' order. The rule form takes
+    complete inputs: FERL's ``observed_mask`` has no counterpart.
+
+    Args:
+        model: a fitted FERL.
+        feature_names: names of the features; those of the fit, or of the model's partitions, by default.
+
+    Raises:
+        TypeError: for another prediction mode, whose gates or winner-take-all are not additive.
+    """
+    mode = getattr(model, 'prediction_mode', 'soft')
+    if mode != 'soft':
+        raise TypeError(f"Only FERL's 'soft' prediction is an additive rule model, not {mode!r}.")
+    if not hasattr(model, '_cached_all_nodes'):
+        model._cached_all_nodes = model._extract_all_nodes()
+    partitions = model.fuzzy_partitions_
+    n_classes = len(model.classes_)
+
+    def exact(fuzzy_set):
+        if type(fuzzy_set).__name__ == 'LearnedRampSet':
+            return _ramp_set(fuzzy_set.center, fuzzy_set.h, fuzzy_set.direction)
+        return fuzzy_set
+
+    weighted = []
+    for node in model._cached_all_nodes:
+        if node['path_length'] == 0:
+            continue
+        probabilities = model.node_dict_access[node['name']].get('class_probabilities')
+        if probabilities is None or len(probabilities) != n_classes:
+            # FERL's soft vote skips such nodes too.
+            continue
+        if not np.isclose(np.sum(probabilities), 1.0):
+            # FERL divides by the total firing, the link by the total score: the same only for distributions.
+            raise ValueError(f"Node {node['name']}'s class probabilities add up to {np.sum(probabilities)}, not 1.")
+        tests = {}
+        for feature, term in zip(node['path_features'], node['path_fuzzy_sets']):
+            tests.setdefault(int(feature), []).append(exact(partitions[feature][term]))
+        weighted.append(({feature: _condition(factors) for feature, factors in tests.items()},
+                         np.asarray(probabilities, dtype=float)))
+    if feature_names is None:
+        feature_names = getattr(model, 'feature_names_in_', None)
+    if feature_names is None:
+        feature_names = [variable.name for variable in partitions]
+    return additive_fuzzy_rule_classifier(weighted, len(partitions), classes=model.classes_, link='normalize',
+                                          feature_names=[str(name) for name in feature_names])
+
+
+def import_deep_ferl(model, feature_names: list = None) -> RuleBasedClassifier:
+    """
+    The exact rule form of a fitted :class:`ex_fuzzy.ferl_deep.DeepFERL`.
+
+    Its probabilities are the leaves' class distributions weighted by their routing mass, divided by its
+    sum. Each leaf becomes a rule with its distribution as weights (``link='normalize'``): its conditions are
+    the ramps along its path (:class:`ex_fuzzy.fuzzy_sets.rampFS`), each with the node's bounded-support gate
+    (:class:`ex_fuzzy.fuzzy_sets.supportFS`) when ``bounded_support`` is on, the tests of one feature
+    multiplied into one :class:`ex_fuzzy.fuzzy_sets.productFS`. DeepFERL gives the uniform distribution to a
+    sample whose routing mass is at most ``1e-9``; the rule form only to one whose mass is 0, so the two can
+    differ on samples that reach the leaves with a mass in (0, 1e-9]. Elsewhere they agree up to the rounding
+    of the products' order. The rule form takes complete inputs: ``observed_mask`` has no counterpart.
+
+    Args:
+        model: a fitted DeepFERL.
+        feature_names: names of the features; ``x0, x1, ...`` by default.
+    """
+    from .ferl_deep import EPS
+
+    weighted = []
+
+    def walk(node, tests):
+        if node['leaf']:
+            weighted.append(({feature: _condition(factors) for feature, factors in tests.items()},
+                             np.asarray(node['dist'], dtype=float)))
+            return
+        feature = int(node['f'])
+        gate = None
+        if model.bounded_support:
+            low, high = node['lo'], node['hi']
+            gate = fs.supportFS(f'within [{_short(low)}, {_short(high)}]', low, high,
+                                model.oob_margin * (high - low) + EPS)
+        for direction, child in (('below', node['L']), ('above', node['R'])):
+            factors = [_ramp_set(node['center'], node['h'], direction)] + ([gate] if gate is not None else [])
+            branch = {key: list(value) for key, value in tests.items()}
+            branch.setdefault(feature, []).extend(factors)
+            walk(child, branch)
+
+    walk(model.root_, {})
+    return additive_fuzzy_rule_classifier(weighted, int(model.n_features_in_), classes=model.classes_,
+                                          link='normalize', feature_names=feature_names)
+
 
 
 def _snapped_ensemble(conditions: list, classes: np.ndarray, partitions: list, X, source, mixture_C: float,

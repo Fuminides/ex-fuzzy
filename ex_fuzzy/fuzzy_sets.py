@@ -416,6 +416,200 @@ class intervalFS(FS):
         return 'interval'
 
 
+class rampFS(FS):
+    """
+    Soft threshold ``x is below center`` (or ``above``), with a linear ramp of half-width ``h``.
+
+    The 'below' membership is 1 up to ``center - h``, 0 from ``center + h`` and linear between; 'above' is
+    its complement, ``1 - below``. These are the learned splits of FERL and DeepFERL, kept with their formula
+    so an imported model predicts as its source does (see :mod:`ex_fuzzy.rule_import`). Like an interval set
+    it has no domain, so the variable does not clip its inputs.
+    """
+
+    DIRECTIONS = ('below', 'above')
+
+    def __init__(self, name: str, center: float, h: float, direction: str = 'below') -> None:
+        """
+        Args:
+            name: text of the condition.
+            center: where the membership crosses 0.5.
+            h: half-width of the ramp, positive.
+            direction: 'below' or 'above'.
+
+        Raises:
+            ValueError: for another direction, a center that is not finite or a half-width that is not
+                positive and finite.
+        """
+        if direction not in self.DIRECTIONS:
+            raise ValueError(f"A ramp set's direction is 'below' or 'above', got {direction!r}.")
+        if not np.isfinite(center) or not (np.isfinite(h) and h > 0):
+            raise ValueError(f'A ramp set needs a finite center and a positive half-width, got {center}, {h}.')
+        self.name = name
+        self.center = float(center)
+        self.h = float(h)
+        self.direction = direction
+        self.domain = None
+        self.membership_parameters = [self.center, self.h]
+
+
+    def membership(self, x: np.array) -> np.array:
+        """
+        Computes the membership of a point or vector of elements.
+
+        Args:
+            x: input values in the referencial domain.
+        """
+        if _is_torch_tensor(x):
+            below = ((self.center + self.h - x) / (2.0 * self.h)).clamp(0.0, 1.0)
+            return below if self.direction == 'below' else 1.0 - below
+        values = np.asarray(x, dtype=float)
+        below = np.clip((self.center + self.h - values) / (2.0 * self.h), 0.0, 1.0)
+        res = below if self.direction == 'below' else 1.0 - below
+        return res if res.ndim else float(res)
+
+
+    def __str__(self) -> str:
+        return f'Ramp set: {self.name}, {self.direction} {self.center} (half-width {self.h})'
+
+
+    def shape(self) -> str:
+        """
+        Returns the shape of the fuzzy set.
+
+        Returns:
+            string.
+        """
+        return 'ramp'
+
+
+class supportFS(FS):
+    """
+    ``x is within [low, high]``: 1 inside, falling linearly to 0 at ``low - margin`` and ``high + margin``.
+
+    It is the bounded-support gate of DeepFERL (``bounded_support=True``), which switches a rule off far from
+    the samples it was fitted on; kept with its formula so an imported model predicts as its source does. No
+    domain: the variable does not clip its inputs.
+    """
+
+    def __init__(self, name: str, low: float, high: float, margin: float) -> None:
+        """
+        Args:
+            name: text of the condition.
+            low: lower end of the full-membership interval.
+            high: upper end of it, not below ``low``.
+            margin: width of each linear edge, positive.
+
+        Raises:
+            ValueError: if the bounds are not finite and ordered or the margin is not positive and finite.
+        """
+        if not (np.isfinite(low) and np.isfinite(high) and low <= high):
+            raise ValueError(f'A support set needs finite low <= high, got {low}, {high}.')
+        if not (np.isfinite(margin) and margin > 0):
+            raise ValueError(f'A support set needs a positive margin, got {margin}.')
+        self.name = name
+        self.low = float(low)
+        self.high = float(high)
+        self.margin = float(margin)
+        self.domain = None
+        self.membership_parameters = [self.low, self.high, self.margin]
+
+
+    def membership(self, x: np.array) -> np.array:
+        """
+        Computes the membership of a point or vector of elements.
+
+        Args:
+            x: input values in the referencial domain.
+        """
+        g = self.margin
+        if _is_torch_tensor(x):
+            return ((x - (self.low - g)) / g).clamp(0.0, 1.0) * (((self.high + g) - x) / g).clamp(0.0, 1.0)
+        values = np.asarray(x, dtype=float)
+        res = np.clip((values - (self.low - g)) / g, 0.0, 1.0) * np.clip(((self.high + g) - values) / g, 0.0, 1.0)
+        return res if res.ndim else float(res)
+
+
+    def __str__(self) -> str:
+        return f'Support set: {self.name}, [{self.low}, {self.high}] (margin {self.margin})'
+
+
+    def shape(self) -> str:
+        """
+        Returns the shape of the fuzzy set.
+
+        Returns:
+            string.
+        """
+        return 'support'
+
+
+class productFS(FS):
+    """
+    Several conditions on one variable at once: the membership is the product of the factors' memberships.
+
+    A rule of a fuzzy tree that tests the same feature more than once along its path (FERL, DeepFERL) has a
+    product set as its one condition on that feature, so the rule base keeps one condition per variable and
+    still fires as the tree does (product t-norm). The factors are Type-1 sets: trapezoidal, triangular,
+    gaussian, categorical, interval, ramp or support sets; a product given as a factor contributes its own
+    factors. A product of one factor is that set without its domain. No domain: the variable does not clip
+    its inputs, and the factors are evaluated on the raw values, as the source model evaluates them.
+    """
+
+    def __init__(self, name: str, factors: list) -> None:
+        """
+        Args:
+            name: text of the condition.
+            factors: the Type-1 sets to multiply, in order.
+
+        Raises:
+            ValueError: without factors, or for a factor that is not a Type-1 set.
+        """
+        flat = []
+        for factor in factors:
+            flat.extend(factor.factors if isinstance(factor, productFS) else [factor])
+        if not flat:
+            raise ValueError('A product set needs at least one factor.')
+        for factor in flat:
+            if not isinstance(factor, FS) or isinstance(factor, (IVFS, GT2)):
+                raise ValueError(f'The factors of a product set are Type-1 sets, got {type(factor).__name__}.')
+        self.name = name
+        self.factors = tuple(flat)
+        self.domain = None
+        self.membership_parameters = []
+
+
+    def membership(self, x: np.array) -> np.array:
+        """
+        Computes the membership of a point or vector of elements: the product of the factors' memberships.
+
+        Args:
+            x: input values in the referencial domain.
+        """
+        res = None
+        for factor in self.factors:
+            value = factor.membership(x)
+            if not _is_torch_tensor(value):
+                value = np.asarray(value, dtype=float)
+            res = value if res is None else res * value
+        if _is_torch_tensor(res):
+            return res
+        return res if res.ndim else float(res)
+
+
+    def __str__(self) -> str:
+        return f'Product set: {self.name}, ' + ' x '.join(type(factor).__name__ for factor in self.factors)
+
+
+    def shape(self) -> str:
+        """
+        Returns the shape of the fuzzy set.
+
+        Returns:
+            string.
+        """
+        return 'product'
+
+
 class IVFS(FS):
     """
     Interval-Valued Fuzzy Set (Type-2 Fuzzy Set) class.
