@@ -72,7 +72,10 @@ boxes) gets T charged seconds per split, the time of its fits and of scoring a
 validation part, on one thread. The training fold is split 80/20 once and nothing
 is refit. One-shot learners search at random, the default first, until T has passed
 and at least ``--min-configs`` (26) configurations are done, or ``--max-configs``
-(200), or the hard cap (``--hard-cap``, 4 T); a single fit longer than T is cut. The
+(200), or the hard cap (``--hard-cap``, 4 T); a single fit longer than T is cut. A
+learner that stops itself (EBM, Mine+Search) is told the time left less a reserve of
+5% of T, so that a fit started within T returns within it; the one configuration
+this shortens is fitted again under its own limit for the TabArena column. The
 genetic learner spends T on one search whose incumbents give every shorter budget,
 then tunes the default and 25 random configurations at its stated budget. A result
 holds the whole trajectory (every configuration's time, validation and test scores
@@ -611,12 +614,61 @@ def size_imported(model) -> dict:
 
 # -------------------------------------------------------------------------- methods
 
+def ruleset_probabilities(model, X) -> np.ndarray:
+    """``predict_proba`` of a fitted wittgenstein RIPPER or IREP model: the library's numbers, found faster.
+
+    The library gives a row the mean of the smoothed class frequencies of the rules that cover it (its
+    ``weighted_avg_freqs`` of the rules' ``smoothed_class_freqs_``, each a pair summing to 1), and a row no rule
+    covers the smoothed frequencies of the training rows no rule covered. It finds each row's covering rules by
+    slicing the data once per row and rule: 3.6 s for heloc's 3,487 test rows and 12 rules, against 0.02 s for
+    its ``predict``, and charged to RIPPER when it scores its validation part. Here each rule covers all rows
+    in one vectorised comparison, and the library's own averaging runs once for each distinct set of covering
+    rules, so every number is the library's to the bit (``tests/test_tabarena_benchmark.py``). Like the
+    library's, it leaves ``classes_`` as ``['not <pos_class>', <pos_class>]``.
+    """
+    from wittgenstein import preprocess
+    from wittgenstein.check import _check_is_model_fit
+    from wittgenstein.utils import weighted_avg_freqs
+
+    _check_is_model_fit(model)
+    preprocess._upgrade_bin_transformer_ifdepr(model)
+    X_df = preprocess.preprocess_prediction_data(dict(
+        X=X, class_feat=model.class_feat, pos_class=model.pos_class, bin_transformer_=model.bin_transformer_,
+        user_requested_feature_names=None, selected_features_=model.selected_features_,
+        trainset_features_=model.trainset_features_, verbosity=model.verbosity))
+    model.classes_ = np.array([f'not {model.pos_class}', model.pos_class])
+    rules = model.ruleset_.rules
+    uncovered = weighted_avg_freqs([model.ruleset_.smoothed_uncovered_class_freqs_])
+    probabilities = np.empty((len(X_df), uncovered.shape[0]))
+    if not rules:
+        probabilities[:] = uncovered
+        return probabilities
+    covers = np.ones((len(X_df), len(rules)), dtype=bool)
+    for position, rule in enumerate(rules):
+        for condition in rule.conds:  # a rule covers the rows equal to every condition's value (Cond.covers)
+            covers[:, position] &= (X_df[condition.feature] == condition.val).to_numpy()
+    patterns, inverse = np.unique(covers, axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    for which, pattern in enumerate(patterns):
+        probabilities[inverse == which] = (
+            weighted_avg_freqs([rules[position].smoothed_class_freqs_ for position in np.flatnonzero(pattern)])
+            if pattern.any() else uncovered)
+    return probabilities
+
+
+def _binary_probabilities(model, X) -> np.ndarray:
+    if type(model).__module__.split('.')[0] == 'wittgenstein' and hasattr(model, 'ruleset_'):
+        return ruleset_probabilities(model, X)
+    return np.asarray(model.predict_proba(X), dtype=float)
+
+
 class OneVsRestRules:
     """Binary-only rule learners (RuleFit, RIPPER) on any number of classes.
 
     A binary task fits one model for class 1. A multiclass task fits one model
     per class against the rest, and the class probabilities are the positive
-    probabilities of those models divided by their sum.
+    probabilities of those models divided by their sum. A wittgenstein model's
+    probabilities are its own, computed by :func:`ruleset_probabilities`.
     """
 
     def __init__(self, make_binary: Callable, fit_kwargs: dict | None = None):
@@ -638,8 +690,7 @@ class OneVsRestRules:
         return self
 
     def predict_proba(self, X) -> np.ndarray:
-        positive = np.column_stack([np.asarray(model.predict_proba(X), dtype=float)[:, 1]
-                                    for model in self.models_])
+        positive = np.column_stack([_binary_probabilities(model, X)[:, 1] for model in self.models_])
         if positive.shape[1] == 1:
             return np.column_stack([1.0 - positive[:, 0], positive[:, 0]])
         totals = positive.sum(axis=1, keepdims=True)
@@ -918,17 +969,22 @@ def _logreg_build(config: dict, seed: int, n_classes: int, y_train, time_limit=N
 
 
 class EbmTimeLimit:
-    """Stops EBM's boosting once ``seconds`` have passed since its first call, as AutoGluon's EbmCallback."""
+    """Stops EBM's boosting once ``seconds`` have passed since it was made, right before the fit.
+
+    As AutoGluon's EbmCallback, except that its clock starts with the fit, not at the first boosting step: the
+    binning is inside the limit, so that a fit told the time left (``equal_time.time_limit``) returns in it.
+    ``stopped`` says whether it stopped the boosting.
+    """
 
     def __init__(self, seconds: float):
         self.seconds = seconds
-        self.end = None
+        self.end = time.monotonic() + seconds
+        self.stopped = False
 
     def __call__(self, *args, **kwargs) -> bool:
-        if self.end is None:
-            self.end = time.monotonic() + self.seconds
-            return False
-        return time.monotonic() > self.end
+        if time.monotonic() > self.end:
+            self.stopped = True
+        return self.stopped
 
 
 class _LocalSharedMemory:
@@ -1139,8 +1195,7 @@ def class_probabilities(model, X, n_classes: int, raw: np.ndarray | None = None)
 
 def labels_and_probabilities(model, X, n_classes: int) -> tuple:
     """``predict(X)`` and :func:`class_probabilities` of ``X``. A :class:`OneVsRestRules` predicts the argmax
-    of its ``predict_proba``, so both come from one pass of it: RIPPER's ``predict_proba`` is slow (it
-    finds the covering rule of each row one at a time), and a second pass doubled its test scoring."""
+    of its ``predict_proba``, so both come from one pass of it, not two."""
     if isinstance(model, OneVsRestRules):
         raw = model.predict_proba(X)
         return model.labels(raw), class_probabilities(model, X, n_classes, raw=raw)
@@ -1582,7 +1637,8 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
     The training fold is split 80/20 (``equal_time.inner_split``), following the task's regime as
     ``structure`` (:func:`inner_structure`) gives it: stratified, forward in time, or group-disjoint; the
     result keeps how (``inner_split``). A one-shot learner runs a random search
-    (``equal_time.random_search``); an anytime learner one search that fills ``budget``
+    (``equal_time.random_search``), told the time left if it stops itself (``equal_time.time_limit``); an
+    anytime learner one search that fills ``budget``
     (``equal_time.anytime_entries``) and, with ``tuning``, the tuning phase of ``min_configs``
     configurations. Every entry of the trajectory holds its configuration, its charged times (``finished``
     is when its model was available), its validation score, its test scores and its size.
@@ -1612,9 +1668,10 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
     def configurations(index: int) -> dict:
         return et.configuration(learner.name, index, learner.default, learner.space)
 
-    def fit(config: dict, anytime: bool = False):
-        model, fit_kwargs = learner.build(config, seed, n_classes, y_fit, budget if learner.stops_itself else None,
-                                          anytime)
+    def fit(config: dict, time_limit: float | None = None, anytime: bool = False):
+        if time_limit is None and learner.stops_itself:
+            time_limit = budget  # the anytime search and its tuning phase
+        model, fit_kwargs = learner.build(config, seed, n_classes, y_fit, time_limit, anytime)
         np.random.seed(int(seed) % 2 ** 32)  # as in run_unit: FIGS draws from NumPy's global generator
         model.fit(X_fit, y_fit, **fit_kwargs)
         return model
@@ -1651,11 +1708,20 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
     record = dict(protocol=dict(name='equal-time', budget_seconds=float(budget), hard_cap_seconds=float(hard_cap),
                                 min_configs=int(min_configs), max_configs=int(max_configs),
                                 validation_share=et.VALIDATION_SHARE, budget_fractions=list(et.BUDGET_FRACTIONS),
-                                space_seed=et.SPACE_SEED,
-                                clock='wall seconds of fitting and validation scoring; test scoring, sizing and '
-                                      'reports are not charged'),
+                                space_seed=et.SPACE_SEED, reserve_share=et.RESERVE_SHARE,
+                                min_time_left=et.MIN_TIME_LEFT,
+                                time_limits='a one-shot learner that stops itself is told the time left less the '
+                                            'reserve (reserve_share of T), or its own limit (T less the reserve) '
+                                            'with less than min_time_left seconds left; the configuration the '
+                                            'time left shortened is fitted again under its own limit for the '
+                                            'TabArena column (phase own_limit)',
+                                clock='wall seconds of fitting and validation scoring; loading the learner\'s '
+                                      'libraries, test scoring, sizing and reports are not charged'),
                   learner=learner.describe(), n_fit=int(len(fit_rows)), n_validation=int(len(validation_rows)),
                   inner_split=split_info)
+    # Load the learner's libraries before any clock starts: in a fresh process (--isolate) their import, about a
+    # second for interpret, would be charged to the first fit.
+    learner.build(configurations(0), seed, n_classes, y_fit, budget if learner.stops_itself else None, False)
     if learner.anytime:
         config = configurations(0)
         wall, cpu = time.perf_counter(), time.process_time()
@@ -1683,9 +1749,12 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
     else:
         search = et.random_search('search', configurations, fit, validate, measure, budget=budget,
                                   cut=et.cut_seconds(budget, learner.stops_itself), min_configs=min_configs,
-                                  max_configs=max_configs, hard_cap=hard_cap, on_entry=keep)
+                                  max_configs=max_configs, hard_cap=hard_cap, on_entry=keep,
+                                  time_limits=(lambda start: et.time_limit(budget, start))
+                                  if learner.stops_itself else None)
         entries, models = search.entries, search.models
-        record['search'] = dict(stopped=search.stopped, charged_seconds=search.charged)
+        record['search'] = dict(stopped=search.stopped, charged_seconds=search.charged,
+                                own_limit_seconds=search.own_limit_seconds)
         tuned_phase = 'search'
 
     budgets = {format(value, '.6g'): et.best_within(entries, value) for value in et.budget_grid(budget)}
