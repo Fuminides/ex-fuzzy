@@ -30,7 +30,8 @@ from beyondarena_tasks import (CORE2K_PATH, HF_REPO, HF_REVISION, METADATA_PATH,
 
 RAW = f'https://raw.githubusercontent.com/autogluon/tabarena/{TABARENA_COMMIT}/'
 REGIMES = {'random': 'iid', 'temporal': 'temporal', 'grouped': 'grouped'}
-COLUMNS = ('name', 'tabarena_name', 'path', 'regime', 'problem_type', 'metric', 'target', 'group_on', 'n_rows',
+COLUMNS = ('name', 'tabarena_name', 'path', 'regime', 'problem_type', 'metric', 'target', 'group_on', 'time_on',
+           'group_labels', 'stratify_on', 'n_rows',
            'n_features', 'n_classes', 'n_repeats', 'n_folds', 'core2k', 'max_train_rows', 'n_text_columns',
            'n_datetime_columns', 'table_sha256', 'table_bytes', 'dtypes_oid', 'task_oid', 'splits_oid')
 
@@ -75,10 +76,24 @@ def main() -> int:
         if task['target_column_name'] != first['target_name'] or task['target_column_name'] not in dtypes:
             raise ValueError(f'{tabarena_name}: the target differs between the sources')
         features = [name for name in dtypes if name != task['target_column_name'] and name not in group_on]
+        regime = REGIMES[first['task_type']]
+        text = {key: (str(first[key]) if pd.notna(first[key]) else '') for key in
+                ('time_on', 'group_on', 'group_labels', 'stratify_on')}
+        for key in ('time_on', 'group_on', 'group_labels', 'stratify_on'):
+            if splits[key].astype(str).nunique(dropna=False) != 1:
+                raise ValueError(f'{tabarena_name}: {key} differs between splits')
+        if (regime == 'temporal') != bool(text['time_on']) or (regime == 'grouped') != bool(text['group_on']) \
+                or (regime == 'grouped') != bool(text['group_labels']):
+            raise ValueError(f'{tabarena_name}: the {regime} regime disagrees with time_on / group_on / group_labels')
+        if text['group_on'] and [text['group_on']] != group_on:
+            raise ValueError(f'{tabarena_name}: the metadata groups on {text["group_on"]}, the task file on {group_on}')
+        if text['time_on'] and text['time_on'] not in features:
+            raise ValueError(f'{tabarena_name}: the time column {text["time_on"]} is not a feature')
         rows.append(dict(
             name=first['dataset_name'], tabarena_name=tabarena_name, path=first['data_foundry_uri'],
-            regime=REGIMES[first['task_type']], problem_type=first['problem_type'], metric=first['eval_metric'],
-            target=task['target_column_name'], group_on=json.dumps(group_on), n_rows=int(first['num_instances']),
+            regime=regime, problem_type=first['problem_type'], metric=first['eval_metric'],
+            target=task['target_column_name'], group_on=json.dumps(group_on), time_on=text['time_on'],
+            group_labels=text['group_labels'], stratify_on=text['stratify_on'], n_rows=int(first['num_instances']),
             n_features=len(features), n_classes=int(first['num_classes']), n_repeats=n_repeats, n_folds=n_folds,
             core2k=len(chosen), max_train_rows=int(splits['num_instances_train'].max()),
             n_text_columns=int(first['num_text_cols']) if pd.notna(first['num_text_cols']) else 0,
