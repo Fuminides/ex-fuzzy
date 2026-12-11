@@ -227,6 +227,65 @@ def test_a_learner_that_stops_itself_gets_a_grace_period():
     assert et.cut_seconds(10.0, True) == 10.0 * et.GRACE_FACTOR + et.GRACE_SECONDS
 
 
+def test_a_learner_that_stops_itself_is_told_the_time_left_less_the_reserve():
+    reserve = 600.0 * et.RESERVE_SHARE
+    assert et.time_limit(600.0, 0.0) == (600.0 - reserve, False)  # its own limit: returns within T
+    assert et.time_limit(600.0, 100.0) == (500.0 - reserve, True)
+    assert et.time_limit(600.0, 600.0 - reserve - et.MIN_TIME_LEFT / 2) == (600.0 - reserve, False)
+    assert et.time_limit(600.0, 900.0) == (600.0 - reserve, False)  # past T: for the TabArena column only
+    assert et.time_limit(600.0, math.inf) == (600.0 - reserve, False)
+
+
+def _limited_search(errors, sleeps, short, min_configs):
+    """A search of a learner that stops itself: configuration ``k`` sleeps ``sleeps[k]`` or its time limit if
+    shorter, then validates at ``errors[k]`` (None: the fit raises), or at ``short[k]`` if the limit stopped it.
+    A 0.3 s budget; the default and every fit with under 0.02 s left get their own limit of 1 s."""
+    calls = []
+
+    def time_limits(start):
+        left = 0.3 - start
+        return (left, True) if start > 0 and left >= 0.02 else (1.0, False)
+
+    def fit(config, limit):
+        calls.append((config['k'], limit))
+        time.sleep(min(config['sleep'], limit))
+        if config['error'] is None:
+            raise ValueError('this configuration cannot be fitted')
+        return dict(config, error=config['short'] if limit < config['sleep'] else config['error'])
+
+    search = et.random_search(
+        'search', lambda k: dict(k=k, error=errors[k], sleep=sleeps[k], short=short.get(k)), fit,
+        lambda model: dict(selection_error=model['error']),
+        lambda model: dict(test=dict(metric_value=1 - model['error'])), budget=0.0, cut=None,
+        min_configs=min_configs, max_configs=len(errors), time_limits=time_limits)
+    return search, calls
+
+
+def test_the_fit_the_time_left_shortened_is_fitted_again_under_its_own_limit_for_the_tabarena_column():
+    # Configuration 1 is shortened, and its shortened model is the best one: it is what the run within the
+    # budget returns. The TabArena column reads it fitted under its own limit (0.3) and so chooses 2.
+    search, calls = _limited_search([0.5, 0.3, 0.2, 0.4], [0.05, 0.6, 0.0, 0.0], {1: 0.1}, min_configs=4)
+    entries = search.entries
+    assert [entry['time_left'] for entry in entries] == [False, True, False, False, False]
+    assert [entry['shortened'] for entry in entries] == [False, True, False, False, False]
+    assert [k for k, _ in calls] == [0, 1, 2, 3, 1] and calls[-1][1] == 1.0 and 0.2 < calls[1][1] < 0.26
+    assert entries[1]['time_limit'] == calls[1][1] and entries[1]['fit_seconds'] >= calls[1][1]
+    again = entries[4]
+    assert again['phase'] == et.OWN_LIMIT and again['index'] == 1 and again['own_limit_of'] == 1
+    assert entries[1]['own_limit_at'] == 4 and again['selection_error'] == 0.3 and again['test']
+    assert search.charged == entries[3]['finished'] < again['finished']
+    assert 0.55 < search.own_limit_seconds < 1.5
+    assert et.best_within(entries, math.inf) == 1
+    assert et.best_of_first(entries, 4, 'search') == 2
+    # 2 was never the best overall (the shortened 1 was), but it is the best of the TabArena column's.
+    assert sorted(search.models) == [0, 1, 2, 4]
+
+    # A shortened fit that failed would have under its own limit too: it is not fitted again.
+    search, calls = _limited_search([0.5, None], [0.05, 0.6], {}, min_configs=2)
+    assert len(search.entries) == 2 and search.entries[1]['shortened'] and search.own_limit_seconds == 0.0
+    assert 'own_limit_at' not in search.entries[1] and len(calls) == 2
+
+
 # ---------------------------------------------------------------------------- reading back
 
 def _entries():
@@ -354,10 +413,84 @@ def test_ebm_stops_its_boosting_at_the_limit_without_a_manager_process():
     assert time.perf_counter() - start < 5.0  # a manager process would cost a second here
     assert _ebm.SharedMemoryManager is bench._LocalSharedMemory
     np.testing.assert_allclose(limited.predict_proba(X), unlimited.predict_proba(X))
+    assert not limited.callback.stopped
     stopped, _ = learner.build({}, 0, 2, y, 0.05, False)
     start = time.perf_counter()
     stopped.fit(X, y)
     assert time.perf_counter() - start < 1.0 and stopped.predict_proba(X).shape == (300, 2)
+    assert stopped.callback.stopped
+
+
+def test_ebm_counts_its_limit_from_the_fit_not_from_its_first_boosting_step():
+    callback = bench.EbmTimeLimit(0.05)
+    time.sleep(0.1)  # binning, before the first boosting step
+    assert callback() and callback.stopped
+
+
+def test_a_learner_that_stops_itself_gets_the_time_left_and_its_shortened_configuration_again(
+        split, tmp_path, monkeypatch):
+    pytest.importorskip('interpret')
+    monkeypatch.setattr(et, 'MIN_TIME_LEFT', 0.01)  # time left on a budget of a fraction of a second
+    X_train, y_train, X_test, y_test = split
+    record = bench.run_equal_time_unit(_unit('interpret-ebm'), X_train, y_train, X_test, y_test, 3, 'multiclass',
+                                       ['a', 'b', 'c'], seed=1, budget=0.3, hard_cap=3.0, min_configs=4,
+                                       max_configs=25, output_dir=tmp_path)
+    assert record['protocol']['reserve_share'] == et.RESERVE_SHARE and 'time_limits' in record['protocol']
+    trajectory = record['trajectory']
+    search = [entry for entry in trajectory if entry['phase'] == 'search']
+    assert search[0]['time_limit'] == 0.3 * (1 - et.RESERVE_SHARE) and not search[0]['time_left']
+    for entry in search:
+        assert entry['time_limit'] == et.time_limit(0.3, entry['start'])[0] > 0
+    again = [entry for entry in trajectory if entry['phase'] == et.OWN_LIMIT]
+    shortened = [entry for entry in search if entry['shortened'] and entry['status'] == 'ok' and entry['index'] < 4]
+    assert len(again) == len(shortened) <= 1
+    assert record['search']['own_limit_seconds'] == sum(entry['fit_seconds'] + entry['validation_seconds']
+                                                        for entry in again)
+    tuned = record['selections']['tuned']
+    assert tuned == et.best_of_first(trajectory, 4, 'search') and str(tuned) in record['reports']
+    json.dumps(record)
+
+
+def test_the_tabarena_column_reports_a_configuration_fitted_again_under_its_own_limit(
+        split, tmp_path, monkeypatch):
+    import dataclasses
+    from sklearn.tree import DecisionTreeClassifier
+
+    class SlowTree(DecisionTreeClassifier):  # takes 0.3 s; stopped sooner by its time limit, it is worse
+        def fit(self, X, y, time_limit=None):
+            time.sleep(min(0.3, time_limit))
+            if time_limit < 0.3:
+                self.max_depth = 3  # the deeper, the worse on log-loss here (stump 0.83, depth 2 1.57, 3 1.65)
+            return super().fit(X, y)
+
+    builds = []
+
+    def build(config, seed, n_classes, y_train, time_limit=None, anytime=False):
+        builds.append(time_limit)
+        return SlowTree(max_depth=config['depth'], random_state=seed), dict(time_limit=time_limit)
+
+    # Configuration 0 has depth 2, the others are stumps. With a 0.5 s budget, 1 starts at 0.3 s and is told
+    # 0.175 s: within the budget it is worse than 0, but fitted again under its own limit it is the best stump.
+    fake = dataclasses.replace(bench.EQUAL_TIME_REGISTRY['sklearn-tree'], build=build, default=dict(depth=2),
+                               space=dict(depth=et.Choice((1,))), stops_itself=True)
+    monkeypatch.setitem(bench.EQUAL_TIME_REGISTRY, 'sklearn-tree', fake)
+    monkeypatch.setattr(et, 'MIN_TIME_LEFT', 0.01)
+    X_train, y_train, X_test, y_test = split
+    record = bench.run_equal_time_unit(_unit('sklearn-tree'), X_train, y_train, X_test, y_test, 3, 'multiclass',
+                                       ['a', 'b', 'c'], seed=1, budget=0.5, hard_cap=3.0, min_configs=2,
+                                       max_configs=2, output_dir=tmp_path)
+    trajectory = record['trajectory']
+    assert [entry['phase'] for entry in trajectory] == ['search', 'search', et.OWN_LIMIT]
+    assert [entry['shortened'] for entry in trajectory] == [False, True, False]
+    assert len(builds) == len(trajectory) + 1  # the first, before the clock, only loads the libraries
+    tuned = record['selections']['tuned']
+    assert tuned == 2 and trajectory[2]['own_limit_of'] == 1 and trajectory[1]['own_limit_at'] == 2
+    assert trajectory[2]['selection_error'] < trajectory[1]['selection_error']
+    assert record['selections']['at_budget'] == 0  # the shortened 1 counts within the budget, but is worse
+    assert str(tuned) in record['reports'] and record['reports'][str(tuned)]['report'] is not None
+    assert (tmp_path / 'anneal' / 'rules' / 'sklearn-tree__r0f0__o1.json.gz').exists()
+    assert record['search']['own_limit_seconds'] > 0.3
+    json.dumps(record)
 
 
 def test_a_one_shot_learner_searches_chooses_on_validation_and_reports_the_choice(split, tmp_path):

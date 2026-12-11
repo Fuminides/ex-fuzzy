@@ -209,11 +209,26 @@ generation's end plus every finalization and validation up to it) and tunes 26 c
 keep the whole trajectory, every configuration scored on test off the clock (any of them can be the TabArena
 column of a shorter budget, whose cuts differ), and `best_within` / `best_of_first` / `best_under_size` read any
 budget, the TabArena column or a size cap back from it; the aggregation of the stated protocol refuses these
-results. `labels_and_probabilities` scores a `OneVsRestRules` model with one pass of `predict_proba`
-(wittgenstein's finds each row's covering rule one row at a time, and is most of RIPPER's wall time). EBM runs as
-TabArena's AutoGluon wrapper runs it (one outer bag, boosting stopped at the limit by a callback); interpret
-starts a `SharedMemoryManager` process for that callback, which costs about a second per fit by re-importing the
-main script, so `_ebm_without_manager` gives it a plain shared-memory block instead. The cut is SIGALRM and lands
+results. `labels_and_probabilities` scores a `OneVsRestRules` model with one pass of `predict_proba`, and
+`OneVsRestRules` gets a wittgenstein member's probabilities from `ruleset_probabilities`: the library's own
+numbers (mean smoothed class frequencies of the covering rules, the uncovered frequencies otherwise), bit for
+bit, with one vectorised mask per rule instead of the library's per-row slicing (3.6 s against 0.02 s on heloc's
+test fold, and charged when RIPPER validates). The members stay plain wittgenstein objects, because
+`as_rule_classifier` recognises them by module. One-shot learners that stop themselves (EBM, Mine+Search;
+decided with the user on 2026-12-11) are told the time left less a reserve of 5% of T (`time_limit`), as
+AutoGluon tells a model in TabArena, so that a fit started within T returns within it; with under
+`MIN_TIME_LEFT` left, or past T, a fit gets its own limit, T less the reserve. The cut stays at
+`cut_seconds(T, True)`, whatever the limit. The one configuration per search that the time left shortened
+(`shortened`) is fitted again under its own limit after the search, as phase `own_limit`. `best_of_first` reads
+that fit in its place, and `random_search` also keeps the best-so-far models of the first `min_configs`
+configurations, so the TabArena column's model is always there for its report. With this rule, reading a shorter
+budget back is exact only for the other learners. `EbmTimeLimit` starts its clock when it is made, right
+before the fit, not at the first boosting step as AutoGluon's does, so binning is inside the limit.
+`run_equal_time_unit` builds the learner once before any clock, so the import of its libraries (about 1 s for
+interpret, in every fresh process under `--isolate`) is not charged. EBM runs as TabArena's AutoGluon wrapper
+runs it (one outer bag, boosting stopped at the limit by a callback); interpret starts a `SharedMemoryManager`
+process for that callback, which costs about a second per fit by re-importing the main script, so
+`_ebm_without_manager` gives it a plain shared-memory block instead. The cut is SIGALRM and lands
 between bytecodes: a long native call (saga in `LogisticRegression`) overshoots it, and the overshoot is charged.
 Parallel workers on one machine share the grid with `--claim` (an exclusive claim file per unit; a dead
 process's claim on the same host is taken over), so concurrency stays constant to the end; a budget in seconds

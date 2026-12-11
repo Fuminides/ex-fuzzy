@@ -345,6 +345,42 @@ def test_one_vs_rest_models_are_scored_with_one_pass_of_predict_proba():
     np.testing.assert_allclose(proba, [[0.0, 1.0], [0.5, 0.5]])
 
 
+def test_ripper_probabilities_are_the_librarys_to_the_bit():
+    wittgenstein = pytest.importorskip('wittgenstein')
+    import copy
+    from wittgenstein.base import Rule
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(900, 5))
+    X[:, 4] = rng.integers(0, 3, 900)
+    y = (X[:, 0] + X[:, 1] > 0.2).astype(int) + (X[:, 2] - X[:, 4] > 0.5).astype(int)
+    model = bench.OneVsRestRules(lambda: wittgenstein.RIPPER(random_state=0),
+                                 fit_kwargs=dict(pos_class=1)).fit(X[:600], y[:600])
+    X_test = X[600:]
+
+    def library(binary):
+        return np.asarray(binary.predict_proba(X_test), dtype=float)
+
+    covering = []
+    for binary in model.models_:
+        assert np.array_equal(bench.ruleset_probabilities(binary, X_test), library(binary))
+        covering += [len(rules) for rules in binary.predict(X_test, give_reasons=True)[1]]
+    assert {0, 1, 2} <= set(covering)  # rows covered by no rule, by one and by several
+    positive = np.column_stack([library(binary)[:, 1] for binary in model.models_])
+    assert np.array_equal(model.predict_proba(X_test), positive / positive.sum(axis=1, keepdims=True))
+
+    binary = copy.deepcopy(model.models_[0])
+    universal = Rule()  # no conditions: covers every row, alongside the others
+    universal.smoothed_class_freqs_ = [0.25, 0.75]
+    binary.ruleset_.rules.append(universal)
+    assert np.array_equal(bench.ruleset_probabilities(binary, X_test), library(binary))
+    binary.ruleset_.rules = []  # no rules: every row gets the uncovered frequencies
+    expected = library(binary)
+    library_classes, binary.classes_ = binary.classes_, None
+    assert np.array_equal(bench.ruleset_probabilities(binary, X_test), expected)
+    assert np.array_equal(binary.classes_, library_classes)  # left as the library leaves it
+
+
 # ------------------------------------------------------------------ running the grid
 
 def _synthetic(task, splits='openml', cache_dir=None):

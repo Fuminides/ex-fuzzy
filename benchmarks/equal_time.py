@@ -8,8 +8,8 @@ configurations or any size cap. The harness supplies the learners and the scorin
 The protocol (decided with the user on 2026-12-11):
 
 - **Clock.** A learner is charged for fitting and for scoring the validation part, and for nothing else:
-  test scoring, sizing, reports and file writes are off the clock. Every configuration records its wall
-  and CPU seconds, so contention between parallel runs shows in the results.
+  loading its libraries, test scoring, sizing, reports and file writes are off the clock. Every
+  configuration records its wall and CPU seconds, so contention between parallel runs shows in the results.
 - **No refit.** The training fold is split once, 80/20, seeded by the split and following the task's
   regime as TabArena's holdout does (:func:`inner_split`): stratified on IID tasks, the latest fifth in
   time on temporal ones, group-disjoint on grouped ones. Every configuration is fitted on the 80% and
@@ -24,6 +24,11 @@ The protocol (decided with the user on 2026-12-11):
   TabArena-Lite's recommendation for new methods), after :data:`MAX_CONFIGS` configurations (TabArena's
   200), or when the charged time reaches the hard cap. A single fit longer than ``T`` is cut
   (:class:`Cutoff`) and recorded as such.
+- **One-shot learners that stop themselves** (EBM, Mine+Search; decided with the user on 2026-12-11) are told
+  the time left in the budget less a reserve for validation, as AutoGluon tells a model in TabArena
+  (:func:`time_limit`), so that a fit started within ``T`` returns within it with fewer rounds. They are cut
+  only after :func:`cut_seconds` with grace. The one configuration per search that the time left shortened is
+  fitted again under its own limit for the TabArena column (:func:`random_search`).
 - **Anytime learners** (the genetic search) spend ``T`` on one search with early stopping off. The
   solutions it would have returned at every earlier generation, finalized and timed by the learner
   (``incumbents_``), give every shorter budget exactly (:func:`anytime_entries`). Their TabArena column
@@ -31,11 +36,16 @@ The protocol (decided with the user on 2026-12-11):
 - **Reading back.** :func:`best_within` gives the equal-time column (the best validation score among the
   configurations finished within a budget), :func:`best_of_first` the TabArena column (the best of the
   first n configurations, whatever their time), and :func:`best_under_size` matched complexity inside a
-  budget. Ties go to the configuration that finished first.
+  budget. Ties go to the configuration that finished first. A shorter budget ``T′`` read back from a run at
+  ``T`` is exact, except for one-shot learners that stop themselves. For them the read-back differs from a run
+  at ``T′`` in one fit, the one running at ``T′`` less its reserve: a run at ``T′`` would have shortened it,
+  and the run at ``T`` let it go on. If that fit ended after ``T′``, the read-back lacks the shortened model
+  (pessimistic); if it ended before, the read-back has its full model, where a run at ``T′`` would have
+  had the shortened one.
 
 Every entry of a trajectory is a plain dict, ready for JSON, with at least ``phase`` (``'search'``,
-``'anytime'`` or ``'tuning'``), ``index`` (its order within the phase), ``status`` (``'ok'``, ``'cut'`` or
-``'failed'``), ``finished`` (charged seconds when its model was available) and, when ``ok``,
+``'anytime'``, ``'tuning'`` or :data:`OWN_LIMIT`), ``index`` (its order within the phase), ``status``
+(``'ok'``, ``'cut'`` or ``'failed'``), ``finished`` (charged seconds when its model was available) and, when ``ok``,
 ``selection_error`` (lower is better).
 """
 from __future__ import annotations
@@ -63,11 +73,19 @@ BUDGET_FRACTIONS = (1 / 16, 1 / 8, 1 / 4, 1 / 2, 1)
 SPACE_SEED = 20261211
 #: Stream of the inner split's generator, next to the split's seed.
 INNER_SPLIT_STREAM = 7
-#: A learner that stops itself at its time limit (``time_limit=T``) is cut only after this many times ``T``
-#: plus :data:`GRACE_SECONDS`, in case its last step overruns.
+#: A learner that stops itself at its time limit is cut only after this many times ``T`` plus
+#: :data:`GRACE_SECONDS`, in case its last step overruns.
 GRACE_FACTOR = 1.25
 GRACE_SECONDS = 5.0
+#: A one-shot learner that stops itself keeps this share of ``T`` back from its time limit, for finishing its
+#: model and scoring the validation part (:func:`time_limit`). In the pilot (T = 600 s) the largest overrun of
+#: EBM's own limit, binning and validation included, was 3 s; this is 30 s.
+RESERVE_SHARE = 0.05
+#: With less than this many seconds left in the budget, a fit is not limited to the time left (:func:`time_limit`).
+MIN_TIME_LEFT = 1.0
 PHASES_EQUAL_TIME = ('search', 'anytime')
+#: The phase of a configuration fitted again under its own limit for the TabArena column (:func:`random_search`).
+OWN_LIMIT = 'own_limit'
 
 
 # ----------------------------------------------------------------------------- search spaces
@@ -307,8 +325,27 @@ class Cutoff:
 
 
 def cut_seconds(budget: float, stops_itself: bool) -> float:
-    """When a fit is cut: at the budget, or with some grace for a learner given ``time_limit=budget``."""
+    """When a fit is cut: at the budget, or with some grace for a learner given a time limit (at most the
+    budget), whatever that limit is."""
     return budget * GRACE_FACTOR + GRACE_SECONDS if stops_itself else budget
+
+
+def time_limit(budget: float, start: float) -> tuple[float, bool]:
+    """The time limit of a fit, by a one-shot learner that stops itself, that starts ``start`` charged seconds
+    into a search with budget ``T``; and whether it is the time left.
+
+    A configuration's own limit is ``T`` less the reserve (:data:`RESERVE_SHARE`), so that a fit started at 0
+    returns within ``T``, validation included. A fit that starts later within the budget is told the time left,
+    less the reserve, as AutoGluon tells a model the time left (TabArena's EBM). It then returns within ``T``
+    with fewer rounds, where its own limit would have taken it past ``T``. With less than
+    :data:`MIN_TIME_LEFT` seconds left, the fit gets its own limit: it can no longer count within ``T``,
+    only in the TabArena column.
+    """
+    reserve = budget * RESERVE_SHARE
+    own, left = budget - reserve, budget - start - reserve
+    if MIN_TIME_LEFT <= left < own:
+        return left, True
+    return own, False
 
 
 # ----------------------------------------------------------------------------- searches
@@ -327,35 +364,78 @@ def stop_reason(n_done: int, charged: float, budget: float, min_configs: int, ma
 
 @dataclass
 class Search:
-    """A finished search: its entries, the models that can still be chosen (by position in ``entries``)
-    and why it stopped."""
+    """A finished search: its entries, the models that can still be chosen (by position in ``entries``),
+    why it stopped, its charged seconds, and those of fitting a configuration again under its own limit."""
 
     entries: list
     models: dict
     stopped: str
     charged: float
+    own_limit_seconds: float = 0.0
 
 
-def random_search(phase: str, configurations: Callable[[int], dict], fit: Callable[[dict], object],
+def _attempt(entry: dict, call: Callable[[], object], cut: float | None,
+             validate: Callable[[object], dict]) -> object:
+    """Fit (``call``) under the cutoff and validate, timing both into ``entry``; the model, or None."""
+    wall, cpu = time.perf_counter(), time.process_time()
+    model, fitted = None, None
+    try:
+        with Cutoff(cut):
+            model = call()
+        fitted = time.perf_counter()
+        entry.update(validate(model))
+    except FitCut as error:
+        entry.update(status='cut', error=str(error))
+    except Exception as error:  # a configuration that fails is a result, not the end of the search
+        entry.update(status='failed', error=f'{type(error).__name__}: {error}', traceback=traceback.format_exc())
+    now = time.perf_counter()
+    entry['fit_seconds'] = (fitted if fitted is not None else now) - wall
+    entry['validation_seconds'] = now - fitted if fitted is not None else 0.0
+    entry['cpu_seconds'] = time.process_time() - cpu
+    return model if entry['status'] == 'ok' else None
+
+
+def _measured(entry: dict, model, measure: Callable[[object], dict]) -> None:
+    if entry['status'] == 'ok':
+        try:
+            entry.update(measure(model))
+        except Exception as error:  # no test scores: the model cannot be reported, so it cannot be chosen
+            entry.update(status='failed', error=f'measuring failed: {type(error).__name__}: {error}',
+                         traceback=traceback.format_exc())
+
+
+def random_search(phase: str, configurations: Callable[[int], dict], fit: Callable[..., object],
                   validate: Callable[[object], dict], measure: Callable[[object], dict], *, budget: float,
                   cut: float | None, min_configs: int = MIN_CONFIGS, max_configs: int = MAX_CONFIGS,
-                  hard_cap: float = math.inf, on_entry: Callable[[dict], None] | None = None) -> Search:
+                  hard_cap: float = math.inf, on_entry: Callable[[dict], None] | None = None,
+                  time_limits: Callable[[float], tuple[float, bool]] | None = None) -> Search:
     """Try configurations 0, 1, 2, ... until :func:`stop_reason` says stop.
 
     Args:
         phase: ``'search'`` (a one-shot learner's search, both columns) or ``'tuning'``.
         configurations: ``k -> configuration``.
-        fit: ``configuration -> fitted model``; charged, and cut after ``cut`` seconds.
+        fit: ``configuration -> fitted model``, or ``(configuration, time limit) -> fitted model`` with
+            ``time_limits``; charged, and cut after ``cut`` seconds.
         validate: ``model -> dict`` with ``selection_error`` (lower is better); charged.
         measure: ``model -> dict`` (test scores, size, ...) stored in the entry; not charged.
         budget, min_configs, max_configs, hard_cap: the stop rule, in charged seconds.
         on_entry: called with every entry as soon as it exists (to append it to a file).
+        time_limits: for a learner that stops itself, ``charged seconds -> (time limit, whether it is the time
+            left)`` (:func:`time_limit`). Each entry then keeps its ``time_limit`` and ``time_left``, and
+            ``shortened`` when it ran to a limit that was the time left: that model is what the run within the
+            budget returns, but it is not the configuration under its own limit, which the TabArena column needs.
+            So a shortened configuration among the first ``min_configs`` is fitted again after the search under
+            its own limit (``time_limits(math.inf)``), as an entry of phase :data:`OWN_LIMIT` with
+            ``own_limit_of``, the position of the shortened one, which gets ``own_limit_at`` (in the result;
+            ``on_entry`` saw it before). A shortened fit ends after ``T`` less the reserve, so the next one gets
+            its own limit: there is at most one per search. Its cost is ``own_limit_seconds``, outside the hard cap.
 
     Returns:
-        The :class:`Search`. Its ``models`` are those that were the best on validation when they finished,
-        the only ones :func:`best_within` and :func:`best_of_first` can return.
+        The :class:`Search`. Its ``models`` are those that were the best on validation when they finished, among
+        all configurations or among the first ``min_configs`` that :func:`best_of_first` reads, and the one
+        fitted again: the only ones :func:`best_within` and :func:`best_of_first` can return.
     """
-    entries, models, charged, best = [], {}, 0.0, math.inf
+    entries, models, charged, best, best_first = [], {}, 0.0, math.inf, math.inf
     index = 0
     while True:
         stopped = stop_reason(index, charged, budget, min_configs, max_configs, hard_cap)
@@ -363,38 +443,47 @@ def random_search(phase: str, configurations: Callable[[int], dict], fit: Callab
             break
         config = configurations(index)
         entry = dict(phase=phase, index=index, config=config, start=charged, status='ok', error=None)
-        wall, cpu = time.perf_counter(), time.process_time()
-        model, fitted = None, None
-        try:
-            with Cutoff(cut):
-                model = fit(config)
-            fitted = time.perf_counter()
-            entry.update(validate(model))
-        except FitCut as error:
-            entry.update(status='cut', error=str(error))
-        except Exception as error:  # a configuration that fails is a result, not the end of the search
-            entry.update(status='failed', error=f'{type(error).__name__}: {error}',
-                         traceback=traceback.format_exc())
-        now = time.perf_counter()
-        entry['fit_seconds'] = (fitted if fitted is not None else now) - wall
-        entry['validation_seconds'] = now - fitted if fitted is not None else 0.0
-        entry['cpu_seconds'] = time.process_time() - cpu
+        if time_limits is None:
+            model = _attempt(entry, lambda: fit(config), cut, validate)
+        else:
+            limit, time_left = time_limits(charged)
+            entry.update(time_limit=float(limit), time_left=bool(time_left))
+            model = _attempt(entry, lambda: fit(config, limit), cut, validate)
+            entry['shortened'] = bool(time_left and entry['fit_seconds'] >= limit)
         charged += entry['fit_seconds'] + entry['validation_seconds']
         entry['finished'] = charged
+        _measured(entry, model, measure)
         if entry['status'] == 'ok':
-            try:
-                entry.update(measure(model))
-            except Exception as error:  # no test scores: the model cannot be reported, so it cannot be chosen
-                entry.update(status='failed', error=f'measuring failed: {type(error).__name__}: {error}',
-                             traceback=traceback.format_exc())
-        if entry['status'] == 'ok':
-            if entry['selection_error'] < best:
-                best, models[len(entries)] = entry['selection_error'], model
+            kept = entry['selection_error'] < best
+            best = min(best, entry['selection_error'])
+            if index < min_configs and not entry.get('shortened') and entry['selection_error'] < best_first:
+                best_first, kept = entry['selection_error'], True
+            if kept:
+                models[len(entries)] = model
         entries.append(entry)
         if on_entry is not None:
             on_entry(entry)
         index += 1
-    return Search(entries, models, stopped, charged)
+    own_limit_seconds = 0.0
+    # A shortened fit that was cut or failed would have been under its own limit too: only a model is fitted again.
+    for position in [position for position, entry in enumerate(entries)
+                     if entry.get('shortened') and entry['status'] == 'ok' and entry['index'] < min_configs]:
+        shortened = entries[position]
+        limit = time_limits(math.inf)[0]
+        entry = dict(phase=OWN_LIMIT, index=shortened['index'], config=shortened['config'],
+                     start=charged + own_limit_seconds, status='ok', error=None, time_limit=float(limit),
+                     time_left=False, shortened=False, own_limit_of=position)
+        model = _attempt(entry, lambda: fit(shortened['config'], limit), cut, validate)
+        own_limit_seconds += entry['fit_seconds'] + entry['validation_seconds']
+        entry['finished'] = charged + own_limit_seconds
+        _measured(entry, model, measure)
+        shortened['own_limit_at'] = len(entries)
+        if entry['status'] == 'ok':
+            models[len(entries)] = model
+        entries.append(entry)
+        if on_entry is not None:
+            on_entry(entry)
+    return Search(entries, models, stopped, charged, own_limit_seconds)
 
 
 def anytime_entries(model, config: dict, validate: Callable[[object], dict],
@@ -453,9 +542,11 @@ def best_within(entries: list, budget: float, phases: Iterable[str] = PHASES_EQU
 
 
 def best_of_first(entries: list, n: int, phase: str) -> int | None:
-    """Position of the best of the first ``n`` configurations of a phase, whatever their time."""
-    return _first_best([(position, entry) for position, entry in _usable(entries, (phase,))
-                        if entry['index'] < n])
+    """Position of the best of the first ``n`` configurations of a phase, whatever their time. A configuration
+    that the time left shortened is read from its fit under its own limit (:func:`random_search`), if any."""
+    return _first_best([(position, entry) for position, entry in _usable(entries, (phase, OWN_LIMIT))
+                        if entry['index'] < n and not entry.get('shortened')
+                        and (entry['phase'] == phase or entries[entry['own_limit_of']]['phase'] == phase)])
 
 
 def best_under_size(entries: list, budget: float, cap: float, key: str = 'n_rules',
