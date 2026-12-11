@@ -312,6 +312,39 @@ def test_one_vs_rest_wraps_a_binary_learner():
     assert len(binary.models_) == 1 and binary.predict_proba(X[:2, :2]).shape == (2, 2)
 
 
+def test_one_vs_rest_models_are_scored_with_one_pass_of_predict_proba():
+    calls = []
+
+    class Covering:  # a binary rule model that is slow to give probabilities, like RIPPER
+        def fit(self, X, y, pos_class=1):
+            self.column = int(np.argmax([np.mean(X[y == 1, j]) for j in range(X.shape[1])]))
+            return self
+
+        def predict_proba(self, X):
+            calls.append(len(X))
+            positive = np.where(X[:, self.column] > 0.5, 0.8, 0.3)  # ties and a weak rule: argmax still decides
+            return np.column_stack([1 - positive, positive])
+
+    X = np.eye(3)[[0, 1, 2, 0, 1, 2, 0]] * np.array([[1.0], [1.0], [1.0], [0.4], [1.0], [1.0], [1.0]])
+    y = np.array([0, 1, 2, 0, 1, 2, 0])
+    for labels in (y, (y > 0).astype(int)):
+        model = bench.OneVsRestRules(Covering, fit_kwargs=dict(pos_class=1)).fit(X, labels)
+        n_classes = len(np.unique(labels))
+        calls.clear()
+        predicted, proba = bench.labels_and_probabilities(model, X, n_classes)
+        assert len(calls) == len(model.models_)  # each binary model asked once
+        np.testing.assert_array_equal(predicted, model.predict(X))
+        np.testing.assert_array_equal(proba, bench.class_probabilities(model, X, n_classes))
+
+    class Labels:  # any other model: its own predict, as before
+        def predict(self, X):
+            return np.array([1, -1])
+
+    predicted, proba = bench.labels_and_probabilities(Labels(), np.zeros((2, 1)), 2)
+    np.testing.assert_array_equal(predicted, [1, -1])
+    np.testing.assert_allclose(proba, [[0.0, 1.0], [0.5, 0.5]])
+
+
 # ------------------------------------------------------------------ running the grid
 
 def _synthetic(task, splits='openml', cache_dir=None):

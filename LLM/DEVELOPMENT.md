@@ -206,8 +206,11 @@ search with the default first and configuration k fixed by (learner, k), stoppin
 configurations, at 200, or at the hard cap; single fits cut at T (`Cutoff`, SIGALRM, so `--unit-timeout` is
 refused with it). The genetic learner fills T with one search (`record_incumbents`; an incumbent is charged its
 generation's end plus every finalization and validation up to it) and tunes 26 configurations apart. Results
-keep the whole trajectory, and `best_within` / `best_of_first` / `best_under_size` read any budget, the TabArena
-column or a size cap back from it; the aggregation of the stated protocol refuses these results. EBM runs as
+keep the whole trajectory, every configuration scored on test off the clock (any of them can be the TabArena
+column of a shorter budget, whose cuts differ), and `best_within` / `best_of_first` / `best_under_size` read any
+budget, the TabArena column or a size cap back from it; the aggregation of the stated protocol refuses these
+results. `labels_and_probabilities` scores a `OneVsRestRules` model with one pass of `predict_proba`
+(wittgenstein's finds each row's covering rule one row at a time, and is most of RIPPER's wall time). EBM runs as
 TabArena's AutoGluon wrapper runs it (one outer bag, boosting stopped at the limit by a callback); interpret
 starts a `SharedMemoryManager` process for that callback, which costs about a second per fit by re-importing the
 main script, so `_ebm_without_manager` gives it a plain shared-memory block instead. The cut is SIGALRM and lands
