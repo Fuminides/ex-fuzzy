@@ -641,7 +641,11 @@ class OneVsRestRules:
                          where=totals > 0)
 
     def predict(self, X) -> np.ndarray:
-        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+        return self.labels(self.predict_proba(X))
+
+    def labels(self, proba: np.ndarray) -> np.ndarray:
+        """The labels :meth:`predict` gives for these :meth:`predict_proba` rows."""
+        return self.classes_[np.argmax(proba, axis=1)]
 
     def to_rule_classifier(self):
         """The exact rule form (``ex_fuzzy.rule_import.one_vs_rest_classifier``): the
@@ -1098,16 +1102,17 @@ EQUAL_TIME_METHODS = tuple(EQUAL_TIME_REGISTRY)
 
 # -------------------------------------------------------------------------- metrics
 
-def class_probabilities(model, X, n_classes: int) -> np.ndarray:
-    """``predict_proba`` as ``(n_samples, n_classes)`` rows that add up to 1.
+def class_probabilities(model, X, n_classes: int, raw: np.ndarray | None = None) -> np.ndarray:
+    """``predict_proba`` as ``(n_samples, n_classes)`` rows that add up to 1 (``raw``: the model's
+    ``predict_proba(X)``, when it is already at hand).
 
     Columns are placed by the estimator's ``classes_`` (labels are ``0..k-1``
     here), so a class the training fold lacked gets probability 0. A model
     without ``predict_proba`` gets 0/1 probabilities from its labels, and a row
     without any mass, or with a non-finite value, becomes uniform.
     """
-    if hasattr(model, 'predict_proba'):
-        raw = np.asarray(model.predict_proba(X), dtype=float)
+    if raw is not None or hasattr(model, 'predict_proba'):
+        raw = np.asarray(model.predict_proba(X) if raw is None else raw, dtype=float)
         classes = getattr(model, 'classes_', None)
         columns = np.arange(raw.shape[1]) if classes is None or len(classes) != raw.shape[1] \
             else np.asarray(classes).astype(int)
@@ -1124,6 +1129,16 @@ def class_probabilities(model, X, n_classes: int) -> np.ndarray:
     proba = np.clip(np.where(np.isfinite(proba), proba, 0.0), 0.0, None)
     totals = proba.sum(axis=1, keepdims=True)
     return np.divide(proba, totals, out=np.full_like(proba, 1.0 / n_classes), where=totals > 0)
+
+
+def labels_and_probabilities(model, X, n_classes: int) -> tuple:
+    """``predict(X)`` and :func:`class_probabilities` of ``X``. A :class:`OneVsRestRules` predicts the argmax
+    of its ``predict_proba``, so both come from one pass of it: RIPPER's ``predict_proba`` is slow (it
+    finds the covering rule of each row one at a time), and a second pass doubled its test scoring."""
+    if isinstance(model, OneVsRestRules):
+        raw = model.predict_proba(X)
+        return model.labels(raw), class_probabilities(model, X, n_classes, raw=raw)
+    return np.asarray(model.predict(X)), class_probabilities(model, X, n_classes)
 
 
 def compute_metrics(y_true: np.ndarray, proba: np.ndarray, predicted: np.ndarray, problem_type: str) -> dict:
@@ -1510,8 +1525,7 @@ def run_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.nd
     model.fit(X_train, y_train, **fit_kwargs)
     fit_seconds = time.perf_counter() - start
     start = time.perf_counter()
-    predicted = np.asarray(model.predict(X_test))
-    proba = class_probabilities(model, X_test, n_classes)
+    predicted, proba = labels_and_probabilities(model, X_test, n_classes)
     predict_seconds = time.perf_counter() - start
     record = compute_metrics(y_test, proba, predicted, problem_type)
     record.update(fit_seconds=fit_seconds, predict_seconds=predict_seconds, size=method.size(model))
@@ -1609,8 +1623,7 @@ def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_
 
     def measure(model) -> dict:
         start = time.perf_counter()
-        predicted = np.asarray(model.predict(X_test))
-        proba = class_probabilities(model, X_test, n_classes)
+        predicted, proba = labels_and_probabilities(model, X_test, n_classes)
         test = compute_metrics(y_test, proba, predicted, problem_type)
         predict_seconds = time.perf_counter() - start
         try:
