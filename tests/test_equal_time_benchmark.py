@@ -1,0 +1,339 @@
+"""Tests for the equal-time protocol of the TabArena harness: ``benchmarks/equal_time.py`` and ``--equal-time``.
+
+Nothing here touches the network. The protocol module is checked on fake learners whose validation scores and
+fit times are known; the harness on small synthetic tables.
+"""
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+BENCHMARKS = Path(__file__).resolve().parent.parent / 'benchmarks'
+sys.path.insert(0, str(BENCHMARKS))
+
+import equal_time as et  # noqa: E402
+import benchmark_tabarena as bench  # noqa: E402
+import aggregate_tabarena  # noqa: E402
+
+
+# --------------------------------------------------------------------------- configurations
+
+SPACE = dict(a=et.Int(1, 10), b=et.Real(0.1, 10.0, log=True), c=et.Choice((None, 'x', 3)))
+DEFAULT = dict(a=5, b=1.0, c='x', fixed=7)
+
+
+def test_configuration_zero_is_the_default_and_the_others_depend_on_the_name_and_index_only():
+    assert et.configuration('learner', 0, DEFAULT, SPACE) == DEFAULT
+    draws = [et.configuration('learner', index, DEFAULT, SPACE) for index in range(1, 300)]
+    # The same index gives the same configuration, whatever order the space was written in.
+    reordered = dict(reversed(list(SPACE.items())))
+    assert draws[:20] == [et.configuration('learner', index, DEFAULT, reordered) for index in range(1, 21)]
+    assert all(draw['fixed'] == 7 for draw in draws)
+    assert all(1 <= draw['a'] <= 10 and 0.1 <= draw['b'] <= 10 and draw['c'] in (None, 'x', 3) for draw in draws)
+    assert {draw['a'] for draw in draws} == set(range(1, 11))
+    assert all(type(draw['a']) is int and type(draw['b']) is float for draw in draws)
+    assert draws[:20] != [et.configuration('other', index, DEFAULT, SPACE) for index in range(1, 21)]
+    json.dumps(draws)
+    with pytest.raises(ValueError):
+        et.configuration('learner', -1, DEFAULT, SPACE)
+
+
+def test_log_scaled_settings_reach_both_ends_and_favour_small_values():
+    rng = np.random.default_rng(0)
+    integers = np.array([et.Int(2, 128, log=True).sample(rng) for _ in range(5000)])
+    assert integers.min() == 2 and integers.max() == 128
+    assert 0.4 < np.mean(integers <= 16) < 0.6  # log-uniform: half the draws below the geometric middle
+    reals = np.array([et.Real(0.01, 100.0, log=True).sample(rng) for _ in range(5000)])
+    assert 0.45 < np.mean(reals <= 1.0) < 0.55
+
+
+def test_the_space_is_described_as_plain_data():
+    described = et.describe_space(SPACE)
+    assert described['a'] == dict(kind='int', low=1, high=10, log=False)
+    assert described['c'] == dict(choice=[None, 'x', 3])
+    json.dumps(described)
+
+
+# ----------------------------------------------------------------------------- inner split
+
+def test_the_inner_split_is_stratified_seeded_and_fits_on_a_class_of_one():
+    y = np.array([0] * 50 + [1] * 30 + [2])
+    fit, validation = et.inner_split(y, seed=4)
+    assert np.array_equal(np.sort(np.r_[fit, validation]), np.arange(len(y)))
+    assert np.bincount(y[validation], minlength=3).tolist() == [10, 6, 0]
+    assert 80 in fit  # the only member of class 2
+    again = et.inner_split(y, seed=4)
+    assert np.array_equal(again[0], fit) and np.array_equal(again[1], validation)
+    assert not np.array_equal(et.inner_split(y, seed=5)[1], validation)
+    with pytest.raises(ValueError, match='none for validation'):
+        et.inner_split(np.array([0, 1]), seed=0)
+
+
+# -------------------------------------------------------------------------------- stop rule
+
+def test_a_search_stops_once_past_the_budget_with_enough_configurations_or_at_a_cap():
+    assert et.stop_reason(5, 10.0, 5.0, 26, 200, 20.0) is None  # past the budget, too few configurations
+    assert et.stop_reason(26, 10.0, 5.0, 26, 200, 20.0) == 'budget'
+    assert et.stop_reason(30, 4.0, 5.0, 26, 200, 20.0) is None  # enough configurations, budget not spent
+    assert et.stop_reason(200, 1.0, 5.0, 26, 200, 20.0) == 'max_configs'
+    assert et.stop_reason(5, 20.0, 5.0, 26, 200, 20.0) == 'hard_cap'
+
+
+# --------------------------------------------------------------- random search on fake learners
+
+def _fake_search(errors, sleeps=None, **settings):
+    """A search whose configuration ``k`` sleeps ``sleeps[k]`` while fitting and validates at ``errors[k]``
+    (None: the fit raises). Entries past the lists sleep nothing and validate at 1."""
+    sleeps = sleeps or [0.0] * len(errors)
+    seen = []
+
+    def configurations(index):
+        return dict(k=index, error=errors[index] if index < len(errors) else 1.0,
+                    sleep=sleeps[index] if index < len(sleeps) else 0.0)
+
+    def fit(config):
+        time.sleep(config['sleep'])
+        if config['error'] is None:
+            raise ValueError('this configuration cannot be fitted')
+        return config
+
+    def validate(model):
+        return dict(selection_error=model['error'])
+
+    def measure(model):
+        return dict(test=dict(metric_value=1 - model['error']), size=dict(n_rules=model['k'] + 1))
+
+    settings = dict(dict(budget=0.0, cut=None, min_configs=len(errors), max_configs=len(errors)), **settings)
+    search = et.random_search('search', configurations, fit, validate, measure, on_entry=seen.append, **settings)
+    return search, seen
+
+
+def test_a_search_keeps_only_the_models_that_can_still_be_chosen():
+    search, seen = _fake_search([0.5, 0.4, 0.45, 0.3, 0.3])
+    assert seen == search.entries and [entry['index'] for entry in search.entries] == [0, 1, 2, 3, 4]
+    assert search.stopped == 'max_configs'
+    assert sorted(search.models) == [0, 1, 3]  # the best on validation when they finished
+    assert et.best_within(search.entries, math.inf) == 3  # tied with 4, which finished later
+    finished = [entry['finished'] for entry in search.entries]
+    assert np.all(np.diff(finished) > 0)
+    assert np.allclose(finished, np.cumsum([entry['fit_seconds'] + entry['validation_seconds']
+                                            for entry in search.entries]))
+    assert search.charged == finished[-1]
+
+
+def test_a_search_runs_past_its_budget_until_the_minimum_then_stops():
+    search, _ = _fake_search([0.5] * 4, sleeps=[0.05] * 4, budget=0.01, min_configs=3, max_configs=100)
+    assert search.stopped == 'budget' and len(search.entries) == 3
+    search, _ = _fake_search([0.5] * 50, sleeps=[0.02] * 50, budget=0.1, min_configs=2, max_configs=100)
+    assert search.stopped == 'budget' and 2 <= len(search.entries) < 50
+    assert search.entries[-2]['finished'] < 0.1 <= search.entries[-1]['finished']
+
+
+def test_a_fit_past_the_cutoff_is_cut_and_one_that_fails_is_recorded_and_the_search_goes_on():
+    start = time.perf_counter()
+    search, _ = _fake_search([0.5, 0.2, None, 0.4], sleeps=[0.0, 3.0, 0.0, 0.0], cut=0.2)
+    assert time.perf_counter() - start < 2.0
+    statuses = [entry['status'] for entry in search.entries]
+    assert statuses == ['ok', 'cut', 'failed', 'ok']
+    cut, failed = search.entries[1], search.entries[2]
+    assert 0.15 < cut['fit_seconds'] < 1.5 and cut['finished'] > search.entries[0]['finished']
+    assert 'selection_error' not in cut and 'cannot be fitted' in failed['error']
+    assert et.best_within(search.entries, math.inf) == 3  # a cut or failed configuration is never chosen
+    assert sorted(search.models) == [0, 3]
+
+
+def test_cutoffs_do_not_nest():
+    with et.Cutoff(5.0):
+        with pytest.raises(RuntimeError, match='cannot nest'):
+            with et.Cutoff(1.0):
+                pass
+
+
+def test_a_learner_that_stops_itself_gets_a_grace_period():
+    assert et.cut_seconds(10.0, False) == 10.0
+    assert et.cut_seconds(10.0, True) == 10.0 * et.GRACE_FACTOR + et.GRACE_SECONDS
+
+
+# ---------------------------------------------------------------------------- reading back
+
+def _entries():
+    rows = [('search', 0, 1.0, 0.5, 10), ('search', 1, 2.0, 0.3, 40), ('search', 2, 3.0, 0.3, 5),
+            ('search', 3, 4.0, 0.2, 80)]
+    entries = [dict(phase=phase, index=index, status='ok', finished=finished, selection_error=error,
+                    size=dict(n_rules=rules)) for phase, index, finished, error, rules in rows]
+    entries.append(dict(phase='search', index=4, status='cut', finished=5.0))
+    entries.append(dict(phase='tuning', index=0, status='ok', finished=0.1, selection_error=0.0,
+                        size=dict(n_rules=1)))
+    return entries
+
+
+def test_the_model_within_a_budget_is_the_best_finished_by_then_with_ties_to_the_first():
+    entries = _entries()
+    assert et.best_within(entries, 0.5) is None  # nothing finished: the run falls back
+    assert et.best_within(entries, 1.5) == 0  # only the default
+    assert et.best_within(entries, 3.5) == 1  # 1 and 2 tie; 1 finished first
+    assert et.best_within(entries, 100.0) == 3  # the overall best
+    assert et.best_within(entries, 100.0, phases=('tuning',)) == 5
+
+
+def test_the_tuned_column_and_matched_size_read_the_same_trajectory():
+    entries = _entries()
+    assert et.best_of_first(entries, 3, 'search') == 1
+    assert et.best_of_first(entries, 1, 'tuning') == 5
+    assert et.best_under_size(entries, 100.0, cap=20) == 2
+    assert et.best_under_size(entries, 2.5, cap=20) == 0
+    assert et.best_under_size(entries, 100.0, cap=0) is None
+    assert et.budget_grid(16.0) == [1.0, 2.0, 4.0, 8.0, 16.0]
+
+
+def test_an_anytime_search_charges_every_finalization_and_validation_up_to_each_incumbent():
+    class Model:
+        stopped_by_time_ = True
+        search_log_ = dict(seconds=np.array([0.1, 0.2, 0.3, 0.4, 0.5]))
+
+    first = object()
+    model = Model()
+    model.incumbents_ = [dict(generation=0, seconds=0.1, performance=0.5, finalize_seconds=0.01, model=first),
+                         dict(generation=3, seconds=0.4, performance=0.6, finalize_seconds=0.02, model=None)]
+
+    def validate(candidate):
+        time.sleep(0.01)
+        return dict(selection_error=0.2 if candidate is first else 0.1)
+
+    search = et.anytime_entries(model, dict(pop_size=30), validate, lambda candidate: dict(size=dict(n_rules=3)))
+    a, b = search.entries
+    assert a['phase'] == b['phase'] == 'anytime' and (a['generation'], b['generation']) == (0, 3)
+    assert a['finished'] == pytest.approx(0.1 + 0.01 + a['validation_seconds'])
+    assert b['finished'] == pytest.approx(0.4 + 0.01 + a['validation_seconds'] + 0.02 + b['validation_seconds'])
+    assert search.models == {0: first, 1: model} and search.stopped == 'budget'
+    assert search.charged == pytest.approx(0.5 + b['finished'] - 0.4)
+    assert et.best_within(search.entries, a['finished']) == 0 and et.best_within(search.entries, 10.0) == 1
+
+
+# ------------------------------------------------------------------------------------ harness
+
+@pytest.fixture(scope='module')
+def split():
+    rng = np.random.default_rng(3)
+    n = 240
+    y = np.arange(n) % 3
+    X = np.column_stack([y + rng.normal(scale=0.6, size=n), rng.normal(size=n), (y == 2) + rng.normal(size=n)])
+    train, test = np.arange(n) % 4 != 0, np.arange(n) % 4 == 0
+    return X[train], y[train], X[test], y[test]
+
+
+def _unit(method, task='anneal'):
+    return bench.Unit(task, method, 0, 0)
+
+
+def test_every_learner_builds_its_first_configurations():
+    y = np.array([0, 1, 2] * 10)
+    for learner in bench.EQUAL_TIME_REGISTRY.values():
+        if not learner.available():
+            continue
+        for index in range(4):
+            config = et.configuration(learner.name, index, learner.default, learner.space)
+            model, fit_kwargs = learner.build(config, 0, 3, y, 1.0 if learner.stops_itself else None,
+                                              learner.anytime and index == 0)
+            if isinstance(model, bench.OneVsRestRules):
+                model.make_binary()  # the binary learner is made at fit time
+            assert isinstance(fit_kwargs, dict), learner.name
+            json.dumps(config)
+
+
+def test_a_one_shot_learner_searches_chooses_on_validation_and_reports_the_choice(split, tmp_path):
+    X_train, y_train, X_test, y_test = split
+    unit = _unit('sklearn-tree')
+    record = bench.run_equal_time_unit(unit, X_train, y_train, X_test, y_test, 3, 'multiclass',
+                                       ['a', 'b', 'c'], seed=1, budget=0.3, hard_cap=2.0, min_configs=4,
+                                       max_configs=25, output_dir=tmp_path)
+    trajectory = record['trajectory']
+    assert record['n_fit'] + record['n_validation'] == len(y_train) and record['n_validation'] == 36
+    assert 4 <= len(trajectory) <= 25 and record['search']['stopped'] in ('budget', 'max_configs')
+    assert trajectory[0]['config'] == bench.EQUAL_TIME_REGISTRY['sklearn-tree'].default
+    chosen = record['selections']['at_budget']
+    assert chosen == et.best_within(trajectory, 0.3) and record['used_fallback'] is False
+    assert record['metric_value'] == trajectory[chosen]['test']['metric_value']
+    assert record['selections']['tuned'] == et.best_of_first(trajectory, 4, 'search')
+    assert record['size'] == trajectory[chosen]['size'] and record['selected'] == trajectory[chosen]['config']
+    assert str(chosen) in record['reports'] and record['interpretability']['report'] is not None
+    assert record['interpretability']['rule_form']['reload_agreement'] == 1.0
+    assert (tmp_path / 'anneal' / 'rules' / f'sklearn-tree__r0f0__s{trajectory[chosen]["index"]}.json.gz').exists()
+    lines = unit.trajectory_path(tmp_path).read_text().splitlines()
+    assert [json.loads(line)['index'] for line in lines] == [entry['index'] for entry in trajectory]
+    json.dumps(record)
+
+
+def test_the_genetic_learner_fills_the_budget_with_one_search_and_tunes_apart(split, tmp_path):
+    X_train, y_train, X_test, y_test = split
+    record = bench.run_equal_time_unit(_unit('exfuzzy-ga'), X_train, y_train, X_test, y_test, 3, 'multiclass',
+                                       ['a', 'b', 'c'], seed=1, budget=0.6, hard_cap=3.0, min_configs=2,
+                                       output_dir=tmp_path)
+    phases = [entry['phase'] for entry in record['trajectory']]
+    assert phases.count('tuning') == 2 and set(phases[:phases.index('tuning')]) == {'anytime'}
+    assert record['anytime']['stopped_by_time'] and record['anytime']['generations'] > 1
+    assert record['search']['charged_seconds'] >= 0.6
+    anytime = [entry for entry in record['trajectory'] if entry['phase'] == 'anytime']
+    assert np.all(np.diff([entry['generation'] for entry in anytime]) > 0)
+    assert np.all(np.diff([entry['finished'] for entry in anytime]) > 0)
+    chosen, tuned = record['selections']['at_budget'], record['selections']['tuned']
+    assert record['trajectory'][chosen]['phase'] == 'anytime' and record['trajectory'][tuned]['phase'] == 'tuning'
+    assert record['trajectory'][tuned]['config'] == bench.EQUAL_TIME_REGISTRY['exfuzzy-ga'].default
+    assert record['learner']['anytime'] and record['tuning']['stopped'] == 'max_configs'
+    json.dumps(record)
+
+
+def test_a_budget_nothing_finishes_in_falls_back_to_the_class_frequencies(split):
+    X_train, y_train, X_test, y_test = split
+    record = bench.run_equal_time_unit(_unit('sklearn-tree'), X_train, y_train, X_test, y_test, 3, 'multiclass',
+                                       ['a', 'b', 'c'], seed=1, budget=1e-9, hard_cap=1e-9, min_configs=1)
+    assert record['used_fallback'] and record['selected'] is None and record['size']['n_rules'] is None
+    assert record['log_loss'] == record['fallback']['log_loss']
+    assert record['fallback']['accuracy'] == pytest.approx(np.mean(y_test == np.bincount(y_train).argmax()), abs=0.1)
+
+
+def _synthetic(task, splits='openml', cache_dir=None):
+    rng = np.random.default_rng(task.task_id)
+    n = 120
+    y = np.arange(n) % task.n_classes
+    frame = pd.DataFrame({'signal': y + rng.normal(scale=0.3, size=n), 'noise': rng.normal(size=n)})
+    return bench.TaskData(task, frame, y, [str(label) for label in range(task.n_classes)],
+                          lambda repeat, fold: bench.local_split(y, repeat, fold), splits)
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    monkeypatch.setattr(bench, 'load_task', _synthetic)
+
+
+def test_the_command_line_runs_equal_time_units_into_their_own_results(offline, tmp_path, capsys):
+    assert bench.main(['--tasks', 'diabetes', '--methods', 'sklearn-tree', 'imodels-figs', '--equal-time', '0.2',
+                       '--min-configs', '3', '--max-configs', '10', '--output-dir', str(tmp_path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in lines] == ['[1/2]', '[2/2]'] and all('entries=' in line for line in lines)
+    record = json.loads((tmp_path / 'diabetes' / 'sklearn-tree__r0f0.json').read_text())
+    assert record['budget'] == 'equal-time' and record['status'] == 'ok' and record['threads'] == 1
+    assert record['protocol']['budget_seconds'] == 0.2 and record['protocol']['hard_cap_seconds'] == 0.8
+    assert record['configuration']['space']['max_leaf_nodes']['kind'] == 'int'
+    assert not list(tmp_path.glob('*/.*.trajectory.jsonl'))
+    with pytest.raises(ValueError, match='equal-time protocol'):
+        aggregate_tabarena.read_results(tmp_path)
+
+
+def test_equal_time_options_are_checked(offline, tmp_path, capsys):
+    common = ['--tasks', 'diabetes', '--output-dir', str(tmp_path)]
+    for wrong in (['--equal-time', '1', '--unit-timeout', '5'], ['--hard-cap', '5'],
+                  ['--equal-time', '1', '--smoke'], ['--equal-time', '0'],
+                  ['--equal-time', '1', '--hard-cap', '0.5'], ['--equal-time', '1', '--min-configs', '0'],
+                  ['--equal-time', '1', '--methods', 'sklearn-tree-4']):  # a stated-protocol method
+        with pytest.raises(SystemExit):
+            bench.main(common + wrong)
+    assert bench.main(['--list-methods', '--equal-time', '1']) == 0
+    out = capsys.readouterr().out
+    assert 'exfuzzy-ferl [exfuzzy] FERL' in out and 'sklearn-tree-4' not in out and 'searched:' in out
+    assert bench.EQUAL_TIME_OUTPUTS['tabarena-v0.1'] != bench.DEFAULT_OUTPUTS['tabarena-v0.1']

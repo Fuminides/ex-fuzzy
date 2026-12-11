@@ -1,0 +1,365 @@
+"""The equal-time protocol of the TabArena harness: every learner gets the same wall-clock budget per split.
+
+``benchmark_tabarena.py --equal-time T`` runs it. This module holds the parts that do not depend on the
+harness: search spaces and their sampling, the inner validation split, the two search loops and their
+clock, and the pure functions that read a finished search back at any shorter budget, any number of
+configurations or any size cap. The harness supplies the learners and the scoring.
+
+The protocol (decided with the user on 2026-12-11):
+
+- **Clock.** A learner is charged for fitting and for scoring the validation part, and for nothing else:
+  test scoring, sizing, reports and file writes are off the clock. Every configuration records its wall
+  and CPU seconds, so contention between parallel runs shows in the results.
+- **No refit.** The training fold is split once, 80/20, stratified and seeded by the split
+  (:func:`inner_split`). Every configuration is fitted on the 80% and scored on the 20% with TabArena's
+  metric for the task, and the configuration chosen is reported as it is: what was validated is what is
+  tested and what is read.
+- **One-shot learners search at random** (:func:`random_search`). Configuration 0 is the learner's
+  default; configuration ``k >= 1`` is drawn from its space by a generator seeded with the learner's name
+  and ``k`` only (:func:`configuration`), so every task and split sees the same sequence, like TabArena's
+  fixed set of random configurations. The search stops once its charged time has reached the budget
+  ``T`` *and* at least :data:`MIN_CONFIGS` configurations are done (the default plus 25 random ones,
+  TabArena-Lite's recommendation for new methods), after :data:`MAX_CONFIGS` configurations (TabArena's
+  200), or when the charged time reaches the hard cap. A single fit longer than ``T`` is cut
+  (:class:`Cutoff`) and recorded as such.
+- **Anytime learners** (the genetic search) spend ``T`` on one search with early stopping off. The
+  solutions it would have returned at every earlier generation, finalized and timed by the learner
+  (``incumbents_``), give every shorter budget exactly (:func:`anytime_entries`). Their TabArena column
+  comes from a separate tuning phase: the default and 25 random configurations at their stated budget.
+- **Reading back.** :func:`best_within` gives the equal-time column (the best validation score among the
+  configurations finished within a budget), :func:`best_of_first` the TabArena column (the best of the
+  first n configurations, whatever their time), and :func:`best_under_size` matched complexity inside a
+  budget. Ties go to the configuration that finished first.
+
+Every entry of a trajectory is a plain dict, ready for JSON, with at least ``phase`` (``'search'``,
+``'anytime'`` or ``'tuning'``), ``index`` (its order within the phase), ``status`` (``'ok'``, ``'cut'`` or
+``'failed'``), ``finished`` (charged seconds when its model was available) and, when ``ok``,
+``selection_error`` (lower is better).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import signal
+import threading
+import time
+import traceback
+from typing import Callable, Iterable
+import zlib
+
+import numpy as np
+
+#: The default plus 25 random configurations: TabArena-Lite's recommendation for new methods.
+MIN_CONFIGS = 26
+#: TabArena tunes 200 random configurations; a search that fast stops there.
+MAX_CONFIGS = 200
+#: Share of the training fold held out to choose configurations.
+VALIDATION_SHARE = 0.2
+#: Budgets, as shares of ``T``, at which the chosen model keeps its rule form (for stability by budget).
+BUDGET_FRACTIONS = (1 / 16, 1 / 8, 1 / 4, 1 / 2, 1)
+#: The seed of every search space: configuration ``k`` of a learner is the same on every task and split.
+SPACE_SEED = 20261211
+#: Stream of the inner split's generator, next to the split's seed.
+INNER_SPLIT_STREAM = 7
+#: A learner that stops itself at its time limit (``time_limit=T``) is cut only after this many times ``T``
+#: plus :data:`GRACE_SECONDS`, in case its last step overruns.
+GRACE_FACTOR = 1.25
+GRACE_SECONDS = 5.0
+PHASES_EQUAL_TIME = ('search', 'anytime')
+
+
+# ----------------------------------------------------------------------------- search spaces
+
+@dataclass(frozen=True)
+class Int:
+    """An integer drawn uniformly from ``[low, high]``, or log-uniformly with ``log``."""
+
+    low: int
+    high: int
+    log: bool = False
+
+    def sample(self, rng: np.random.Generator) -> int:
+        if self.log:
+            value = math.floor(math.exp(rng.uniform(math.log(self.low), math.log(self.high + 1))))
+        else:
+            value = int(rng.integers(self.low, self.high + 1))
+        return int(min(max(value, self.low), self.high))
+
+
+@dataclass(frozen=True)
+class Real:
+    """A float drawn uniformly from ``[low, high]``, or log-uniformly with ``log``."""
+
+    low: float
+    high: float
+    log: bool = False
+
+    def sample(self, rng: np.random.Generator) -> float:
+        if self.log:
+            return float(math.exp(rng.uniform(math.log(self.low), math.log(self.high))))
+        return float(rng.uniform(self.low, self.high))
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One of ``options``, each equally likely."""
+
+    options: tuple
+
+    def sample(self, rng: np.random.Generator):
+        value = self.options[int(rng.integers(len(self.options)))]
+        return value.item() if isinstance(value, np.generic) else value
+
+
+def configuration(name: str, index: int, default: dict, space: dict) -> dict:
+    """Configuration ``index`` of learner ``name``: its default for 0, otherwise the default with every
+    setting of ``space`` drawn by a generator that depends on the name and the index only."""
+    if index < 0:
+        raise ValueError(f'A configuration index is >= 0, got {index}.')
+    config = dict(default)
+    if index == 0:
+        return config
+    rng = np.random.default_rng([SPACE_SEED, zlib.crc32(name.encode()), int(index)])
+    for key in sorted(space):  # sorted, so that reordering the space's definition changes no configuration
+        config[key] = space[key].sample(rng)
+    return config
+
+
+def describe_space(space: dict) -> dict:
+    """The space as plain data, for the result files and ``--list-methods``."""
+    out = {}
+    for key, dimension in space.items():
+        if isinstance(dimension, Choice):
+            out[key] = dict(choice=list(dimension.options))
+        else:
+            out[key] = dict(kind=type(dimension).__name__.lower(), low=dimension.low, high=dimension.high,
+                            log=dimension.log)
+    return out
+
+
+# ----------------------------------------------------------------------------- inner split
+
+def inner_split(y: np.ndarray, seed: int, share: float = VALIDATION_SHARE) -> tuple[np.ndarray, np.ndarray]:
+    """The rows of a training fold that fit configurations, and those that score them.
+
+    Stratified: every class gives ``round(share * n_c)`` of its ``n_c`` rows to validation, but always
+    keeps one for fitting, so a class with a single row is fitted on and never validated. Seeded with the
+    split's seed only, so every learner on a split sees the same two parts.
+    """
+    if not 0 < share < 1:
+        raise ValueError(f'The validation share is between 0 and 1, got {share}.')
+    y = np.asarray(y)
+    rng = np.random.default_rng([int(seed), INNER_SPLIT_STREAM])
+    fit, validation = [], []
+    for label in np.unique(y):
+        rows = rng.permutation(np.flatnonzero(y == label))
+        n_validation = min(int(round(share * len(rows))), len(rows) - 1)
+        validation.append(rows[:n_validation])
+        fit.append(rows[n_validation:])
+    fit, validation = np.sort(np.concatenate(fit)), np.sort(np.concatenate(validation))
+    if len(validation) == 0:
+        raise ValueError(f'{len(y)} training rows leave none for validation.')
+    return fit, validation
+
+
+# ----------------------------------------------------------------------------- cutting fits
+
+class FitCut(BaseException):
+    """A fit ran past its cutoff. A ``BaseException``, like ``KeyboardInterrupt``, so that a library's
+    ``except Exception`` cannot swallow it and carry on."""
+
+
+class Cutoff:
+    """Raise :class:`FitCut` in the main thread after ``seconds`` (POSIX only; None disables).
+
+    Python handles the signal between bytecodes, so a fit inside one long C call is cut only when that
+    call returns: the time a cut fit really took is what the trajectory records. Refuses to start while
+    another interval timer runs (the harness's ``--unit-timeout`` is not allowed with ``--equal-time``).
+    """
+
+    def __init__(self, seconds: float | None):
+        self.seconds = seconds
+        self.active = seconds is not None and hasattr(signal, 'SIGALRM') \
+            and threading.current_thread() is threading.main_thread()
+
+    def __enter__(self) -> 'Cutoff':
+        if self.active:
+            if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+                raise RuntimeError('Another interval timer is running: cutoffs cannot nest.')
+
+            def expire(signum, frame):
+                raise FitCut(f'cut after {self.seconds:.1f} s')
+            self.previous = signal.signal(signal.SIGALRM, expire)
+            signal.setitimer(signal.ITIMER_REAL, max(float(self.seconds), 1e-3))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.active:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.previous)
+
+
+def cut_seconds(budget: float, stops_itself: bool) -> float:
+    """When a fit is cut: at the budget, or with some grace for a learner given ``time_limit=budget``."""
+    return budget * GRACE_FACTOR + GRACE_SECONDS if stops_itself else budget
+
+
+# ----------------------------------------------------------------------------- searches
+
+def stop_reason(n_done: int, charged: float, budget: float, min_configs: int, max_configs: int,
+                hard_cap: float) -> str | None:
+    """Why a search stops before its next configuration, or None to go on."""
+    if n_done >= max_configs:
+        return 'max_configs'
+    if charged >= hard_cap:
+        return 'hard_cap'
+    if charged >= budget and n_done >= min_configs:
+        return 'budget'
+    return None
+
+
+@dataclass
+class Search:
+    """A finished search: its entries, the models that can still be chosen (by position in ``entries``)
+    and why it stopped."""
+
+    entries: list
+    models: dict
+    stopped: str
+    charged: float
+
+
+def random_search(phase: str, configurations: Callable[[int], dict], fit: Callable[[dict], object],
+                  validate: Callable[[object], dict], measure: Callable[[object], dict], *, budget: float,
+                  cut: float | None, min_configs: int = MIN_CONFIGS, max_configs: int = MAX_CONFIGS,
+                  hard_cap: float = math.inf, on_entry: Callable[[dict], None] | None = None) -> Search:
+    """Try configurations 0, 1, 2, ... until :func:`stop_reason` says stop.
+
+    Args:
+        phase: ``'search'`` (a one-shot learner's search, both columns) or ``'tuning'``.
+        configurations: ``k -> configuration``.
+        fit: ``configuration -> fitted model``; charged, and cut after ``cut`` seconds.
+        validate: ``model -> dict`` with ``selection_error`` (lower is better); charged.
+        measure: ``model -> dict`` (test scores, size, ...) stored in the entry; not charged.
+        budget, min_configs, max_configs, hard_cap: the stop rule, in charged seconds.
+        on_entry: called with every entry as soon as it exists (to append it to a file).
+
+    Returns:
+        The :class:`Search`. Its ``models`` are those that were the best on validation when they finished,
+        the only ones :func:`best_within` and :func:`best_of_first` can return.
+    """
+    entries, models, charged, best = [], {}, 0.0, math.inf
+    index = 0
+    while True:
+        stopped = stop_reason(index, charged, budget, min_configs, max_configs, hard_cap)
+        if stopped is not None:
+            break
+        config = configurations(index)
+        entry = dict(phase=phase, index=index, config=config, start=charged, status='ok', error=None)
+        wall, cpu = time.perf_counter(), time.process_time()
+        model, fitted = None, None
+        try:
+            with Cutoff(cut):
+                model = fit(config)
+            fitted = time.perf_counter()
+            entry.update(validate(model))
+        except FitCut as error:
+            entry.update(status='cut', error=str(error))
+        except Exception as error:  # a configuration that fails is a result, not the end of the search
+            entry.update(status='failed', error=f'{type(error).__name__}: {error}',
+                         traceback=traceback.format_exc())
+        now = time.perf_counter()
+        entry['fit_seconds'] = (fitted if fitted is not None else now) - wall
+        entry['validation_seconds'] = now - fitted if fitted is not None else 0.0
+        entry['cpu_seconds'] = time.process_time() - cpu
+        charged += entry['fit_seconds'] + entry['validation_seconds']
+        entry['finished'] = charged
+        if entry['status'] == 'ok':
+            try:
+                entry.update(measure(model))
+            except Exception as error:  # no test scores: the model cannot be reported, so it cannot be chosen
+                entry.update(status='failed', error=f'measuring failed: {type(error).__name__}: {error}',
+                             traceback=traceback.format_exc())
+        if entry['status'] == 'ok':
+            if entry['selection_error'] < best:
+                best, models[len(entries)] = entry['selection_error'], model
+        entries.append(entry)
+        if on_entry is not None:
+            on_entry(entry)
+        index += 1
+    return Search(entries, models, stopped, charged)
+
+
+def anytime_entries(model, config: dict, validate: Callable[[object], dict],
+                    measure: Callable[[object], dict]) -> Search:
+    """The entries of one anytime search (a genetic learner fitted with ``record_incumbents=True``).
+
+    Each incumbent is the model a search stopped at its generation would have returned. The learner
+    finalizes them after the search; a run that had to deliver each as soon as it was found would have
+    finalized and validated every earlier one too. So an incumbent counts as finished at the end of its
+    generation (``seconds``, from the start of ``fit``) plus the finalization (``finalize_seconds``) and
+    validation time of itself and of every incumbent before it: conservative, and in the order of the
+    search. The last incumbent is the fitted model itself.
+    """
+    entries, models, extra = [], {}, 0.0
+    for index, incumbent in enumerate(model.incumbents_):
+        candidate = incumbent['model'] if incumbent['model'] is not None else model
+        entry = dict(phase='anytime', index=index, config=config, status='ok', error=None,
+                     generation=int(incumbent['generation']), search_seconds=float(incumbent['seconds']),
+                     finalize_seconds=float(incumbent['finalize_seconds']),
+                     training_performance=float(incumbent['performance']))
+        validated = time.perf_counter()
+        entry.update(validate(candidate))
+        entry['validation_seconds'] = time.perf_counter() - validated
+        extra += entry['finalize_seconds'] + entry['validation_seconds']
+        entry['finished'] = entry['search_seconds'] + extra
+        entry.update(measure(candidate))
+        models[index] = candidate
+        entries.append(entry)
+    # The whole search (to the end of its last generation), with every incumbent's finalization and validation.
+    log = getattr(model, 'search_log_', None)
+    searched = float(log['seconds'][-1]) if log is not None and len(log['seconds']) else 0.0
+    charged = max(searched + extra, max((entry['finished'] for entry in entries), default=0.0))
+    return Search(entries, models, 'budget' if getattr(model, 'stopped_by_time_', False) else 'converged',
+                  charged)
+
+
+# ----------------------------------------------------------------------------- reading back
+
+def _usable(entries: list, phases: Iterable[str]) -> list:
+    phases = tuple(phases)
+    return [(position, entry) for position, entry in enumerate(entries)
+            if entry['phase'] in phases and entry['status'] == 'ok']
+
+
+def _first_best(candidates: list) -> int | None:
+    """The position with the lowest ``selection_error``; ties to the earliest finished, then the first."""
+    if not candidates:
+        return None
+    return min(candidates, key=lambda pair: (pair[1]['selection_error'], pair[1]['finished'], pair[0]))[0]
+
+
+def best_within(entries: list, budget: float, phases: Iterable[str] = PHASES_EQUAL_TIME) -> int | None:
+    """Position of the model an equal-time run with this budget returns, or None if none had finished."""
+    return _first_best([(position, entry) for position, entry in _usable(entries, phases)
+                        if entry['finished'] <= budget])
+
+
+def best_of_first(entries: list, n: int, phase: str) -> int | None:
+    """Position of the best of the first ``n`` configurations of a phase, whatever their time."""
+    return _first_best([(position, entry) for position, entry in _usable(entries, (phase,))
+                        if entry['index'] < n])
+
+
+def best_under_size(entries: list, budget: float, cap: float, key: str = 'n_rules',
+                    phases: Iterable[str] = PHASES_EQUAL_TIME) -> int | None:
+    """Like :func:`best_within`, among models whose size ``key`` is at most ``cap`` (models without a
+    size are left out)."""
+    return _first_best([(position, entry) for position, entry in _usable(entries, phases)
+                        if entry['finished'] <= budget and (entry.get('size') or {}).get(key) is not None
+                        and entry['size'][key] <= cap])
+
+
+def budget_grid(budget: float, fractions: Iterable[float] = BUDGET_FRACTIONS) -> list:
+    """The budgets at which the chosen models keep their rule forms."""
+    return [budget * fraction for fraction in fractions]

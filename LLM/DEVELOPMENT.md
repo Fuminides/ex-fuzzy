@@ -194,6 +194,16 @@ inner tree only when `max_leaf_nodes` is given, so the harness passes the defaul
 `FIGSClassifier` ignores `random_state` on multiclass data, so `run_unit` seeds NumPy's
 global generator before every fit. One-vs-rest rules of additive members that push towards
 "the rest" speak against their class (`for_class` False) and are measured on the other labels.
+`--equal-time T` runs the equal-time protocol (`benchmarks/equal_time.py`, decided with the user on
+2026-12-11) on its own registry (`EQUAL_TIME_REGISTRY`: one learner per family with size searched, no black
+boxes, `exfuzzy-ga-pop100` for the pilot only) into `benchmarks/results/<benchmark>-equal-time/`: T charged
+seconds (fits and validation scoring only) per learner and split, an 80/20 inner split and no refit, a random
+search with the default first and configuration k fixed by (learner, k), stopping once past T with at least 26
+configurations, at 200, or at the hard cap; single fits cut at T (`Cutoff`, SIGALRM, so `--unit-timeout` is
+refused with it). The genetic learner fills T with one search (`record_incumbents`; an incumbent is charged its
+generation's end plus every finalization and validation up to it) and tunes 26 configurations apart. Results
+keep the whole trajectory, and `best_within` / `best_of_first` / `best_under_size` read any budget, the TabArena
+column or a size cap back from it; the aggregation of the stated protocol refuses these results.
 FERL and DeepFERL are sized on their rule forms, like trees: every node FERL's soft mode
 votes with is a rule (its own counter, kept in `size.extra` as `leaves` and `path_tests`,
 counted only leaves) and the tests of one feature along a path are one condition.

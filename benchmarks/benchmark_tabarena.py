@@ -65,6 +65,22 @@ they go to ``<task>/null/`` and are never aggregated as scores. They calibrate
 the rules' training evidence for the search that chose them
 (``ex_fuzzy.rule_protocol.calibrated_p_values``). Shuffling assumes exchangeable
 rows, so tasks whose split is temporal or grouped get none.
+
+Equal-time protocol (``--equal-time T``, see ``equal_time.py``): every learner of
+:data:`EQUAL_TIME_REGISTRY` (one per family, its size a searched setting; no black
+boxes) gets T charged seconds per split, the time of its fits and of scoring a
+validation part, on one thread. The training fold is split 80/20 once and nothing
+is refit. One-shot learners search at random, the default first, until T has passed
+and at least ``--min-configs`` (26) configurations are done, or ``--max-configs``
+(200), or the hard cap (``--hard-cap``, 4 T); a single fit longer than T is cut. The
+genetic learner spends T on one search whose incumbents give every shorter budget,
+then tunes the default and 25 random configurations at its stated budget. A result
+holds the whole trajectory (every configuration's time, validation and test scores
+and size), the model chosen within T at the top level (or the class frequencies when
+nothing finished: ``used_fallback``), the choices at shorter budgets and among the
+first 26 configurations (the TabArena column), and reports and rule forms of those.
+Results go to ``benchmarks/results/<benchmark>-equal-time/``; temporal and grouped
+tasks are skipped until the inner split follows their regime.
 """
 from __future__ import annotations
 
@@ -74,6 +90,7 @@ from datetime import datetime, timezone
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -92,6 +109,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # The checkout this file belongs to is what is measured, whatever ex_fuzzy is installed, as in the tests.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import benchmark_keel as keel  # noqa: E402
+import equal_time as et  # noqa: E402
 import beyondarena_tasks  # noqa: E402
 from beyondarena_tasks import BeyondArenaTask  # noqa: E402
 import tabarena_tasks  # noqa: E402
@@ -106,6 +124,11 @@ OFFICIAL_SPLITS = {'tabarena-v0.1': 'openml', 'beyondarena': 'beyondarena'}
 DEFAULT_OUTPUTS = {'tabarena-v0.1': ROOT / 'benchmarks' / 'results' / 'tabarena',
                    'beyondarena': ROOT / 'benchmarks' / 'results' / 'beyondarena'}
 DEFAULT_OUTPUT = DEFAULT_OUTPUTS[DEFAULT_BENCHMARK]
+#: Results of the equal-time protocol (``--equal-time``) go to their own folders.
+EQUAL_TIME_OUTPUTS = {'tabarena-v0.1': ROOT / 'benchmarks' / 'results' / 'tabarena-equal-time',
+                      'beyondarena': ROOT / 'benchmarks' / 'results' / 'beyondarena-equal-time'}
+#: Default hard cap of an equal-time search, in budgets: it stops there with whatever it has done.
+HARD_CAP_BUDGETS = 4
 ALL_PROTOCOLS = tuple(dict.fromkeys(name for module in BENCHMARKS.values() for name in module.PROTOCOLS))
 
 #: Leaf counts of the size-capped decision trees.
@@ -678,16 +701,21 @@ def _build_figs(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
     return FIGSClassifier(random_state=seed), {}
 
 
-def _build_hstree(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
-    # Before version 3, imodels returns HSTree's shrunk leaf values from predict_proba unnormalized under
-    # scikit-learn >= 1.3 (rows do not sum to 1), which would corrupt the log loss.
+def _hstree_class():
+    """imodels' HSTreeClassifier, refused before version 3: those return HSTree's shrunk leaf values from
+    predict_proba unnormalized under scikit-learn >= 1.3 (rows do not sum to 1), which would corrupt the log
+    loss."""
     version = importlib.metadata.version('imodels')
     if int(version.split('.')[0]) < 3:
         raise RuntimeError(f'HSTreeClassifier needs imodels >= 3 for probabilities; this is imodels {version}.')
     from imodels import HSTreeClassifier
+    return HSTreeClassifier
+
+
+def _build_hstree(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
     # max_leaf_nodes is the library's default (20), given so that HSTree passes random_state on to the tree it
     # wraps: it does only then, and an unseeded tree breaks ties between equal splits at random.
-    return HSTreeClassifier(max_leaf_nodes=HSTREE_LEAVES, random_state=seed), {}
+    return _hstree_class()(max_leaf_nodes=HSTREE_LEAVES, random_state=seed), {}
 
 
 def _build_boosted_rules(seed: int, n_classes: int, y_train, smoke: bool) -> tuple:
@@ -755,6 +783,254 @@ def method_configuration(method: str, smoke: bool = False) -> dict:
     if smoke and method == 'exfuzzy-ga':
         configuration.update(SMOKE_GA_SEARCH)
     return configuration
+
+
+# --------------------------------------------------------------- equal-time learners
+
+@dataclass(frozen=True)
+class SearchedLearner:
+    """A learner of the equal-time protocol (``--equal-time``; the protocol is in ``equal_time.py``).
+
+    Attributes:
+        name, label, family: as for :class:`Method`.
+        build: ``(config, seed, n_classes, y_train, time_limit, anytime) -> (estimator, fit keyword
+            arguments)``. ``time_limit`` is not None only for learners that stop themselves
+            (``stops_itself``); ``anytime`` asks an anytime learner for its single search that fills the budget.
+        size: fitted estimator -> size record (see :data:`SIZE_KEYS`).
+        default: configuration 0, the learner's default.
+        space: the settings drawn for configurations 1, 2, ... (``equal_time.Int``, ``Real``, ``Choice``).
+        source: where the default and the space come from.
+        requires: optional package the learner needs; it is skipped when missing.
+        stops_itself: the learner takes ``time_limit`` and returns a valid model when it runs out.
+        anytime: one search with early stopping off fills the budget, and the solutions it held at every
+            earlier generation give every shorter budget (the genetic learner).
+        tuning: an anytime learner also runs the tuning phase, the default and 25 random configurations at
+            its stated budget, for the TabArena column. One-shot learners get that column from their search.
+    """
+
+    name: str
+    label: str
+    family: str
+    build: Callable
+    size: Callable
+    default: dict
+    space: dict
+    source: str
+    requires: str | None = None
+    stops_itself: bool = False
+    anytime: bool = False
+    tuning: bool = True
+
+    def available(self) -> bool:
+        return self.requires is None or importlib.util.find_spec(self.requires) is not None
+
+    def describe(self) -> dict:
+        return dict(default=dict(self.default), space=et.describe_space(self.space), source=self.source,
+                    stops_itself=self.stops_itself, anytime=self.anytime, tuning=self.tuning)
+
+
+#: Generations of the anytime genetic search: more than any budget allows, so the time limit stops it.
+GA_ANYTIME_GENERATIONS = 10 ** 9
+
+
+def _ga_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+    """The genetic learner of the KEEL benchmark with these settings. Anytime: a search with early stopping
+    off that the time limit ends, keeping every incumbent; otherwise the KEEL search budget (generations,
+    patience) with the configuration's population, cut by the time limit if it gets there."""
+    from ex_fuzzy.evolutionary_fit import BaseFuzzyRulesClassifier
+    import ex_fuzzy.fuzzy_sets as fs
+
+    model = BaseFuzzyRulesClassifier(fuzzy_type=fs.FUZZY_SETS.t1, nRules=int(config['nRules']),
+                                     nAnts=int(config['nAnts']),
+                                     n_linguistic_variables=int(config['n_linguistic_variables']))
+    if anytime:
+        search = dict(n_gen=GA_ANYTIME_GENERATIONS, patience=None, record_incumbents=True)
+    else:
+        search = {key: keel.GA_SEARCH[key] for key in ('n_gen', 'patience', 'min_delta')}
+    return model, dict(search, pop_size=int(config['pop_size']), random_state=seed, time_limit=time_limit)
+
+
+def _frc_build(rule_mode: str) -> Callable:
+    def build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+        from ex_fuzzy.classifiers import FuzzyRulesClassifier
+        return FuzzyRulesClassifier(random_state=seed, rule_mode=rule_mode, **config), dict(time_limit=time_limit)
+    return build
+
+
+def _ferl_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+    from ex_fuzzy.ferl import FERL
+    settings = dict(config)
+    patience = int(settings.pop('patience'))
+    return FERL(random_state=seed, **settings), dict(patience=patience)
+
+
+def _deep_ferl_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                     anytime: bool = False) -> tuple:
+    from ex_fuzzy.ferl_deep import DeepFERL
+    return DeepFERL(random_state=seed, **config), {}
+
+
+def _tree_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+    from sklearn.tree import DecisionTreeClassifier
+    return DecisionTreeClassifier(random_state=seed, **config), {}
+
+
+def _logreg_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                  anytime: bool = False) -> tuple:
+    """Standardized logistic regression; ``penalty`` 'l1' (saga) or 'l2' (lbfgs). scikit-learn 1.8 replaced
+    ``penalty`` by ``l1_ratio``; older versions take ``penalty``."""
+    import inspect
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    l1 = config['penalty'] == 'l1'
+    settings = dict(C=float(config['C']), solver='saga' if l1 else 'lbfgs', max_iter=1000)
+    if inspect.signature(LogisticRegression).parameters['penalty'].default == 'deprecated':
+        settings['l1_ratio'] = 1.0 if l1 else 0.0
+    else:
+        settings['penalty'] = config['penalty']
+    return make_pipeline(StandardScaler(), LogisticRegression(**settings)), {}
+
+
+def _ebm_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+    from interpret.glassbox import ExplainableBoostingClassifier
+    # One outer bag, as TabArena runs it: AutoGluon's wrapper sets outer_bags=1 and n_jobs=1, its own bagging
+    # standing in for interpret's (autogluon tabular/models/ebm/ebm_model.py at fa30f56).
+    return ExplainableBoostingClassifier(random_state=seed, n_jobs=1, outer_bags=1, **config), {}
+
+
+def _rulefit_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                   anytime: bool = False) -> tuple:
+    from imodels import RuleFitClassifier
+    return OneVsRestRules(lambda: RuleFitClassifier(include_linear=False, random_state=seed, **config)), {}
+
+
+def _figs_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
+    from imodels import FIGSClassifier
+    return FIGSClassifier(random_state=seed, **config), {}
+
+
+def _hstree_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                  anytime: bool = False) -> tuple:
+    # max_leaf_nodes is always given, so that HSTree seeds the tree it wraps (see _build_hstree).
+    return _hstree_class()(max_leaf_nodes=int(config['max_leaf_nodes']), reg_param=float(config['reg_param']),
+                           random_state=seed), {}
+
+
+def _boosted_rules_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                         anytime: bool = False) -> tuple:
+    from imodels import BoostedRulesClassifier
+    from sklearn.tree import DecisionTreeClassifier
+    return BoostedRulesClassifier(estimator=DecisionTreeClassifier(max_depth=int(config['max_depth'])),
+                                  n_estimators=int(config['n_estimators']),
+                                  learning_rate=float(config['learning_rate']), random_state=seed), {}
+
+
+def _ripper_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None,
+                  anytime: bool = False) -> tuple:
+    from wittgenstein import RIPPER
+    return OneVsRestRules(lambda: RIPPER(random_state=seed, **config), fit_kwargs=dict(pos_class=1)), {}
+
+
+#: TabArena's EBM search space (``tabarena/models/ebm/hpo.py`` at commit 54351ca of
+#: github.com/autogluon/tabarena), without ``missing``, ``min_cat_samples`` and ``cat_smooth``: the harness's
+#: preprocessing leaves no missing values and passes every column as numeric.
+EBM_SPACE = dict(
+    max_leaves=et.Int(2, 3), smoothing_rounds=et.Int(0, 1000), learning_rate=et.Real(0.0025, 0.2, log=True),
+    interactions=et.Choice((0, '0.5x', '1x', '1.5x', '2x', '2.5x', '3x', '3.5x', '4x', '4.5x', '5x', '6x', '7x',
+                            '8x', '9x', '10x', '15x', '20x', '25x')),
+    interaction_smoothing_rounds=et.Int(0, 200), min_hessian=et.Real(1e-10, 1e-2, log=True),
+    min_samples_leaf=et.Int(2, 20), gain_scale=et.Real(0.5, 5.0, log=True))
+
+
+def _equal_time_registry() -> dict:
+    """The learners of the equal-time protocol: one per family, size a searched setting (decided 2026-12-11).
+    The black boxes are left out: TabArena's published tuned results are the reference."""
+    own = 'Ex-Fuzzy: ranges around the library defaults, chosen for this benchmark'
+    near = 'ranges around the library defaults, chosen for this benchmark'
+    ga = dict(nRules=et.Int(10, 60, log=True), nAnts=et.Int(2, 6), n_linguistic_variables=et.Int(2, 5),
+              pop_size=et.Choice((30, 50, 100)))
+    ga_default = dict(nRules=keel.GA_MODEL['nRules'], nAnts=keel.GA_MODEL['nAnts'], n_linguistic_variables=3)
+    frc = dict(max_features=et.Int(4, 16), nAnts=et.Int(1, 4), n_linguistic_variables=et.Choice(('auto', 2, 3, 4, 5)),
+               min_support=et.Real(0.01, 0.2, log=True), min_confidence=et.Real(0.3, 0.9),
+               candidates_per_class=et.Int(20, 200, log=True), rule_penalty=et.Real(1e-4, 1e-2, log=True))
+    learners = [
+        SearchedLearner('exfuzzy-ga', keel.LABELS['exfuzzy-ga'], 'exfuzzy', _ga_build, size_genetic,
+                        dict(ga_default, pop_size=30), ga,
+                        own + '; default = the library\'s (population 30), the structure of the KEEL benchmark; '
+                        'tuning phase at the KEEL search budget (100 generations, patience 25)',
+                        stops_itself=True, anytime=True),
+        SearchedLearner('exfuzzy-ga-pop100', 'Genetic Search Rules, population 100', 'exfuzzy', _ga_build,
+                        size_genetic, dict(ga_default, pop_size=100), ga,
+                        own + '; pilot only: the anytime search with the KEEL population, against population 30',
+                        stops_itself=True, anytime=True, tuning=False),
+    ]
+    for name, mode in keel.FRC_RULE_MODES.items():
+        learners.append(SearchedLearner(name, keel.LABELS[name], 'exfuzzy', _frc_build(mode), size_association,
+                                        dict(keel.FRC_CONFIG), frc,
+                                        own + '; default = the KEEL benchmark\'s configuration', stops_itself=True))
+    learners += [
+        SearchedLearner('exfuzzy-ferl', 'FERL', 'exfuzzy', _ferl_build, size_ferl,
+                        dict(max_rules=15, max_depth=5, split_mode='fixed', n_partitions=3, min_improvement=0.01,
+                             patience=3),
+                        dict(max_rules=et.Int(5, 150, log=True), max_depth=et.Int(2, 12),
+                             split_mode=et.Choice(('fixed', 'learned')), n_partitions=et.Int(2, 5),
+                             min_improvement=et.Choice((0.0, 0.001, 0.01)), patience=et.Int(1, 16, log=True)),
+                        own + '; spans the compact and medium operating points of the fuzzy_greedy_tree paper '
+                        '(FERL_PRESETS of benchmark_keel.py)'),
+        SearchedLearner('exfuzzy-ferl-deep', keel.LABELS['exfuzzy-ferl-deep'], 'exfuzzy', _deep_ferl_build,
+                        size_deep_ferl, dict(max_depth=12, min_leaf_w=2.0, n_boot=25, criterion='gini'),
+                        dict(max_depth=et.Int(3, 16), min_leaf_w=et.Real(1.0, 32.0, log=True),
+                             n_boot=et.Choice((10, 25, 50)), criterion=et.Choice(('gini', 'cci'))), own),
+        SearchedLearner('sklearn-tree', 'Decision tree', 'interpretable', _tree_build, size_tree_model,
+                        dict(max_leaf_nodes=None, min_samples_leaf=1, criterion='gini'),
+                        dict(max_leaf_nodes=et.Int(2, 128, log=True), min_samples_leaf=et.Int(1, 64, log=True),
+                             criterion=et.Choice(('gini', 'entropy'))),
+                        'scikit-learn; default unbounded; ' + near + ', covering the stated protocol\'s caps '
+                        f'{TREE_SIZES}'),
+        SearchedLearner('sklearn-logreg', keel.LABELS['sklearn-logreg'], 'interpretable', _logreg_build,
+                        size_logreg, dict(C=1.0, penalty='l2'),
+                        dict(C=et.Real(0.1, 1e3, log=True), penalty=et.Choice(('l2', 'l1'))),
+                        "TabArena's linear model space (tabarena/models/lr/hpo.py at 54351ca) without AutoGluon's "
+                        'preprocessing options; standardized as in the stated protocol'),
+        SearchedLearner('interpret-ebm', 'Explainable Boosting Machine', 'interpretable', _ebm_build, size_ebm,
+                        {}, EBM_SPACE, "default = interpret's with one outer bag, as AutoGluon's wrapper runs it "
+                        "in TabArena; space = TabArena's (see EBM_SPACE)",
+                        requires='interpret'),
+        SearchedLearner('imodels-rulefit', 'RuleFit', 'interpretable', _rulefit_build, size_imported,
+                        dict(max_rules=30, tree_size=4, n_estimators=100, memory_par=0.01),
+                        dict(max_rules=et.Int(5, 100, log=True), tree_size=et.Int(2, 8),
+                             n_estimators=et.Choice((50, 100, 200)), memory_par=et.Real(0.001, 0.1, log=True)),
+                        'imodels, rules only (include_linear=False), one model per class; ' + near,
+                        requires='imodels'),
+        SearchedLearner('imodels-figs', 'FIGS', 'interpretable', _figs_build, size_imported,
+                        dict(max_rules=12, max_trees=None, min_impurity_decrease=0.0),
+                        dict(max_rules=et.Int(2, 50, log=True), max_trees=et.Choice((None, 1, 2, 4, 8)),
+                             min_impurity_decrease=et.Choice((0.0, 1e-4, 1e-3, 1e-2))),
+                        'imodels; ' + near, requires='imodels'),
+        SearchedLearner('imodels-hstree', 'Hierarchical shrinkage tree', 'interpretable', _hstree_build,
+                        size_imported, dict(max_leaf_nodes=HSTREE_LEAVES, reg_param=1.0),
+                        dict(max_leaf_nodes=et.Int(2, 64, log=True), reg_param=et.Real(0.1, 100.0, log=True)),
+                        'imodels >= 3; leaves as in the HS paper (2 to 32) and beyond; ' + near,
+                        requires='imodels'),
+        SearchedLearner('imodels-boosted-rules', 'Boosted rules', 'interpretable', _boosted_rules_build,
+                        size_imported, dict(n_estimators=15, learning_rate=1.0, max_depth=1),
+                        dict(n_estimators=et.Int(2, 64, log=True), learning_rate=et.Real(0.05, 1.0, log=True),
+                             max_depth=et.Choice((1, 2, 3))),
+                        'imodels; ' + near, requires='imodels'),
+        SearchedLearner('wittgenstein-ripper', 'RIPPER', 'interpretable', _ripper_build, size_imported,
+                        dict(k=2, prune_size=0.33, dl_allowance=64, n_discretize_bins=10, max_rules=None),
+                        dict(k=et.Int(1, 3), prune_size=et.Real(0.2, 0.5), dl_allowance=et.Choice((32, 64, 128)),
+                             n_discretize_bins=et.Int(5, 20), max_rules=et.Choice((None, 5, 10, 20, 40))),
+                        'wittgenstein, one model per class; ' + near, requires='wittgenstein'),
+    ]
+    return {learner.name: learner for learner in learners}
+
+
+#: The equal-time learners, in table order. ``exfuzzy-ga-pop100`` is for the pilot only.
+EQUAL_TIME_REGISTRY = _equal_time_registry()
+EQUAL_TIME_METHODS = tuple(EQUAL_TIME_REGISTRY)
 
 
 # -------------------------------------------------------------------------- metrics
@@ -855,10 +1131,17 @@ class Unit:
         folder = Path(output_dir) / self.task
         return (folder / 'null' if self.draw else folder) / f'{self.stem}.json'
 
-    def rule_form_path(self, output_dir: Path) -> Path:
+    def rule_form_path(self, output_dir: Path, tag: str | None = None) -> Path:
         """The fitted model's rule form (``ex_fuzzy.rule_import.save_rule_classifier``, gzipped):
-        ``<task>/rules/<method>__<split>[__d<draw>].json.gz``."""
-        return Path(output_dir) / self.task / 'rules' / f'{self.stem}.json.gz'
+        ``<task>/rules/<method>__<split>[__d<draw>].json.gz``. An equal-time unit keeps several, one per
+        chosen entry of its trajectory, told apart by ``tag`` (``__<tag>`` before the extension)."""
+        return Path(output_dir) / self.task / 'rules' / (f'{self.stem}__{tag}.json.gz' if tag else f'{self.stem}.json.gz')
+
+    def trajectory_path(self, output_dir: Path) -> Path:
+        """An equal-time unit's entries, one JSON line each as they finish, beside its result: what is left
+        of a unit whose process died. Removed once the result is written."""
+        path = self.path(output_dir)
+        return path.with_name(f'.{path.stem}.trajectory.jsonl')
 
 
 def enumerate_units(tasks: list, methods: list, protocol: str = 'lite', benchmark: str = DEFAULT_BENCHMARK,
@@ -1129,6 +1412,191 @@ def run_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.nd
     return record
 
 
+def prior_metrics(y_fit: np.ndarray, y_test: np.ndarray, n_classes: int, problem_type: str) -> dict:
+    """Test scores of the class frequencies of the data fitted on: what an equal-time run returns when no
+    configuration finished within its budget (the declared fallback)."""
+    counts = np.bincount(np.asarray(y_fit, dtype=int), minlength=n_classes).astype(float)
+    prior = counts / counts.sum()
+    return compute_metrics(y_test, np.tile(prior, (len(y_test), 1)),
+                           np.full(len(y_test), int(np.argmax(prior))), problem_type)
+
+
+def _thinned(values, limit: int = 5000) -> list:
+    """At most ``limit`` evenly spaced values, the last always kept: the per-generation log of a long search."""
+    values = np.asarray(values)
+    if len(values) > limit:
+        values = values[np.unique(np.r_[np.linspace(0, len(values) - 1, limit - 1).astype(int), len(values) - 1])]
+    return values.tolist()
+
+
+def _store_selected_rule_form(model, size: dict, path: Path, X_check: np.ndarray) -> dict:
+    """Store a chosen model's rule form without the report (the models of the shorter budgets)."""
+    from ex_fuzzy.rule_import import as_rule_classifier
+
+    if size.get('n_rules') is None:
+        return dict(rule_form=None, rule_form_reason=size.get('reason') or 'no rule form')
+    try:
+        rule_model = as_rule_classifier(model)
+    except TypeError as error:
+        return dict(rule_form=None, rule_form_reason=f'no rule form: {error}')
+    info = {}
+    _store_rule_form(info, rule_model, path, X_check[:max(_report_rows(len(X_check), size['n_rules']), 1)])
+    return info
+
+
+def run_equal_time_unit(unit: Unit, X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
+                        y_test: np.ndarray, n_classes: int, problem_type: str, feature_names: list, seed: int,
+                        budget: float, hard_cap: float, min_configs: int = et.MIN_CONFIGS,
+                        max_configs: int = et.MAX_CONFIGS, labels_seed: int = None,
+                        output_dir: Path = None) -> dict:
+    """Run one learner of :data:`EQUAL_TIME_REGISTRY` on one prepared split under the equal-time protocol.
+
+    The training fold is split 80/20 (``equal_time.inner_split``). A one-shot learner runs a random search
+    (``equal_time.random_search``); an anytime learner one search that fills ``budget``
+    (``equal_time.anytime_entries``) and, with ``tuning``, the tuning phase of ``min_configs``
+    configurations. Every entry of the trajectory holds its configuration, its charged times (``finished``
+    is when its model was available), its validation score, its test scores and its size.
+
+    The result has the scores of the model chosen within ``budget`` at the top level, as a stated unit has,
+    or the class frequencies' (``fallback``) when no model finished in time, and:
+
+    - ``selections``: positions in ``trajectory`` of the model chosen within each budget of
+      ``equal_time.budget_grid`` (``budgets``), within the whole budget (``at_budget``) and among the first
+      ``min_configs`` configurations (``tuned``, the TabArena column);
+    - ``reports``: :func:`attach_interpretability_report` of the models at the budget and tuned, measured on
+      the 80% they were fitted on and on the test fold, each storing its rule form;
+    - ``rule_forms``: the stored rule forms of the models of the shorter budgets.
+
+    A null draw (``unit.draw >= 1``) runs the same way on training labels shuffled with ``labels_seed``.
+    """
+    learner = EQUAL_TIME_REGISTRY[unit.method]
+    if unit.draw:
+        if labels_seed is None:
+            raise ValueError('A null draw needs the seed of its shuffled labels.')
+        from ex_fuzzy.rule_protocol import permuted_labels
+        y_train = permuted_labels(y_train, labels_seed)
+    fit_rows, validation_rows = et.inner_split(y_train, seed)
+    X_fit, y_fit = X_train[fit_rows], y_train[fit_rows]
+    X_validation, y_validation = X_train[validation_rows], y_train[validation_rows]
+
+    def configurations(index: int) -> dict:
+        return et.configuration(learner.name, index, learner.default, learner.space)
+
+    def fit(config: dict, anytime: bool = False):
+        model, fit_kwargs = learner.build(config, seed, n_classes, y_fit, budget if learner.stops_itself else None,
+                                          anytime)
+        np.random.seed(int(seed) % 2 ** 32)  # as in run_unit: FIGS draws from NumPy's global generator
+        model.fit(X_fit, y_fit, **fit_kwargs)
+        return model
+
+    def validate(model) -> dict:
+        proba = class_probabilities(model, X_validation, n_classes)
+        scores = compute_metrics(y_validation, proba, np.argmax(proba, axis=1), problem_type)
+        metric = scores['metric'] if scores['metric_error'] is not None else 'log_loss'  # ROC AUC needs both classes
+        error = scores['metric_error'] if scores['metric_error'] is not None else scores['log_loss']
+        return dict(selection_error=float(error) if np.isfinite(error) else math.inf, selection_metric=metric,
+                    validation={key: scores[key] for key in ('metric_error', 'log_loss', 'accuracy', 'roc_auc')})
+
+    def measure(model) -> dict:
+        start = time.perf_counter()
+        predicted = np.asarray(model.predict(X_test))
+        proba = class_probabilities(model, X_test, n_classes)
+        test = compute_metrics(y_test, proba, predicted, problem_type)
+        predict_seconds = time.perf_counter() - start
+        try:
+            size = learner.size(model)
+        except Exception as error:  # the scores stand; the model just has no size to be matched on
+            size = no_rule_form(f'size failed: {type(error).__name__}: {error}')
+        return dict(test=test, predict_seconds=predict_seconds, size=size)
+
+    partial = unit.trajectory_path(output_dir) if output_dir is not None else None
+    if partial is not None:
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_text('')
+
+    def keep(entry: dict) -> None:
+        if partial is not None:
+            with partial.open('a') as handle:
+                handle.write(json.dumps(entry, default=str) + '\n')
+
+    record = dict(protocol=dict(name='equal-time', budget_seconds=float(budget), hard_cap_seconds=float(hard_cap),
+                                min_configs=int(min_configs), max_configs=int(max_configs),
+                                validation_share=et.VALIDATION_SHARE, budget_fractions=list(et.BUDGET_FRACTIONS),
+                                space_seed=et.SPACE_SEED,
+                                clock='wall seconds of fitting and validation scoring; test scoring, sizing and '
+                                      'reports are not charged'),
+                  learner=learner.describe(), n_fit=int(len(fit_rows)), n_validation=int(len(validation_rows)))
+    if learner.anytime:
+        config = configurations(0)
+        wall, cpu = time.perf_counter(), time.process_time()
+        # The learner stops itself at the budget; the cutoff only guards against a generation that never ends.
+        with et.Cutoff(et.cut_seconds(budget, True) + hard_cap):
+            model = fit(config, anytime=True)
+        record['anytime'] = dict(wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu,
+                                 generations=int(model.n_generations_run_),
+                                 stopped_by_time=bool(model.stopped_by_time_),
+                                 search_log={key: _thinned(values) for key, values in model.search_log_.items()})
+        search = et.anytime_entries(model, config, validate, measure)
+        for entry in search.entries:
+            keep(entry)
+        entries, models = list(search.entries), dict(search.models)
+        record['search'] = dict(stopped=search.stopped, charged_seconds=search.charged)
+        if learner.tuning:
+            tuning = et.random_search('tuning', configurations, fit, validate, measure, budget=0.0,
+                                      cut=et.cut_seconds(budget, learner.stops_itself), min_configs=min_configs,
+                                      max_configs=min_configs, hard_cap=hard_cap, on_entry=keep)
+            offset = len(entries)
+            entries += tuning.entries
+            models.update({offset + position: model for position, model in tuning.models.items()})
+            record['tuning'] = dict(stopped=tuning.stopped, charged_seconds=tuning.charged)
+        tuned_phase = 'tuning' if learner.tuning else None
+    else:
+        search = et.random_search('search', configurations, fit, validate, measure, budget=budget,
+                                  cut=et.cut_seconds(budget, learner.stops_itself), min_configs=min_configs,
+                                  max_configs=max_configs, hard_cap=hard_cap, on_entry=keep)
+        entries, models = search.entries, search.models
+        record['search'] = dict(stopped=search.stopped, charged_seconds=search.charged)
+        tuned_phase = 'search'
+
+    budgets = {format(value, '.6g'): et.best_within(entries, value) for value in et.budget_grid(budget)}
+    chosen = et.best_within(entries, budget)
+    tuned = et.best_of_first(entries, min_configs, tuned_phase) if tuned_phase else None
+    record.update(trajectory=entries, selections=dict(budgets=budgets, at_budget=chosen, tuned=tuned),
+                  fallback=prior_metrics(y_fit, y_test, n_classes, problem_type))
+    record['n_entries'] = {status: sum(entry['status'] == status for entry in entries)
+                           for status in ('ok', 'cut', 'failed')}
+    if chosen is not None:
+        record.update(entries[chosen]['test'], size=entries[chosen]['size'], selected=entries[chosen]['config'],
+                      used_fallback=False)
+    else:
+        record.update(record['fallback'], size=no_rule_form('no configuration finished within the budget'),
+                      selected=None, used_fallback=True)
+
+    def tag(position: int) -> str:
+        return f"{entries[position]['phase'][0]}{entries[position]['index']}"
+
+    reports, rule_forms = {}, {}
+    for position in sorted({position for position in (chosen, tuned) if position is not None}):
+        holder = dict(size=entries[position]['size'])
+        attach_interpretability_report(holder, models[position], X_fit, y_fit, feature_names, seed=seed,
+                                       X_test=X_test, y_test=y_test,
+                                       rule_form_path=None if output_dir is None else
+                                       unit.rule_form_path(output_dir, tag(position)))
+        reports[str(position)] = holder['interpretability']
+    for position in sorted({position for position in budgets.values() if position is not None} - {chosen, tuned}):
+        rule_forms[str(position)] = (dict(rule_form=None, rule_form_reason='no output folder') if output_dir is None
+                                     else _store_selected_rule_form(models[position], entries[position]['size'],
+                                                                    unit.rule_form_path(output_dir, tag(position)),
+                                                                    X_fit))
+    record.update(reports=reports, rule_forms=rule_forms,
+                  interpretability=reports.get(str(chosen)) if chosen is not None else None,
+                  # Every fit of the unit: the anytime search (incumbents finalized) and each configuration.
+                  fit_seconds=float(record.get('anytime', {}).get('wall_seconds', 0.0)
+                                    + sum(entry.get('fit_seconds', 0.0) for entry in entries)),
+                  predict_seconds=entries[chosen]['predict_seconds'] if chosen is not None else None)
+    return record
+
+
 def environment() -> dict:
     packages = {}
     for name in ('numpy', 'scikit-learn', 'pandas', 'pymoo', 'ex_fuzzy', 'openml', 'interpret-core', 'imodels',
@@ -1191,6 +1659,21 @@ def main(argv=None) -> int:
                         help='Run only the null draws of the selected grid (the real units are left alone).')
     parser.add_argument('--unit-timeout', type=float, default=None, metavar='SECONDS',
                         help='Record a unit as failed when it runs longer than this.')
+    parser.add_argument('--equal-time', type=float, default=None, metavar='SECONDS',
+                        help='Run the equal-time protocol (equal_time.py) with a budget of this many charged '
+                             'seconds per learner and split, on its own learners (--list-methods --equal-time T) '
+                             'and into its own folder.')
+    parser.add_argument('--hard-cap', type=float, default=None, metavar='SECONDS',
+                        help=f'With --equal-time: charged seconds after which a search stops whatever it has done '
+                             f'(default {HARD_CAP_BUDGETS} budgets).')
+    parser.add_argument('--min-configs', type=int, default=et.MIN_CONFIGS,
+                        help='With --equal-time: configurations a search runs before the budget can stop it, and '
+                             'the size of the tuned (TabArena) column (default: the default and 25 random ones).')
+    parser.add_argument('--max-configs', type=int, default=et.MAX_CONFIGS,
+                        help='With --equal-time: configurations after which a search stops (default 200, TabArena\'s).')
+    parser.add_argument('--threads', type=int, default=1,
+                        help='With --equal-time: BLAS and OpenMP threads of the process (default 1, so that parallel '
+                             'runs do not compete inside one learner).')
     parser.add_argument('--smoke', action='store_true',
                         help='Cut the genetic search to a token budget to test the harness. '
                              'Results are marked and are not aggregated.')
@@ -1203,6 +1686,25 @@ def main(argv=None) -> int:
     options = parser.parse_args(argv)
     if options.null_draws < 0 or (options.null_only and options.null_draws < 1):
         parser.error('--null-draws takes a number of draws >= 0, and --null-only needs at least one.')
+    equal_time = options.equal_time is not None
+    if equal_time:
+        if not options.equal_time > 0:
+            parser.error(f'--equal-time takes a positive number of seconds, not {options.equal_time}.')
+        if options.unit_timeout:
+            parser.error('--unit-timeout does not combine with --equal-time, whose searches have their own hard cap '
+                         '(--hard-cap) and cut single fits at the budget.')
+        if options.smoke:
+            parser.error('--smoke cuts the stated budget; for a quick equal-time run give a small --equal-time.')
+        options.hard_cap = options.hard_cap or HARD_CAP_BUDGETS * options.equal_time
+        if options.hard_cap < options.equal_time:
+            parser.error(f'--hard-cap ({options.hard_cap}) is below the budget ({options.equal_time}).')
+        if not 1 <= options.min_configs <= options.max_configs:
+            parser.error('--min-configs and --max-configs need 1 <= min <= max.')
+        if options.threads < 1:
+            parser.error('--threads takes at least 1.')
+    elif options.hard_cap is not None:
+        parser.error('--hard-cap belongs to --equal-time.')
+    registry = EQUAL_TIME_REGISTRY if equal_time else REGISTRY
     table = benchmark_tasks(options.benchmark)
     if options.protocol not in table.PROTOCOLS:
         parser.error(f'{options.benchmark} has the protocols {", ".join(table.PROTOCOLS)}, not {options.protocol!r}.')
@@ -1212,7 +1714,7 @@ def main(argv=None) -> int:
         parser.error(f'{options.benchmark} runs on {official!r} splits' +
                      (' or "local" ones' if options.benchmark == 'tabarena-v0.1' else '') +
                      f', not {options.splits!r}.')
-    options.output_dir = options.output_dir or DEFAULT_OUTPUTS[options.benchmark]
+    options.output_dir = options.output_dir or (EQUAL_TIME_OUTPUTS if equal_time else DEFAULT_OUTPUTS)[options.benchmark]
 
     if options.list_tasks:
         for task in table.TASKS:
@@ -1226,17 +1728,27 @@ def main(argv=None) -> int:
                       f'classes={task.n_classes} metric={task.metric} splits_full={len(task.splits("full"))}')
         return 0
     if options.list_methods:
-        for method in REGISTRY.values():
+        for method in registry.values():
             state = 'available' if method.available() else f'MISSING package {method.requires}'
             print(f'{method.name} [{method.family}] {method.label}: {state}')
+            if equal_time:
+                print(f'    default {json.dumps(method.default)}; searched: {", ".join(method.space)}; '
+                      f'{method.source}')
         return 0
 
     tasks = _selected(options.tasks, tuple(task.name for task in table.TASKS), 'task(s)', parser)
-    methods = _selected(options.methods, METHODS, 'method(s)', parser)
-    for name in [name for name in methods if not REGISTRY[name].available()]:
-        print(f'Skipping {name}: the optional package {REGISTRY[name].requires!r} is not installed '
-              f'(pip install {REGISTRY[name].requires}).', flush=True)
+    methods = _selected(options.methods, tuple(registry), 'method(s)', parser)
+    for name in [name for name in methods if not registry[name].available()]:
+        print(f'Skipping {name}: the optional package {registry[name].requires!r} is not installed '
+              f'(pip install {registry[name].requires}).', flush=True)
         methods.remove(name)
+    if equal_time:
+        excluded = [name for name in tasks if getattr(table.get_task(name), 'regime', 'iid') != 'iid']
+        if excluded:
+            print(f'No equal-time runs on {len(excluded)} task(s) whose split is not IID (the inner validation '
+                  f'split follows the rows at random, which a temporal or grouped task forbids): '
+                  f'{", ".join(excluded)}', flush=True)
+            tasks = [name for name in tasks if name not in excluded]
     draws = tuple(range(0 if not options.null_only else 1, options.null_draws + 1))
     units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws)
     if options.null_draws:
@@ -1274,7 +1786,7 @@ def main(argv=None) -> int:
             print(f'{head} STOPPED, no data: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
             return 2
 
-        method = REGISTRY[unit.method]
+        method = registry[unit.method]
         split_index = task.split_index(unit.repeat, unit.fold)
         record = dict(benchmark=options.benchmark, task=task.name,
                       tabarena_task_name=getattr(task, 'tabarena_name', task.name),
@@ -1283,34 +1795,60 @@ def main(argv=None) -> int:
                       method_label=method.label, family=method.family, repeat=unit.repeat, fold=unit.fold,
                       tabarena_split_index=split_index, problem_type=task.problem_type,
                       n_samples=task.n_rows, n_features=task.n_features, n_classes=task.n_classes,
-                      splits_source=data.splits_source, budget='smoke' if options.smoke else 'stated',
+                      splits_source=data.splits_source,
+                      budget='equal-time' if equal_time else 'smoke' if options.smoke else 'stated',
                       seed=options.seed + split_index, null_draw=unit.draw,
                       labels='shuffled' if unit.draw else 'real',
                       labels_seed=shuffle_seed(options.seed, split_index, unit.draw) if unit.draw else None,
-                      configuration=method_configuration(unit.method, options.smoke),
+                      configuration=method.describe() if equal_time else method_configuration(unit.method,
+                                                                                              options.smoke),
                       preprocessing=prepared['preprocessing'], n_train=prepared['n_train'],
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),
                       environment=system)
         started = time.perf_counter()
         try:
-            with _Deadline(options.unit_timeout):
-                record.update(run_unit(unit, prepared['X_train'], prepared['y_train'], prepared['X_test'],
-                                       prepared['y_test'], task.n_classes, task.problem_type,
-                                       prepared['feature_names'], seed=record['seed'], smoke=options.smoke,
-                                       labels_seed=record['labels_seed'],
-                                       rule_form_path=unit.rule_form_path(options.output_dir)))
+            if equal_time:
+                from threadpoolctl import threadpool_limits
+                record['threads'] = options.threads
+                with threadpool_limits(limits=options.threads):
+                    record.update(run_equal_time_unit(
+                        unit, prepared['X_train'], prepared['y_train'], prepared['X_test'], prepared['y_test'],
+                        task.n_classes, task.problem_type, prepared['feature_names'], seed=record['seed'],
+                        budget=options.equal_time, hard_cap=options.hard_cap, min_configs=options.min_configs,
+                        max_configs=options.max_configs, labels_seed=record['labels_seed'],
+                        output_dir=options.output_dir))
+            else:
+                with _Deadline(options.unit_timeout):
+                    record.update(run_unit(unit, prepared['X_train'], prepared['y_train'], prepared['X_test'],
+                                           prepared['y_test'], task.n_classes, task.problem_type,
+                                           prepared['feature_names'], seed=record['seed'], smoke=options.smoke,
+                                           labels_seed=record['labels_seed'],
+                                           rule_form_path=unit.rule_form_path(options.output_dir)))
             record['status'] = 'ok'
         except Exception as error:  # A failed unit must stay visible, not vanish.
             record.update(status='failed', error=f'{type(error).__name__}: {error}',
                           traceback=traceback.format_exc())
             failures += 1
+            partial = unit.trajectory_path(options.output_dir)
+            if equal_time and partial.exists():  # what the search did before it failed
+                record['trajectory_partial'] = [json.loads(line) for line in partial.read_text().splitlines()
+                                                if line.strip()]
         record['total_seconds'] = time.perf_counter() - started
         write_result(record, unit.path(options.output_dir))
+        if equal_time:
+            unit.trajectory_path(options.output_dir).unlink(missing_ok=True)
         if record['status'] == 'ok':
             value = record['metric_value']
-            print(f'{head} {record["metric"]}={"nan" if value is None else format(value, ".4f")} '
-                  f'acc={record["accuracy"]:.4f} rules={record["size"]["n_rules"]} '
-                  f'fit={record["fit_seconds"]:.1f}s', flush=True)
+            line = (f'{head} {record["metric"]}={"nan" if value is None else format(value, ".4f")} '
+                    f'acc={record["accuracy"]:.4f} rules={record["size"]["n_rules"]} ')
+            if equal_time:
+                counts = record['n_entries']
+                line += (f'entries={counts["ok"]} ok/{counts["cut"]} cut/{counts["failed"]} failed '
+                         f'charged={record["search"]["charged_seconds"]:.0f}s'
+                         + (' FALLBACK' if record['used_fallback'] else ''))
+            else:
+                line += f'fit={record["fit_seconds"]:.1f}s'
+            print(line, flush=True)
         else:
             print(f'{head} FAILED after {record["total_seconds"]:.1f}s: {record["error"]}', flush=True)
     return 1 if failures else 0
