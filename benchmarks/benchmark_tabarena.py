@@ -84,7 +84,11 @@ follows the task's regime as TabArena's holdout does: stratified on IID tasks, t
 latest fifth in time on temporal ones, group-disjoint on grouped ones. Run several workers
 with ``--claim`` on one output directory, so that every unit runs once and the
 load stays the same to the end: T holds only on the machine and at the load it
-was set at.
+was set at. Give each worker ``--isolate``, so that every unit runs in a fresh
+process: a process that has run one unit can run the next more slowly (the genetic
+learner ran 1.13-1.16x slower on heloc after a Bioresponse search in the same
+process, with nothing else running), and every result records how many units its
+process ran before it (``units_before_in_process``).
 """
 from __future__ import annotations
 
@@ -133,6 +137,8 @@ EQUAL_TIME_OUTPUTS = {'tabarena-v0.1': ROOT / 'benchmarks' / 'results' / 'tabare
                       'beyondarena': ROOT / 'benchmarks' / 'results' / 'beyondarena-equal-time'}
 #: Default hard cap of an equal-time search, in budgets: it stops there with whatever it has done.
 HARD_CAP_BUDGETS = 4
+#: Exit code of a run with ``--max-units`` that found no unit left to run.
+NOTHING_LEFT = 3
 ALL_PROTOCOLS = tuple(dict.fromkeys(name for module in BENCHMARKS.values() for name in module.PROTOCOLS))
 
 #: Leaf counts of the size-capped decision trees.
@@ -1769,6 +1775,7 @@ def _selected(values: list | None, known: tuple, what: str, parser) -> list:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--benchmark', choices=tuple(BENCHMARKS), default=DEFAULT_BENCHMARK,
                         help='"tabarena-v0.1": 38 tasks from OpenML (default). "beyondarena": 98 tasks with '
@@ -1828,6 +1835,13 @@ def main(argv=None) -> int:
                         help='Share the grid with other workers on the same output directory: each unit is '
                              'claimed before it runs, so every worker keeps busy until the grid is done. Start as '
                              'many processes with --claim as should run at once.')
+    parser.add_argument('--isolate', action='store_true',
+                        help='Run every unit in a fresh Python process, one after another (this process only '
+                             'starts them, each with --max-units 1). A process that has run one unit can run the '
+                             'next more slowly, so timed runs isolate their units.')
+    parser.add_argument('--max-units', type=int, default=None, metavar='N',
+                        help='Stop after running N units, with no line for the units skipped; exit with 3 when no '
+                             'unit was left to run.')
     parser.add_argument('--retry-failed', action='store_true', help='Recompute units whose result is a failure.')
     parser.add_argument('--list-tasks', action='store_true', help='Print the task table and exit.')
     parser.add_argument('--list-methods', action='store_true', help='Print the methods and exit.')
@@ -1898,6 +1912,8 @@ def main(argv=None) -> int:
                                                 name))
     if options.max_splits is not None and options.max_splits < 1:
         parser.error('--max-splits must be at least 1')
+    if options.max_units is not None and (options.max_units < 1 or options.isolate):
+        parser.error('--max-units takes at least 1, and --isolate sets it for the processes it starts.')
     units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws,
                             max_splits=options.max_splits)
     if options.null_draws:
@@ -1915,22 +1931,32 @@ def main(argv=None) -> int:
             print(f'{unit.task} {unit.method} {unit.split_name}' + (f' d{unit.draw}' if unit.draw else ''))
         return 0
 
+    if options.isolate:
+        return run_isolated(argv)
+
     system = environment()
-    total, failures = len(units), 0
+    total, failures, ran = len(units), 0, 0
     data, prepared, prepared_key = None, None, None
+
+    def skipped(line: str) -> None:  # a process started for one unit would list every unit before it
+        if options.max_units is None:
+            print(line, flush=True)
+
     for position, unit in enumerate(units, start=1):
+        if options.max_units is not None and ran >= options.max_units:
+            break
         head = f'[{position}/{total}] {unit.task} {unit.method} {unit.split_name}' + (
             f' null d{unit.draw}' if unit.draw else '')
         if not options.force and has_result(unit, options.output_dir, options.retry_failed):
-            print(f'{head} skipped: result exists', flush=True)
+            skipped(f'{head} skipped: result exists')
             continue
         if options.claim:
             if not claim_unit(unit, options.output_dir):
-                print(f'{head} skipped: claimed by another worker', flush=True)
+                skipped(f'{head} skipped: claimed by another worker')
                 continue
             if not options.force and has_result(unit, options.output_dir, options.retry_failed):
                 unit.claim_path(options.output_dir).unlink(missing_ok=True)  # finished while this one looked
-                print(f'{head} skipped: result exists', flush=True)
+                skipped(f'{head} skipped: result exists')
                 continue
         task = table.get_task(unit.task)
         try:  # Data that cannot be had stops the run: it is not a result of any method.
@@ -1963,7 +1989,7 @@ def main(argv=None) -> int:
                                                                                               options.smoke),
                       preprocessing=prepared['preprocessing'], n_train=prepared['n_train'],
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),
-                      environment=system)
+                      environment=system, units_before_in_process=ran)
         started = time.perf_counter()
         try:
             if equal_time:
@@ -1997,6 +2023,7 @@ def main(argv=None) -> int:
         if 'load_average' in record:  # how busy the machine was: a budget in seconds holds at one load
             record['load_average']['end'] = list(os.getloadavg())
         write_result(record, unit.path(options.output_dir))
+        ran += 1
         if equal_time:
             unit.trajectory_path(options.output_dir).unlink(missing_ok=True)
         if options.claim:
@@ -2015,7 +2042,33 @@ def main(argv=None) -> int:
             print(line, flush=True)
         else:
             print(f'{head} FAILED after {record["total_seconds"]:.1f}s: {record["error"]}', flush=True)
+    if options.max_units is not None and not ran:
+        return NOTHING_LEFT
     return 1 if failures else 0
+
+
+def run_isolated(argv: list, call: Callable | None = None) -> int:
+    """Run the grid of ``argv`` one unit per fresh process (``--max-units 1``) until no unit is left.
+
+    A process whose unit failed has written the failure as its result, so the next one goes on. Any other
+    exit (no data: 2; a crash) stops here: a crashed unit keeps its claim, which the next process would take
+    over and run again.
+    """
+    import subprocess
+
+    call = call or subprocess.call
+    child = [sys.executable, '-u', str(Path(__file__).resolve()), *[arg for arg in argv if arg != '--isolate'],
+             '--max-units', '1']
+    failed = False
+    while True:
+        code = call(child)
+        if code == NOTHING_LEFT:
+            return 1 if failed else 0
+        if code == 1:
+            failed = True
+        elif code != 0:
+            print(f'A unit process ended with exit code {code}: this worker stops.', file=sys.stderr, flush=True)
+            return code if code > 0 else 1
 
 
 if __name__ == '__main__':

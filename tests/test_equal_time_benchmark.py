@@ -489,6 +489,56 @@ def test_claiming_workers_skip_what_another_holds_and_leave_no_claims(offline, t
     assert len(record['load_average']['start']) == 3 and len(record['load_average']['end']) == 3
 
 
+def test_a_process_runs_at_most_max_units_and_says_when_none_is_left(offline, tmp_path, capsys):
+    grid = ['--tasks', 'diabetes', '--methods', 'sklearn-tree', 'imodels-figs', '--equal-time', '0.1',
+            '--min-configs', '2', '--max-configs', '4', '--claim', '--output-dir', str(tmp_path)]
+    assert bench.main(grid + ['--max-units', '1']) == 0
+    assert [line.split()[:3] for line in capsys.readouterr().out.splitlines()] == [['[1/2]', 'diabetes',
+                                                                                  'sklearn-tree']]
+    assert bench.main(grid + ['--max-units', '1']) == 0
+    assert [line.split()[2] for line in capsys.readouterr().out.splitlines()] == ['imodels-figs']  # no skipped lines
+    assert bench.main(grid + ['--max-units', '1']) == bench.NOTHING_LEFT
+    assert capsys.readouterr().out == ''
+    for method in ('sklearn-tree', 'imodels-figs'):  # each was its process's first unit
+        assert json.loads((tmp_path / 'diabetes' / f'{method}__r0f0.json').read_text())[
+            'units_before_in_process'] == 0
+    other = tmp_path / 'together'
+    assert bench.main(grid[:-1] + [str(other)]) == 0  # one process for both: the second ran after one unit
+    assert [json.loads((other / 'diabetes' / f'{method}__r0f0.json').read_text())['units_before_in_process']
+            for method in ('sklearn-tree', 'imodels-figs')] == [0, 1]
+
+
+def test_isolate_starts_one_process_per_unit_until_none_is_left():
+    calls = []
+
+    def fake(codes):
+        codes = iter(codes)
+
+        def call(command):
+            calls.append(command)
+            return next(codes)
+        return call
+
+    argv = ['--equal-time', '600', '--isolate', '--claim']
+    assert bench.run_isolated(argv, fake([0, 0, bench.NOTHING_LEFT])) == 0
+    assert len(calls) == 3 and calls[0][0] == sys.executable and calls[0][2].endswith('benchmark_tabarena.py')
+    assert calls[0][3:] == ['--equal-time', '600', '--claim', '--max-units', '1']
+    calls.clear()
+    assert bench.run_isolated(argv, fake([0, 1, 0, bench.NOTHING_LEFT])) == 1  # a failed unit: go on, report it
+    assert len(calls) == 4
+    calls.clear()
+    assert bench.run_isolated(argv, fake([0, 2])) == 2 and len(calls) == 2  # no data: stop
+    calls.clear()
+    assert bench.run_isolated(argv, fake([-9])) == 1 and len(calls) == 1  # a crash: stop, do not loop on it
+
+
+def test_isolate_and_max_units_are_checked(offline, tmp_path):
+    common = ['--tasks', 'diabetes', '--methods', 'sklearn-tree', '--equal-time', '1', '--output-dir', str(tmp_path)]
+    for wrong in (['--max-units', '0'], ['--isolate', '--max-units', '1']):
+        with pytest.raises(SystemExit):
+            bench.main(common + wrong)
+
+
 def _beyondarena(task, splits=None, cache_dir=None):
     """A synthetic stand-in for a BeyondArena task, with the time column or the groups its regime needs."""
     rng = np.random.default_rng(7)

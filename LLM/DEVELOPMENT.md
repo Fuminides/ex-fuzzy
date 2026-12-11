@@ -219,7 +219,13 @@ Parallel workers on one machine share the grid with `--claim` (an exclusive clai
 process's claim on the same host is taken over), so concurrency stays constant to the end; a budget in seconds
 holds only at the load it was set at, and records keep `load_average`. `--max-splits K` keeps each task's first
 K splits, for pilots; `--largest-first` puts the tasks with the most cells first, so a claimed grid ends on
-short units.
+short units. `--isolate` runs every unit in a fresh process (`run_isolated` starts the same command with
+`--max-units 1` until one exits with `NOTHING_LEFT` = 3; a crash stops the worker rather than retrying the unit
+it held): in the pilot, a process that had run a Bioresponse search ran the genetic learner on heloc 1.13-1.16x
+slower afterwards, alone on the machine, with no Python objects left over (native memory state; not pinned
+down). Records keep `units_before_in_process`. The pilot's 8 workers on the M1 Max's 8 performance cores also
+showed that past 8 runnable processes macOS rotates all of them through the efficiency cores (10 processes:
+1.47x each, CPU/wall still 1.0).
 FERL and DeepFERL are sized on their rule forms, like trees: every node FERL's soft mode
 votes with is a rule (its own counter, kept in `size.extra` as `leaves` and `path_tests`,
 counted only leaves) and the tests of one feature along a path are one condition.
