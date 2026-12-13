@@ -780,6 +780,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_fuzzy_set = -1
         best_coverage = 0.0
         father_purity = compute_fuzzy_purity(existing_membership, y_sample, self.coverage_threshold)
+        y_codes = self._label_codes(y_sample)
 
         # For debugging, create cache structures that accommodate variable fuzzy set counts
         debug_cache = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
@@ -810,8 +811,7 @@ class FERL(BaseEstimator, ClassifierMixin):
                     coverage_cache[feature][fz_index] = coverage
                     purity_improvement = father_purity - purity
 
-                    # OPTIMIZATION: Compute child prediction directly without dummy nodes
-                    node_prediction = self._majority_class(y_sample, full_path_membership)
+                    node_prediction = self._majority_from_codes(y_codes, full_path_membership)
 
                     if purity_improvement > best_purity_improvement:
                         best_purity_improvement = purity_improvement
@@ -937,8 +937,8 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         # Class codes and macro-F1 counts of the baseline predictions, shared by every candidate of the scan.
         n_classes = len(self.classes_)
-        y_codes = np.searchsorted(self.classes_, y_sample)
-        skeleton_codes = np.searchsorted(self.classes_, skeleton_yhat)
+        y_codes = self._label_codes(y_sample)
+        skeleton_codes = self._label_codes(skeleton_yhat)
         base_codes = np.argmax(base_votes, axis=1) if consistent else None
 
         return {
@@ -1079,8 +1079,7 @@ class FERL(BaseEstimator, ClassifierMixin):
                     if coverage < self.coverage_threshold:
                         continue
 
-                    # OPTIMIZATION: Compute child prediction directly without dummy nodes
-                    child_prediction = self._majority_class(y_sample, full_path_membership)
+                    child_prediction = self._majority_from_codes(ctx['y_codes'], full_path_membership)
 
                     if consistent:
                         # Simulate adding this candidate node in the soft-vote space:
@@ -1701,15 +1700,18 @@ class FERL(BaseEstimator, ClassifierMixin):
         if membership is None:
             membership = np.ones(len(y))
 
-        # OPTIMIZATION: Vectorized weighted voting using bincount (10-100x faster)
-        # Map classes to indices for bincount
-        class_to_idx = {cls: idx for idx, cls in enumerate(self.classes_)}
-        y_indices = np.array([class_to_idx.get(cls, 0) for cls in y], dtype=np.int32)
+        return self._majority_from_codes(self._label_codes(y), membership)
 
-        # Use bincount with weights for fast accumulation
-        weighted_counts = np.bincount(y_indices, weights=membership, minlength=len(self.classes_))
+    def _label_codes(self, y: np.array) -> np.ndarray:
+        """Positions of labels in ``classes_`` (sorted by np.unique); a label outside it gets the first."""
+        y = np.asarray(y)
+        codes = np.minimum(np.searchsorted(self.classes_, y), len(self.classes_) - 1)
+        codes[self.classes_[codes] != y] = 0
+        return codes
 
-        return self.classes_[np.argmax(weighted_counts)]
+    def _majority_from_codes(self, codes: np.ndarray, membership: np.ndarray):
+        """:meth:`_majority_class` from label codes (:meth:`_label_codes`), for scans that reuse them."""
+        return self.classes_[np.argmax(np.bincount(codes, weights=membership, minlength=len(self.classes_)))]
 
     def _class_probabilities(self, y: np.array, membership: np.array = None):
         """
