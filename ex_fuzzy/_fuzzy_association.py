@@ -14,9 +14,12 @@ Herrera, IEEE Transactions on Fuzzy Systems 19(5), 2011):
 3. Rules carry their penalized certainty factor as a weight. As in Ex-Fuzzy's
    regression, rules combine additively (every matching rule votes) or
    sufficiently (only each sample's strongest rule decides).
-4. A genetic algorithm selects a compact subset of the pool. Because candidate
-   firing strengths are fixed, whole populations are scored from one
-   precomputed firing matrix without building rule-base objects.
+4. A genetic algorithm selects a compact subset of the pool that maximizes
+   training macro F1, the objective of Ex-Fuzzy's genetic classifier. Accuracy
+   would favour the empty rule base on skewed classes, where the samples no
+   rule fires on already take the majority class. Because candidate firing
+   strengths are fixed, whole populations are scored from one precomputed
+   firing matrix without building rule-base objects.
 
 Rule firing uses the product t-norm, matching Ex-Fuzzy's Type-1 rule bases.
 """
@@ -26,6 +29,8 @@ import itertools
 import time
 
 import numpy as np
+
+from ._fitness import _macro_f1
 
 #: Float64 entries of firing kept per mining or scoring call.
 MEMORY_BUDGET = 32_000_000
@@ -374,11 +379,13 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
                  n_gen: int = 100, pop_size: int = 60, patience: int = 20, rng=None,
                  memory_budget: int = MEMORY_BUDGET, deadline: float = None) -> np.ndarray:
     """
-    Genetic selection of a rule subset maximizing training accuracy.
+    Genetic selection of a rule subset maximizing training macro F1.
 
-    Fitness is accuracy minus ``rule_penalty`` times the number of rules per
-    class. Masks larger than ``max_rules`` are repaired by keeping their
-    highest-quality rules. The algorithm keeps the best ``pop_size`` of parents
+    Fitness is macro F1 (``ex_fuzzy._fitness._macro_f1``, as the genetic
+    classifier's) minus ``rule_penalty`` times the number of rules per class.
+    Samples that no selected rule fires on take ``default_class``. Masks
+    larger than ``max_rules`` are repaired by keeping their highest-quality
+    rules. The algorithm keeps the best ``pop_size`` of parents
     and children each generation, uses binary tournaments, uniform crossover
     and bit-flip mutation, and stops after ``patience`` generations without
     improvement, or at the end of the first generation that finishes after
@@ -409,14 +416,21 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
             masks[row, keep] = True
         return masks
 
+    members = [y_index == c for c in range(n_classes)]
+    actual = np.array([member.sum() for member in members])
+
     def evaluate(masks):
-        accuracy = np.empty(len(masks))
+        score = np.empty(len(masks))
         for start in range(0, len(masks), chunk):
             part = masks[start:start + chunk].astype(float)
             prediction = _population_predictions(association, part, run_starts, run_classes,
                                                  n_classes, default_class, rule_mode)
-            accuracy[start:start + chunk] = (prediction == y_index[None, :]).mean(1)
-        return accuracy - rule_penalty * masks.sum(1) / n_classes
+            predicted = np.stack([(prediction == c).sum(1) for c in range(n_classes)], axis=1)
+            true_positive = np.stack([(prediction[:, member] == c).sum(1) for c, member in enumerate(members)],
+                                     axis=1)
+            score[start:start + chunk] = _macro_f1(true_positive, predicted,
+                                                   np.broadcast_to(actual, predicted.shape))
+        return score - rule_penalty * masks.sum(1) / n_classes
 
     target = n_rules if max_rules is None else min(n_rules, max_rules)
     seeds = [np.ones(n_rules, dtype=bool)]
