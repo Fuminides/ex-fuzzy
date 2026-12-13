@@ -167,7 +167,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     4. A covering-based subgroup-discovery prescreen keeps a diverse pool of up
        to ``candidates_per_class`` rules per class.
     5. A genetic algorithm selects a compact subset of rules that maximizes
-       training accuracy with a small penalty per rule, capped by ``nRules``
+       training macro F1 with a small penalty per rule, capped by ``nRules``
        or ``rules_per_class`` when set.
 
     Rules are weighted by their penalized certainty factor and combined as in
@@ -238,7 +238,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         patience (int, default=20):
             Generations without improvement before the search stops.
         rule_penalty (float, default=1e-3):
-            Accuracy traded for each selected rule per class.
+            Macro F1 traded for each selected rule per class.
         rules_per_class (int, optional):
             Cap the rule base at ``rules_per_class`` times the number of classes.
             When ``nRules`` is also set, the smaller cap applies.

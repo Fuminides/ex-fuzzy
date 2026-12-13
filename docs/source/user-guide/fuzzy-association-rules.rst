@@ -29,8 +29,10 @@ How it learns
    ``candidates_per_class`` rules per class. It favours rules with high
    weighted relative accuracy on class samples that are not yet covered.
 5. **Genetic rule selection.** A genetic algorithm chooses the subset of
-   prescreened rules that maximizes training accuracy, with a small penalty
-   per rule. The firing strength of each candidate is computed once, so whole
+   prescreened rules that maximizes training macro F1, with a small penalty
+   per rule. Macro F1 is the objective of the genetic classifier too; accuracy
+   would favour an empty rule base on skewed classes, whose uncovered samples
+   already take the majority class. The firing strength of each candidate is computed once, so whole
    populations are scored with array operations.
 
 Quick start

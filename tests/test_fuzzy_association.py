@@ -68,3 +68,21 @@ def test_merging_ignores_empty_pools(iris_memberships):
     merged = association._merge([association._empty_pool(), mined])
     assert merged['terms'] == mined['terms']
     np.testing.assert_array_equal(merged['firing'], mined['firing'])
+
+
+def test_selection_keeps_a_minority_rule_that_accuracy_would_drop():
+    # 100 samples, 10 of class 1. The class-1 rule fires on 8 of them and on 12 of class 0, the class-0 rule on
+    # every other sample. Predicting class 1 where its rule fires gives accuracy 0.86, below the 0.90 of the
+    # empty rule base (every sample takes the majority class 0), but macro F1 0.73 against 0.47.
+    y = np.r_[np.ones(10, dtype=int), np.zeros(90, dtype=int)]
+    minority = np.r_[np.ones(8), np.zeros(2), np.ones(12), np.zeros(78)]
+    pool = dict(features=[(0,), (1,)], terms=[(0,), (0,)], consequent=np.array([0, 1]),
+                weight=np.array([0.9, 1e-3]), confidence=np.array([0.97, 0.4]), support=np.array([0.87, 0.8]),
+                quality=np.array([0.01, 0.024]), firing=np.vstack([1.0 - minority, minority]))
+    mask = association.select_rules(pool, y, 2, default_class=0, n_gen=20, pop_size=10, rng=0)
+    assert mask[1]
+    prediction = association.predict_from_scores(
+        association.class_scores(pool['firing'][mask], pool['weight'][mask], pool['consequent'][mask], 2,
+                                 'additive'), default_class=0)
+    assert np.mean(prediction == y) == pytest.approx(0.86)
+    assert np.mean(prediction == y) < np.mean(y == 0)
