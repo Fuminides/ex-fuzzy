@@ -10,6 +10,32 @@ and this project adheres to `Semantic Versioning <https://semver.org/spec/v2.0.0
 [Unreleased]
 ============
 
+Changed
+-------
+- **Training objectives in macro F1, not accuracy**: on skewed classes, accuracy is maximised by predicting the
+  majority class, so these learners stopped with empty or two-rule models. Seeded fits change.
+
+  - ``FuzzyRulesClassifier``'s genetic rule selection (Mine+Search) scores a rule subset by its training macro
+    F1, less ``rule_penalty`` per selected rule per class. The penalty is now in macro F1.
+  - ``FERL``'s Complete Classification Index (``target_metric='cci'``, the default) is the relative gain in
+    training macro F1; it was the gain in accuracy. If the previous macro F1 is 0, the CCI is the new macro F1.
+    ``fit_with_pruning`` picks its pruning level by validation macro F1.
+  - ``DeepFERL(criterion='cci')`` cuts where the node's macro F1 gains most (floored at 0, Gini gain as the
+    tie-break). The default ``criterion='gini'`` is unchanged and still matches ``fuzzy_greedy_tree``.
+  - The genetic classifier already optimised macro F1; names and docs that called its objective accuracy now
+    say quality or macro F1.
+
+Performance
+-----------
+- **FERL**:
+
+  - The CCI scan computes its baseline predictions' class codes and macro-F1 counts once, and recounts only
+    the samples a candidate changes. A candidate costs 0.14-0.56 of the old accuracy CCI's cost.
+  - ``_majority_class`` maps labels to indices with ``searchsorted`` instead of a Python loop, and both scans
+    reuse the codes. A ``target_metric='purity'`` fit on 38,000 rows takes 9 s instead of 154 s.
+  - Every tree is identical to the bit with both criteria, with fixed, learned and Cython paths, and with
+    binary, multiclass and string labels.
+
 [3.5.0] - 2026-11-10
 ====================
 
