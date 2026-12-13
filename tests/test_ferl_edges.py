@@ -551,3 +551,23 @@ def test_cci_rewards_isolating_a_rare_class_that_accuracy_would_ignore():
     # The labels may be anything sortable; passing them as classes gives the same value.
     names = np.array(['no', 'yes'])
     assert ferl_module._complete_classification_index(names[y], names[before], names[after], names) == gain
+
+
+def test_cci_from_class_codes_recounts_only_changes_and_matches_to_the_bit():
+    rng = np.random.default_rng(3)
+    for n_classes in (2, 3, 5):
+        y = rng.integers(n_classes, size=400)
+        before = rng.integers(n_classes, size=400)
+        actual = np.bincount(y, minlength=n_classes)
+        counts = ferl_module._f1_counts(y, before, n_classes)
+        classes = np.arange(n_classes)
+        for share in (0.0, 0.02, 0.3, 1.0):
+            after = before.copy()
+            moved = rng.random(400) < share
+            after[moved] = rng.integers(n_classes, size=moved.sum())
+            assert ferl_module._cci_from_codes(y, before, after, actual, counts) == \
+                ferl_module._complete_classification_index(y, before, after, classes)
+    # A previous prediction with macro F1 0 (no class right) gives the new macro F1 itself.
+    y, before, after = np.array([0, 1]), np.array([1, 0]), np.array([0, 0])
+    gain = ferl_module._cci_from_codes(y, before, after, np.bincount(y), ferl_module._f1_counts(y, before, 2))
+    assert gain == ferl_module._complete_classification_index(y, before, after) == pytest.approx(1 / 3)
