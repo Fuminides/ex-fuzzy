@@ -651,7 +651,9 @@ def null_calibration(model, X, y, null_models: list, null_labels: list, alpha: f
           significant on the shuffled labels it was fitted on: the false discoveries a reader would make.
         - ``balanced_accuracy``: the model's balanced accuracy on its training data, ``null_balanced_accuracy``
           that of each refit on its own shuffled labels, and ``balanced_accuracy_p_value``, the Monte Carlo
-          p-value of the first among them.
+          p-value of the first among them. Balanced accuracy (decided with the user, 2026-12-13) because its
+          chance level is 1/K whatever the class balance, so it compares across tasks, and it favours no
+          learner's training objective; any statistic gives a valid p-value.
 
     Raises:
         ValueError: if the numbers of refits and label vectors differ, or there are none.
