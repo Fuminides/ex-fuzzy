@@ -9,7 +9,7 @@ Main Components:
     - FitRuleBase: Core optimization problem class for genetic algorithms
     - Fitness functions: Multiple objective functions for rule quality assessment
     - Genetic operators: Specialized crossover, mutation, and selection for fuzzy rules
-    - Multi-objective optimization: Support for accuracy vs. complexity trade-offs
+    - Multi-objective optimization: Support for macro F1 vs. complexity trade-offs
     - Parallel evaluation: Efficient fitness evaluation using multiple threads
     - Integration with Pymoo: Leverages the Pymoo optimization framework
 
@@ -21,7 +21,7 @@ The module supports automatic learning of:
 
 Key Features:
     - Stratified cross-validation for robust fitness evaluation
-    - Multiple fitness metrics (accuracy, MCC, F1-score, etc.)
+    - Macro F1 fitness, robust to imbalanced classes
     - Support for Type-1, Type-2, and General Type-2 fuzzy systems
     - Automatic handling of imbalanced datasets
     - Configurable complexity penalties to avoid overfitting
@@ -214,9 +214,9 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             mutation_eta: eta parameter of the polynomial mutation.
             tournament_size: size of the selection tournament.
             algorithm: genetic search to run. 'ga' (default) maximizes one objective, the macro F1 minus the
-                class-coverage and compactness penalties. 'nsga2' searches the trade-off between that accuracy
+                class-coverage and compactness penalties. 'nsga2' searches the trade-off between that macro F1
                 (with the coverage penalty) and the share of conditions used, and keeps the whole Pareto front:
-                ``fit`` selects its most accurate solution and ``select_pareto_solution`` switches to another.
+                ``fit`` selects its solution with the best macro F1 and ``select_pareto_solution`` switches to another.
                 'nsga2' needs the pymoo backend and the built-in loss.
             batch_size: None (default) to compute a candidate's firing strengths for all the training samples at
                 once, or a number of samples to compute them for at a time, for training sets whose
@@ -852,7 +852,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         """
         Make the classifier use another solution of the Pareto front found with ``algorithm='nsga2'``.
 
-        ``pareto_front_`` lists the solutions from the most accurate on the training data, the one ``fit``
+        ``pareto_front_`` lists the solutions from the best macro F1 on the training data, the one ``fit``
         selects, to the most compact. Each entry holds its training ``fitness`` (macro F1 minus the
         class-coverage penalty), its number of ``rules`` and ``conditions``, and the fitted ``rule_base``.
 
@@ -1363,7 +1363,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         The genetic search maximizes the macro F1 of the pruned rule base on the training data minus two
         penalties: ``beta`` times the share of classes left without rules, and ``alpha`` times the share of
         the possible antecedent conditions (``nRules * nAnts``) the rule base uses. Keep both weights small
-        so that they only decide between rule bases of similar accuracy.
+        so that they only decide between rule bases of similar macro F1.
 
         Args:
             alpha: weight of the compactness penalty. Default ``DEFAULT_COMPACTNESS_WEIGHT``.
@@ -2194,8 +2194,8 @@ class FitRuleBase(Problem):
     def _objectives(self, score):
         """The minimized objective values of a fitness score, or of the Pareto pair of scores."""
         if self.pareto:
-            accuracy, compactness = score
-            return np.array([1 - accuracy, compactness])
+            quality, compactness = score
+            return np.array([1 - quality, compactness])
         return 1 - score
 
     
@@ -2791,7 +2791,7 @@ class FitRuleBase(Problem):
 
         Returns:
             float. Fitness value: macro F1 minus the penalties. For a Pareto problem, the pair
-            ``(accuracy, compactness)`` instead.
+            ``(macro F1 minus the coverage penalty, compactness)`` instead.
         """
         from ._fitness import score_rulebase_objects
 

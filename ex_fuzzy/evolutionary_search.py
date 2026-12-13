@@ -193,8 +193,8 @@ class ExploreRuleBases(Problem):
             precomputed_truth=self._precomputed_truth
         )
         if self.pareto:
-            accuracy, compactness = score
-            out["F"] = np.array([1 - accuracy, compactness])
+            quality, compactness = score
+            out["F"] = np.array([1 - quality, compactness])
         else:
             out["F"] = 1 - score
     

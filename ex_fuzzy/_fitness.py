@@ -410,16 +410,17 @@ def _penalized_objective(primary, covered, conditions, n_classes: int,
     ``conditions`` the antecedent conditions of the kept rules; ``beta``
     weighs the share of classes without rules and ``alpha`` the share of
     ``max_conditions`` used.  With ``pareto`` the two parts are returned
-    separately, ``(accuracy, compactness)``, and ``alpha`` is unused: the
-    Pareto search minimizes the share of conditions as its own objective.
+    separately, ``(quality, compactness)`` with ``quality`` the primary score
+    (macro F1) less the coverage penalty, and ``alpha`` is unused: the Pareto
+    search minimizes the share of conditions as its own objective.
     Works on scalars and arrays alike.  Every evaluator finishes here, so all
     of them round the same way.
     """
-    accuracy = primary - beta * ((n_classes - covered) / n_classes)
+    quality = primary - beta * ((n_classes - covered) / n_classes)
     compactness = conditions / max_conditions
     if pareto:
-        return accuracy, compactness
-    return accuracy - alpha * compactness
+        return quality, compactness
+    return quality - alpha * compactness
 
 
 def _decoded_conditions(antecedents) -> int:

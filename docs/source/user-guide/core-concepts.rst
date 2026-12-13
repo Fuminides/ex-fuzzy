@@ -393,10 +393,10 @@ Pareto Search
 ~~~~~~~~~~~~~
 
 ``algorithm='nsga2'`` turns compactness into a second objective instead of a
-penalty. NSGA-II searches the trade-off between accuracy (the macro F1 with the
-coverage penalty) and the share of conditions used, and the classifier keeps the
-whole Pareto front, ordered from the most accurate solution on the training data
-to the most compact. ``fit`` selects the most accurate one, and
+penalty. NSGA-II searches the trade-off between the macro F1 (with the coverage
+penalty) and the share of conditions used, and the classifier keeps the whole
+Pareto front, ordered from the solution with the best training macro F1 to the
+most compact. ``fit`` selects the best one, and
 ``select_pareto_solution`` switches to another:
 
 .. code-block:: python
@@ -407,7 +407,7 @@ to the most compact. ``fit`` selects the most accurate one, and
        print(index, solution['fitness'], solution['rules'], solution['conditions'])
    classifier.select_pareto_solution(2)  # a smaller rule base
 
-Even its most accurate solution is usually smaller than the rule base of the
+Even its best-scoring solution is usually smaller than the rule base of the
 default search: on 61 KEEL datasets, with the objective of an earlier version,
 it had about half the conditions for about one point less test accuracy.
 NSGA-II needs the pymoo backend and the built-in loss.

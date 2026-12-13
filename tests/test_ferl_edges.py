@@ -34,9 +34,10 @@ def test_scalar_split_metrics_and_learned_ramps_cover_edge_cases():
     assert ferl_module._complete_classification_index(
         np.array([]), np.array([]), np.array([])
     ) == 0.0
+    # Macro F1 goes from 1/3 (class 0 never predicted) to 1: a relative gain of 2.
     assert ferl_module._complete_classification_index(
         np.array([0, 1]), np.array([1, 1]), np.array([0, 1])
-    ) == 1.0
+    ) == pytest.approx(2.0)
     assert ferl_module.compute_purity(np.array([False, False]), np.array([0, 1])) == 0.0
     assert ferl_module.compute_purity(np.array([True, True]), np.array([0, 1])) == 0.5
     assert np.isinf(ferl_module.compute_fuzzy_purity(
@@ -536,3 +537,17 @@ def test_fit_with_pruning_uses_training_or_explicit_validation_data():
         X_SMALL, Y_SMALL, X_val=X_SMALL[::-1], y_val=Y_SMALL[::-1]
     )
     assert np.isfinite(alpha) and 0.0 <= score <= 1.0
+
+
+def test_cci_rewards_isolating_a_rare_class_that_accuracy_would_ignore():
+    # 10 of 100 samples are class 1. Predicting it on 8 of them and on 12 of class 0 lowers accuracy (0.90 -> 0.86)
+    # but raises macro F1 (0.47 -> 0.73), so the split counts as an improvement.
+    y = np.r_[np.ones(10, dtype=int), np.zeros(90, dtype=int)]
+    before = np.zeros(100, dtype=int)
+    after = np.r_[np.ones(8, dtype=int), np.zeros(2, dtype=int), np.ones(12, dtype=int), np.zeros(78, dtype=int)]
+    assert np.mean(after == y) < np.mean(before == y)
+    gain = ferl_module._complete_classification_index(y, before, after)
+    assert gain == pytest.approx((0.7255 - 0.4737) / 0.4737, abs=1e-3)
+    # The labels may be anything sortable; passing them as classes gives the same value.
+    names = np.array(['no', 'yes'])
+    assert ferl_module._complete_classification_index(names[y], names[before], names[after], names) == gain

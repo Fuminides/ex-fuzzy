@@ -53,8 +53,11 @@ def _load_reference_tree():
 ReferenceTree = _load_reference_tree()
 
 
-@pytest.mark.parametrize("case", GOLDEN["cases"],
-                         ids=[f"{c['dataset']}-{c['config']}" for c in GOLDEN["cases"]])
+#: The reference measures CCI in accuracy and DeepFERL in macro F1, so only the Gini cases still match it.
+GINI_CASES = [case for case in GOLDEN["cases"] if case["params"].get("criterion", "gini") == "gini"]
+
+
+@pytest.mark.parametrize("case", GINI_CASES, ids=[f"{c['dataset']}-{c['config']}" for c in GINI_CASES])
 def test_matches_fuzzy_greedy_tree_golden_outputs(case):
     X_train, X_test = np.array(case["X_train"]), np.array(case["X_test"])
     model = DeepFERL(**case["params"]).fit(X_train, np.array(case["y_train"]))
@@ -84,7 +87,6 @@ def test_matches_fuzzy_greedy_tree_golden_outputs(case):
                     reason="fuzzy_greedy_tree checkout not found; set FGRT_REPO to compare live")
 @pytest.mark.parametrize("params", [
     dict(random_state=5),
-    dict(random_state=1, criterion="cci", max_depth=6),
     dict(random_state=2, width=0.3, bounded_support=False, n_boot=4),
 ])
 def test_is_bit_identical_to_the_reference_implementation(params):
@@ -313,3 +315,29 @@ def test_single_samples_masks_routing_and_reliability(capsys):
     tree = capsys.readouterr().out
     assert tree.startswith("root: ")
     assert any(f"{name} below" in tree for name in "abcd")
+
+
+def test_cci_cuts_where_the_nodes_macro_f1_gains_most():
+    from sklearn.metrics import f1_score
+    from ex_fuzzy.ferl_deep import _best_cut
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=200)
+    y = (rng.random(200) < 0.1 + 0.3 * (x > 0.8)).astype(int)     # a rare class, more frequent at high x
+    y_oh = np.eye(2)[y]
+    shares = y_oh.mean(0)
+    gain, threshold = _best_cut(x, y_oh, np.ones(200), 1.0 - (shares ** 2).sum(), 200.0, "cci")
+
+    def macro_f1_gain(cut):
+        left = x <= cut
+        prediction = np.where(left, np.bincount(y[left], minlength=2).argmax(),
+                              np.bincount(y[~left], minlength=2).argmax())
+        return (f1_score(y, prediction, average="macro", labels=[0, 1], zero_division=0)
+                - f1_score(y, np.zeros(200, dtype=int), average="macro", labels=[0, 1], zero_division=0))
+
+    values = np.sort(np.unique(x))
+    cuts = 0.5 * (values[:-1] + values[1:])
+    best = max(cuts, key=macro_f1_gain)
+    assert threshold == best
+    assert gain == pytest.approx(macro_f1_gain(best), abs=1e-5)       # plus the tiny Gini tie-break
+    assert macro_f1_gain(best) > 0
