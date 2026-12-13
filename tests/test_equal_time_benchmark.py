@@ -705,3 +705,16 @@ def test_temporal_and_grouped_tasks_run_with_their_own_inner_split(monkeypatch, 
         assert record['n_validation'] == 20  # the latest fifth of 100 hourly rows
     else:
         assert split['group_labels'] == regime
+
+
+def test_ferl_searches_its_gini_criterion_only_with_fixed_splits():
+    learner = bench.EQUAL_TIME_REGISTRY['exfuzzy-ferl']
+    built = set()
+    for index in range(60):
+        model, fit_kwargs = learner.build(et.configuration(learner.name, index, learner.default, learner.space),
+                                          0, 2, None)
+        built.add((model.split_mode, model.target_metric))
+        assert set(fit_kwargs) == {'patience'}
+    assert built == {('fixed', 'cci'), ('learned', 'cci'), ('fixed', 'purity')}
+    default, _ = learner.build(learner.default, 0, 2, None)
+    assert (default.split_mode, default.target_metric) == ('fixed', 'cci')

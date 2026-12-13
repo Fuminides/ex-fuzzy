@@ -932,10 +932,17 @@ def _frc_build(rule_mode: str) -> Callable:
     return build
 
 
+#: FERL's ``split`` setting: how a split is placed and what chooses it. Learned splits are scored by the CCI only.
+FERL_SPLITS = {'fixed/cci': dict(split_mode='fixed', target_metric='cci'),
+               'learned/cci': dict(split_mode='learned', target_metric='cci'),
+               'fixed/gini': dict(split_mode='fixed', target_metric='purity')}
+
+
 def _ferl_build(config: dict, seed: int, n_classes: int, y_train, time_limit=None, anytime: bool = False) -> tuple:
     from ex_fuzzy.ferl import FERL
     settings = dict(config)
     patience = int(settings.pop('patience'))
+    settings.update(FERL_SPLITS[settings.pop('split')])
     return FERL(random_state=seed, **settings), dict(patience=patience)
 
 
@@ -1101,13 +1108,13 @@ def _equal_time_registry() -> dict:
                                         own + '; default = the KEEL benchmark\'s configuration', stops_itself=True))
     learners += [
         SearchedLearner('exfuzzy-ferl', 'FERL', 'exfuzzy', _ferl_build, size_ferl,
-                        dict(max_rules=15, max_depth=5, split_mode='fixed', n_partitions=3, min_improvement=0.01,
+                        dict(max_rules=15, max_depth=5, split='fixed/cci', n_partitions=3, min_improvement=0.01,
                              patience=3),
                         dict(max_rules=et.Int(5, 150, log=True), max_depth=et.Int(2, 12),
-                             split_mode=et.Choice(('fixed', 'learned')), n_partitions=et.Int(2, 5),
+                             split=et.Choice(tuple(FERL_SPLITS)), n_partitions=et.Int(2, 5),
                              min_improvement=et.Choice((0.0, 0.001, 0.01)), patience=et.Int(1, 16, log=True)),
                         own + '; spans the compact and medium operating points of the fuzzy_greedy_tree paper '
-                        '(FERL_PRESETS of benchmark_keel.py)'),
+                        '(FERL_PRESETS of benchmark_keel.py), plus its Gini criterion (FERL_SPLITS)'),
         SearchedLearner('exfuzzy-ferl-deep', keel.LABELS['exfuzzy-ferl-deep'], 'exfuzzy', _deep_ferl_build,
                         size_deep_ferl, dict(max_depth=12, min_leaf_w=2.0, n_boot=25, criterion='gini'),
                         dict(max_depth=et.Int(3, 16), min_leaf_w=et.Real(1.0, 32.0, log=True),
