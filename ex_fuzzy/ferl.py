@@ -4,6 +4,8 @@ Fast Evidential Rule Learning (FERL) for interpretable classification.
 This module is a native Ex-Fuzzy port of the fuzzy greedy rule-tree learner.
 FERL grows fuzzy rules greedily and turns their firing strengths into
 Dempster--Shafer evidence for point, interval, and set-valued predictions.
+Unlike the original, its Complete Classification Index measures the
+improvement in macro F1, not in accuracy.
 """
 from __future__ import annotations
 import copy
@@ -11,11 +13,13 @@ import copy
 import numpy as np
 
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.metrics import f1_score
 from sklearn.utils.validation import check_is_fitted
 from . import fuzzy_sets as fs
 from . import _evidence
 from . import utils
 from .ferl_partitions import learn_partitions_mdlp
+from ._fitness import _macro_f1
 
 
 
@@ -106,49 +110,50 @@ def _gini_index(y: np.array) -> float:
     return gini
 
 
-def _complete_classification_index(y: np.array, pre_yhat: np.array, new_yhat: np.array) -> float:
-    """
-    Compute the Complete Classification Index (CCI) to evaluate classification improvement.
+def _macro_f1_score(y_codes: np.ndarray, yhat_codes: np.ndarray, n_classes: int) -> float:
+    """Macro F1 of predicted against true class codes ``0 .. n_classes - 1`` (``_fitness._macro_f1``)."""
+    actual = np.bincount(y_codes, minlength=n_classes)
+    predicted = np.bincount(yhat_codes, minlength=n_classes)
+    true_positive = np.bincount(y_codes[y_codes == yhat_codes], minlength=n_classes)
+    return float(_macro_f1(true_positive, predicted, actual))
 
-    The CCI measures how much a new prediction strategy improves over a previous one
-    by analyzing the change in classification accuracy. It provides a metric for
-    evaluating whether a tree split or rule addition actually improves the overall
-    classification performance. The metric focuses on the improvement in accuracy
-    rather than absolute accuracy values.
+
+def _complete_classification_index(y: np.array, pre_yhat: np.array, new_yhat: np.array,
+                                   classes: np.ndarray = None) -> float:
+    """
+    Compute the Complete Classification Index (CCI): how much a new prediction improves on a previous one.
+
+    The improvement is measured in macro F1, the objective of Ex-Fuzzy's other rule learners, so that a
+    split that separates a rare class counts even when it does not change accuracy. It is relative:
+    ``(F1_new - F1_pre) / F1_pre``, or ``F1_new`` when ``F1_pre`` is 0.
 
     Args:
         y (np.array):
-            Array of true class labels for all samples.
+            True class labels.
         pre_yhat (np.array):
-            Array of predicted class labels from the previous/baseline classifier.
+            Labels predicted by the previous/baseline classifier.
         new_yhat (np.array):
-            Array of predicted class labels from the new/improved classifier.
+            Labels predicted by the new classifier.
+        classes (np.ndarray, optional):
+            The sorted class labels every label above belongs to (FERL passes ``classes_``). When omitted,
+            they are the labels that occur in the three arrays.
 
     Returns:
         float
-            CCI value representing the improvement in classification accuracy.
-            Positive values indicate improvement, negative values indicate degradation,
-            and zero indicates no change in performance.
+            Relative macro-F1 improvement: positive when the new prediction is better, negative when worse,
+            zero when equal.
     """
     if len(y) == 0:
         return 0.0
-
-    correct_pre = (y == pre_yhat)
-    correct_new = (y == new_yhat)
-
-    TP = np.mean(correct_pre & correct_new)  # True Positives: Correctly classified in both
-    TN = np.mean(~correct_pre & ~correct_new)  # True Negatives: Incorrectly classified in both
-    FP = np.mean(~correct_pre & correct_new)  # False Positives: Improved classification
-    FN = np.mean(correct_pre & ~correct_new)  # False Negatives: Worsened classification
-
-    improvement = np.mean(correct_new) - np.mean(correct_pre)
-
-    if np.mean(correct_pre) == 0.0:
-        improvement_percentage = np.mean(correct_new)
-    else:
-        improvement_percentage = improvement / np.mean(correct_pre)
-
-    return improvement_percentage
+    if classes is None:
+        classes = np.unique(np.concatenate([np.asarray(y), np.asarray(pre_yhat), np.asarray(new_yhat)]))
+    n_classes = len(classes)
+    y_codes = np.searchsorted(classes, y)
+    pre = _macro_f1_score(y_codes, np.searchsorted(classes, pre_yhat), n_classes)
+    new = _macro_f1_score(y_codes, np.searchsorted(classes, new_yhat), n_classes)
+    if pre == 0.0:
+        return new
+    return (new - pre) / pre
 
 
 def compute_purity(thresholded_truth_values: np.array, y: np.array) -> float:
@@ -222,13 +227,14 @@ def compute_fuzzy_purity(truth_values: np.array, y: np.array, minimum_coverage_t
         return weighted_gini
 
 
-def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, new_yhat: np.array, minimum_coverage_threshold: float = 0.0) -> float:
+def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, new_yhat: np.array,
+                      minimum_coverage_threshold: float = 0.0, classes: np.ndarray = None) -> float:
     """
     Compute the fuzzy Complete Classification Index (CCI) for evaluating split improvement.
 
     This function extends the CCI to handle fuzzy partitions by incorporating
     coverage requirements. It evaluates whether a fuzzy split provides sufficient
-    improvement in classification accuracy while meeting minimum coverage constraints.
+    improvement in macro F1 while meeting minimum coverage constraints.
     This is crucial for fuzzy decision trees where splits with very low coverage
     might overfit to small subsets of data.
 
@@ -243,6 +249,8 @@ def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, n
             Predicted class labels from the improved/new classifier.
         minimum_coverage_threshold (float, default=0.0):
             Minimum coverage ratio required for the split to be considered valid.
+        classes (np.ndarray, optional):
+            Sorted class labels, passed to :func:`_complete_classification_index`.
 
     Returns:
         float
@@ -251,14 +259,9 @@ def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, n
     """
     if len(truth_values) == 0 or np.sum(truth_values) == 0:
         return float(0.0)
-
-    cci_index =  _complete_classification_index(y, pre_yhat, new_yhat)
-    coverage = _calculate_coverage(truth_values, len(y))
-
-    if coverage < minimum_coverage_threshold: # Minimum coverage threshold
+    if _calculate_coverage(truth_values, len(y)) < minimum_coverage_threshold:
         return float(-1.0)
-    else:
-        return cci_index
+    return _complete_classification_index(y, pre_yhat, new_yhat, classes)
 
 
 class LearnedRampSet:
@@ -355,7 +358,8 @@ class FERL(BaseEstimator, ClassifierMixin):
             Cost-complexity parameter used by the explicit pruning methods.
         target_metric ({"cci", "purity"}, default="cci"):
             Greedy split criterion. CCI aligns compact-tree growth with the
-            classifier decision; purity uses weighted Gini impurity.
+            classifier decision, scoring each split by the relative gain in the
+            tree's training macro F1; purity uses weighted Gini impurity.
         sample_for_splits (bool, optional):
             Whether to evaluate split candidates on a sample of the training data.
             ``None`` enables sampling automatically above 50,000 rows.
@@ -534,7 +538,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         # candidate node's membership-weighted class distribution and re-taking
         # the argmax), instead of the legacy hard membership>0.01 override.
         # Enabled by default: aligns the split criterion with 'soft' inference
-        # and gives the best accuracy on the benchmark suite.
+        # and gave the best accuracy on the benchmark suite.
         self.consistent_cci = consistent_cci
 
         # Coverage-aware growth: when > 0, the split criterion is rewarded for
@@ -941,12 +945,12 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         This method is the core splitting criterion evaluator that examines every
         available fuzzy partition to find the split that maximizes classification
-        improvement. Unlike purity-based methods, CCI focuses on actual classification
-        accuracy improvement, making it more directly relevant to predictive performance.
+        improvement. Unlike purity-based methods, CCI scores the change in the tree's
+        predictions, measured in macro F1.
 
         The method creates temporary child nodes to evaluate how each potential split
-        would affect the overall tree's classification accuracy, using the skeleton
-        prediction as a baseline for comparison.
+        would affect the overall tree's macro F1, using the skeleton prediction as a
+        baseline for comparison.
 
         Args:
             node (dict):
@@ -1037,14 +1041,16 @@ class FERL(BaseEstimator, ClassifierMixin):
                         child_probs = self._class_probabilities(y_sample, full_path_membership)
                         new_pred = self._candidate_vote_prediction(
                             base_votes, full_path_membership, child_probs)
-                        cci = compute_fuzzy_cci(y_sample, full_path_membership, base_pred, new_pred, self.coverage_threshold)
+                        cci = compute_fuzzy_cci(y_sample, full_path_membership, base_pred, new_pred, self.coverage_threshold,
+                                                self.classes_)
                     else:
                         # Legacy: hard override of predictions for samples with
                         # significant membership in the candidate node.
                         skeleton_yhat_child = skeleton_yhat.copy()
                         significant_membership = full_path_membership > 0.01
                         skeleton_yhat_child[significant_membership] = child_prediction
-                        cci = compute_fuzzy_cci(y_sample, full_path_membership, skeleton_yhat, skeleton_yhat_child, self.coverage_threshold)
+                        cci = compute_fuzzy_cci(y_sample, full_path_membership, skeleton_yhat, skeleton_yhat_child,
+                                                self.coverage_threshold, self.classes_)
                     purity = compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold)
 
                     # Coverage-aware growth: reward reaching currently-uncovered
@@ -1186,7 +1192,7 @@ class FERL(BaseEstimator, ClassifierMixin):
                     child_probs = self._class_probabilities(y_sample, full)
                     new_pred = self._candidate_vote_prediction(
                         base_votes, full, child_probs)
-                    cci = compute_fuzzy_cci(y_sample, full, base_pred, new_pred, self.coverage_threshold)
+                    cci = compute_fuzzy_cci(y_sample, full, base_pred, new_pred, self.coverage_threshold, self.classes_)
                     if coverage_weight > 0.0 and n_uncovered > 0:
                         cci = cci + coverage_weight * np.mean(full[uncovered_mask] > 1e-3)
                     purity = compute_fuzzy_purity(full, y_sample, self.coverage_threshold)
@@ -1217,7 +1223,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         Recursively find the best node for splitting using CCI-based evaluation.
 
         This method traverses the tree to find the node that would provide the
-        maximum improvement in classification accuracy when split. It uses the
+        maximum improvement in macro F1 when split. It uses the
         Complete Classification Index as the primary criterion, with purity
         as a tiebreaker when CCI values are equal.
 
@@ -3223,7 +3229,7 @@ class FERL(BaseEstimator, ClassifierMixin):
 
     def fit_with_pruning(self, X: np.array, y: np.array, X_val: np.array = None, y_val: np.array = None):
         """
-        Fit the tree and apply cost-complexity pruning.
+        Fit the tree and apply cost-complexity pruning, at the alpha with the best validation macro F1.
 
         Args:
             X (np.array):
@@ -3234,6 +3240,10 @@ class FERL(BaseEstimator, ClassifierMixin):
                 Validation data for selecting optimal alpha. If None, uses training data.
             y_val (np.array, optional):
                 Validation labels for selecting optimal alpha. If None, uses training labels.
+
+        Returns:
+            tuple[float, float]
+                The chosen alpha and its validation macro F1.
         """
         # First, build the full tree
         self.fit(X, y)
@@ -3259,8 +3269,8 @@ class FERL(BaseEstimator, ClassifierMixin):
             # Prune with this alpha
             self.cost_complexity_pruning(X, y, alpha)
 
-            # Evaluate on validation data
-            score = self.score(X_val, y_val)
+            # Evaluate on validation data, in macro F1 like the split criterion
+            score = f1_score(y_val, self.predict(X_val), average='macro')
 
             if score > best_score:
                 best_score = score

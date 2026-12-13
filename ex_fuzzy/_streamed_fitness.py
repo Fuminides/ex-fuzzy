@@ -352,7 +352,7 @@ def score_candidate(decoded, firing_rows: Callable, y: np.ndarray, n_classes: in
         summation: NumPy's summation order, from :meth:`Summation.measure`.
 
     Returns:
-        the objective, the ``(accuracy, compactness)`` pair with ``pareto``, or
+        the objective, the ``(quality, compactness)`` pair with ``pareto``, or
         None when ``firing_rows`` returns None.
     """
     n_rules = len(decoded.consequents)

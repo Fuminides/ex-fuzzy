@@ -230,7 +230,7 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     """
     Objective value for a decoded candidate, or None if unsupported.
 
-    With ``pareto`` it returns ``(accuracy, compactness)``, as
+    With ``pareto`` it returns ``(quality, compactness)``, as
     ``_fitness.score_rulebase`` does.
 
     Mirrors ``_fitness.score_rulebase`` step by step, including pruning on the

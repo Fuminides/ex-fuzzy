@@ -106,7 +106,10 @@ such as low, medium, and high. This usually produces the most compact model.
 ``split_mode="learned"`` learns a data-driven split location and represents it
 with two soft ramps. With ``learned_width="bootstrap"``, repeated bootstrap cut
 estimates determine the ramp width: stable cuts become sharper and uncertain
-cuts remain wider. Learned splits are chosen by CCI; combining them with
+cuts remain wider. Learned splits are chosen by CCI, the Complete
+Classification Index, which scores a split by the relative gain in the tree's
+training macro F1 (so a split that isolates a rare class counts even when the
+accuracy does not change); combining learned splits with
 ``target_metric="purity"`` raises ``ValueError``.
 
 The configuration below is the *medium* operating point of the FERL paper: a

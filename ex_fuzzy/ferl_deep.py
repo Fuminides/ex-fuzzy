@@ -12,7 +12,9 @@ the same Dempster--Shafer combination rules as FERL.
 
 The estimator is a port of ``LearnedFuzzyTree`` from the ``fuzzy_greedy_tree``
 repository, the model its paper reports as FERL-deep. For the same data and
-seed it grows the same tree and makes the same predictions.
+seed it grows the same tree and makes the same predictions with the default
+Gini criterion. Its CCI criterion measures macro F1 where the original measures
+accuracy.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.utils.validation import check_is_fitted
 
 from . import _evidence
+from ._fitness import _macro_f1
 
 EPS = 1e-9
 
@@ -30,10 +33,11 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
     Return ``(gain, threshold)`` for the best crisp cut on one feature.
 
     ``criterion='gini'`` maximizes the weighted-Gini impurity reduction.
-    ``criterion='cci'`` maximizes the Complete Classification Index: the
-    accuracy gain of the two children's majority classes over the parent's
-    single majority, with a tiny Gini term to break ties. All candidate cuts are
-    evaluated at once from cumulative class weights.
+    ``criterion='cci'`` maximizes the Complete Classification Index: the gain in
+    the node's weighted macro F1 when its single majority class is replaced by
+    its two children's majority classes, floored at 0, with a tiny Gini term to
+    break ties. All candidate cuts are evaluated at once from cumulative class
+    weights.
     """
     order = np.argsort(x, kind="mergesort")
     xs = x[order]
@@ -55,8 +59,14 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
     gini_r = 1.0 - ((r / Wr[:, None]) ** 2).sum(1)
     gini_gain = parent - (Wl / W * gini_l + Wr / W * gini_r)  # (m,)
     if criterion == "cci":
-        cci = (l.max(1) + r.max(1) - tot.max()) / W          # >= 0 always
-        gain = cci + 1e-6 * np.clip(gini_gain, 0.0, None)
+        classes = np.arange(tot.shape[0])
+        hit_l = l.argmax(1)[:, None] == classes                  # (m, C): each child's majority class
+        hit_r = r.argmax(1)[:, None] == classes
+        children = _macro_f1(l * hit_l + r * hit_r, Wl[:, None] * hit_l + Wr[:, None] * hit_r,
+                             np.broadcast_to(tot, l.shape))
+        hit = classes == tot.argmax()
+        before = _macro_f1(tot * hit, W * hit, tot)
+        gain = np.clip(children - before, 0.0, None) + 1e-6 * np.clip(gini_gain, 0.0, None)
     else:
         gain = gini_gain
     k = int(np.argmax(gain))
@@ -91,7 +101,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
             half-width ``c`` times the node's weighted feature standard deviation.
         criterion ({"gini", "cci"}, default="gini"):
             Split criterion. Gini is the stronger choice once split locations are
-            learned; CCI favors changes to the majority class.
+            learned; CCI favors cuts that raise the node's macro F1.
         bounded_support (bool, default=True):
             Gate each split to the node's training range on its feature, widened on
             both sides by ``oob_margin`` times that range. Far out-of-distribution

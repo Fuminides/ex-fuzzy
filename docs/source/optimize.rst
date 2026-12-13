@@ -111,8 +111,8 @@ The ``algorithm`` argument chooses how the search treats compactness:
    clf.select_pareto_solution(-1)  # the most compact solution
    y_pred = clf.predict(X_test)
 
-``pareto_front_`` is ordered from the most accurate solution on the training
-data to the most compact. ``fit`` selects the most accurate one, at index 0, and
+``pareto_front_`` is ordered from the solution with the best training macro F1
+to the most compact. ``fit`` selects the best one, at index 0, and
 ``select_pareto_solution`` switches the classifier to any other: its rule base,
 its evaluation, ``performance`` and, when the partitions were optimized, its
 fuzzy partitions. Each entry holds the training ``fitness``, the number of
@@ -134,7 +134,7 @@ the search, or ``patience=None`` to run the full generation budget.
 The score cutoff applies to stopping. The classifier can still return
 solutions below the cutoff in ``pareto_front_``.
 
-**What to expect.** Even the most accurate solution on the front is usually
+**What to expect.** Even the best-scoring solution on the front is usually
 smaller than the genetic algorithm's rule base. On 61 KEEL datasets, at the same
 search budget and with the objective of an earlier version, it had about half
 the conditions and a third fewer rules, for about one point less test accuracy.
