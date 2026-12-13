@@ -33,8 +33,14 @@ Performance
     the samples a candidate changes. A candidate costs 0.14-0.56 of the old accuracy CCI's cost.
   - ``_majority_class`` maps labels to indices with ``searchsorted`` instead of a Python loop, and both scans
     reuse the codes. A ``target_metric='purity'`` fit on 38,000 rows takes 9 s instead of 154 s.
-  - Every tree is identical to the bit with both criteria, with fixed, learned and Cython paths, and with
-    binary, multiclass and string labels.
+  - With ``target_metric='purity'``, each node keeps its scan until it is split, so an iteration scans only
+    the changed nodes, not the whole tree. A node's scan scores all fuzzy sets of a feature at once and
+    computes the majority class only for the winning split.
+  - The bound on the best coverage still reachable is computed only for a positive ``coverage_threshold``.
+    At the default of 0 it can never stop the loop, yet it recomputed every membership on every iteration.
+  - Every tree is identical to the bit with both criteria, with fixed, learned and Cython paths, with
+    multiway splits, and with binary, multiclass and string labels. With split sampling (more than 50,000
+    rows), purity fits draw fewer samples, so their seeded trees change.
 
 [3.5.0] - 2026-11-10
 ====================
