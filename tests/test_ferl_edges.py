@@ -571,3 +571,71 @@ def test_cci_from_class_codes_recounts_only_changes_and_matches_to_the_bit():
     y, before, after = np.array([0, 1]), np.array([1, 0]), np.array([0, 0])
     gain = ferl_module._cci_from_codes(y, before, after, np.bincount(y), ferl_module._f1_counts(y, before, 2))
     assert gain == ferl_module._complete_classification_index(y, before, after) == pytest.approx(1 / 3)
+
+
+def _gini_data(n=600, seed=5):
+    rng = np.random.default_rng(seed)
+    X = rng.random((n, 4))
+    y = np.where(X[:, 0] + 0.3 * rng.random(n) > 0.9, 2, (X[:, 1] > 0.6).astype(int))
+    return X, np.array(["low", "mid", "high"])[y]
+
+
+def test_batched_gini_scan_picks_what_scoring_each_candidate_would():
+    X, y = _gini_data()
+    model = FERL(n_partitions=4, max_rules=6, target_metric="purity", coverage_threshold=0.05, random_state=0)
+    model.fit(X, y, patience=6)
+    memberships = model._get_cached_memberships(X)
+    for node in [model._root, *model.node_dict_access.values()]:
+        if node["depth"] >= model.max_depth:
+            continue
+        improvement = model._node_purity_checks(node, X, y)
+        father = ferl_module.compute_fuzzy_purity(node["existing_membership"], y, model.coverage_threshold)
+        best, choice = -np.inf, (-1, -1)
+        for feature, sets in enumerate(memberships.values()):
+            for index in range(len(sets)):
+                if node["father_path"][feature][index] and node["child_splits"][feature][index]:
+                    truth = sets[index] * node["existing_membership"]
+                    gain = father - ferl_module.compute_fuzzy_purity(truth, y, model.coverage_threshold)
+                    if gain > best:
+                        best, choice = gain, (feature, index)
+        assert improvement == best
+        cache = node["aux_purity_cache"]
+        assert (cache["feature"], cache["fuzzy_set"]) == choice
+        if choice[0] != -1:
+            truth = memberships[choice[0]][choice[1]] * node["existing_membership"]
+            assert cache["child_decision"] == model._majority_class(y, truth)
+            assert cache["coverage"] == ferl_module._calculate_coverage(truth, len(y))
+
+
+def test_gini_tree_from_cached_scans_equals_rescanning_every_node(monkeypatch):
+    X, y = _gini_data(seed=9)
+    kwargs = dict(n_partitions=3, max_rules=25, max_depth=6, min_improvement=0.0, target_metric="purity",
+                  random_state=0)
+    cached = FERL(**kwargs).fit(X, y, patience=25)
+    scan = FERL._get_best_node_split
+
+    def rescan(self, node, X, y):
+        node.pop("_purity_scan", None)
+        return scan(self, node, X, y)
+
+    monkeypatch.setattr(FERL, "_get_best_node_split", rescan)
+    rescanned = FERL(**kwargs).fit(X, y, patience=25)
+    assert cached.tree_rules == rescanned.tree_rules > 3
+    assert list(cached.node_dict_access) == list(rescanned.node_dict_access)
+    np.testing.assert_array_equal(cached.predict_proba(X), rescanned.predict_proba(X))
+    assert all("_purity_scan" not in node for node in [cached._root, *cached.node_dict_access.values()])
+
+
+def test_coverage_bound_is_computed_only_for_a_positive_threshold(monkeypatch):
+    calls = []
+
+    def bound(self, X, y, sample_weight=None):
+        calls.append(1)
+        return 0.0
+
+    monkeypatch.setattr(FERL, "_get_best_possible_coverage", bound)
+    X, y = _gini_data()
+    FERL(n_partitions=3, max_rules=10, target_metric="purity", random_state=0).fit(X, y)
+    assert calls == []  # with threshold 0, no coverage can stop the loop
+    FERL(n_partitions=3, max_rules=10, target_metric="purity", coverage_threshold=0.01, random_state=0).fit(X, y)
+    assert len(calls) == 1  # a bound below the threshold stops the loop after the first split

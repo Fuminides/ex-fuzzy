@@ -779,12 +779,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_feature = -1
         best_fuzzy_set = -1
         best_coverage = 0.0
+        child_decision = None
         father_purity = compute_fuzzy_purity(existing_membership, y_sample, self.coverage_threshold)
-        y_codes = self._label_codes(y_sample)
-
-        # For debugging, create cache structures that accommodate variable fuzzy set counts
-        debug_cache = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
-        coverage_cache = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
 
         # OPTIMIZATION: Use cached memberships instead of recomputing
         if use_sampling and X.shape[0] > self.sample_size:
@@ -798,27 +794,41 @@ class FERL(BaseEstimator, ClassifierMixin):
         else:
             cached_memberships = self._get_cached_memberships(X_sample)
 
+        # Every allowed fuzzy set of a feature is scored at once, with the arithmetic of compute_fuzzy_purity:
+        # the membership products, each candidate's total (a row sum in sample order) and each class's weight (a
+        # row sum over that class's samples, in sample order: a stable sort by class makes them contiguous), so
+        # every score is the same to the bit. NumPy sums a row in the order of a 1-D sum only in a C-contiguous
+        # array, hence the copies. Classes are those present in y_sample, as _weighted_gini_index.
+        n = len(y_sample)
+        y_codes = self._label_codes(y_sample)
+        order = np.argsort(y_codes, kind='stable')
+        present = np.unique(y_codes)
+        starts = np.searchsorted(y_codes[order], present)
+        ends = np.append(starts[1:], n)
         for feature in range(n_features):
-            for fz_index in range(len(self.fuzzy_partitions_[feature])):
-                if actual_path[feature][fz_index]:
-                    # Use cached membership
-                    memberships = cached_memberships[feature][fz_index]
-                    full_path_membership = memberships * existing_membership
+            allowed = np.flatnonzero(actual_path[feature])
+            if allowed.size == 0:
+                continue
+            weighted = cached_memberships[feature][allowed] * existing_membership
+            totals = weighted.sum(axis=1)
+            by_class = np.ascontiguousarray(weighted[:, order])
+            class_weights = np.stack([np.ascontiguousarray(by_class[:, a:b]).sum(axis=1)
+                                      for a, b in zip(starts, ends)], axis=1)
+            coverage = totals / n
+            with np.errstate(invalid='ignore', divide='ignore'):
+                gini = 1.0 - np.sum((class_weights / totals[:, None]) ** 2, axis=1)
+                purity = np.where((totals == 0) | (coverage < self.coverage_threshold), np.inf, gini)
+                improvement = father_purity - purity
+            for position, fz_index in enumerate(allowed):  # the first strict maximum, in candidate order
+                if improvement[position] > best_purity_improvement:
+                    best_purity_improvement = float(improvement[position])
+                    best_feature = feature
+                    best_fuzzy_set = int(fz_index)
+                    best_coverage = float(coverage[position])
 
-                    purity = compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold)
-                    debug_cache[feature][fz_index] = purity
-                    coverage = _calculate_coverage(full_path_membership, len(y_sample))
-                    coverage_cache[feature][fz_index] = coverage
-                    purity_improvement = father_purity - purity
-
-                    node_prediction = self._majority_from_codes(y_codes, full_path_membership)
-
-                    if purity_improvement > best_purity_improvement:
-                        best_purity_improvement = purity_improvement
-                        best_feature = feature
-                        best_fuzzy_set = fz_index
-                        best_coverage = coverage
-                        child_decision = node_prediction
+        if best_feature != -1:
+            child_decision = self._majority_from_codes(
+                y_codes, cached_memberships[best_feature][best_fuzzy_set] * existing_membership)
 
         if best_feature != -1:
             node['aux_purity_cache'] = {
@@ -864,7 +874,15 @@ class FERL(BaseEstimator, ClassifierMixin):
                 Tuple containing the best purity improvement value and the name
                 of the node that should be split to achieve this improvement.
         """
-        best_purity_improvement = self._node_purity_checks(node_father, X, y)
+        # A node's purity scan reads only the node (its membership, paths and depth), and a split changes only the
+        # node it splits (_split_node, _expand_multiway drop its result), so every other node keeps its last scan:
+        # an iteration scans the new nodes instead of the whole tree.
+        scan = node_father.get('_purity_scan')
+        if scan is None:
+            best_purity_improvement = self._node_purity_checks(node_father, X, y)
+            node_father['_purity_scan'] = (best_purity_improvement, node_father['aux_purity_cache'])
+        else:
+            best_purity_improvement, node_father['aux_purity_cache'] = scan
         best_node = node_father['name']
 
         if 'children' in node_father:
@@ -1360,6 +1378,7 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         # Update parent's child_splits to mark this fuzzy set as used
         node['child_splits'][best_feature][best_fuzzy_set] = False
+        node.pop('_purity_scan', None)
 
         # Create child's father_path (copy parent's father_path and mark this fuzzy set as unavailable)
         child_actual_path = [path.copy() for path in node['father_path']]
@@ -1470,6 +1489,7 @@ class FERL(BaseEstimator, ClassifierMixin):
             child_path = [p.copy() for p in node['father_path']]
             child_path[feat][fs] = False
             node['child_splits'][feat][fs] = False
+            node.pop('_purity_scan', None)
             new_node = {
                 'depth': node['depth'] + 1,
                 'existing_membership': cem,
@@ -1654,7 +1674,9 @@ class FERL(BaseEstimator, ClassifierMixin):
                 self._split_node(node_to_split, X, y)
                 if self.multiway_splits:
                     self._expand_multiway(node_to_split, X, y)
-                best_coverage_achievable = self._get_best_possible_coverage(X, y)
+                # A coverage is never negative, so with no positive threshold the bound cannot stop the loop.
+                if self.coverage_threshold > 0:
+                    best_coverage_achievable = self._get_best_possible_coverage(X, y)
                 # Invalidate cached prediction since tree structure changed
                 baseline_prediction = None
 
@@ -1670,6 +1692,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._coverage_cache = {}
         self._gini_cache = {}
         self._prediction_cache = None
+        for node in [self._root, *self.node_dict_access.values()]:
+            node.pop('_purity_scan', None)
         self._last_X_shape = None
 
 
