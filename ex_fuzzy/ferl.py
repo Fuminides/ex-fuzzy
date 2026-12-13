@@ -156,6 +156,35 @@ def _complete_classification_index(y: np.array, pre_yhat: np.array, new_yhat: np
     return (new - pre) / pre
 
 
+def _f1_counts(y_codes: np.ndarray, yhat_codes: np.ndarray, n_classes: int) -> tuple:
+    """Per-class true positives and predictions of class codes, the counts macro F1 is built from."""
+    return (np.bincount(y_codes[y_codes == yhat_codes], minlength=n_classes),
+            np.bincount(yhat_codes, minlength=n_classes))
+
+
+def _cci_from_codes(y_codes: np.ndarray, pre_codes: np.ndarray, new_codes: np.ndarray, actual: np.ndarray,
+                    pre_counts: tuple) -> float:
+    """
+    :func:`_complete_classification_index` from class codes, with the previous prediction's counts
+    (:func:`_f1_counts`) given: only the samples whose prediction changed are recounted. The counts are
+    integers, so the result is the same to the bit.
+    """
+    changed = np.flatnonzero(pre_codes != new_codes)
+    if changed.size == 0:
+        return 0.0
+    n_classes = len(actual)
+    true_positive, predicted = pre_counts
+    truth, old, new = y_codes[changed], pre_codes[changed], new_codes[changed]
+    new_predicted = predicted - np.bincount(old, minlength=n_classes) + np.bincount(new, minlength=n_classes)
+    new_true_positive = (true_positive - np.bincount(truth[truth == old], minlength=n_classes)
+                         + np.bincount(truth[truth == new], minlength=n_classes))
+    before = float(_macro_f1(true_positive, predicted, actual))
+    after = float(_macro_f1(new_true_positive, new_predicted, actual))
+    if before == 0.0:
+        return after
+    return (after - before) / before
+
+
 def compute_purity(thresholded_truth_values: np.array, y: np.array) -> float:
     """
     Compute the purity of a dataset split using the Gini index (crisp/hard split case).
@@ -862,7 +891,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         Returns:
             dict
                 Context with the (optionally sampled) data, cached memberships, the
-                baseline hard prediction, and the baseline soft-vote sums/prediction.
+                baseline hard prediction, the baseline soft-vote sums, and the class
+                codes and macro-F1 counts of both baselines.
         """
         use_sampling = self.sample_for_splits
         if use_sampling is None:
@@ -891,10 +921,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         if consistent:
             base_votes, base_total = self._predict_proba_all_nodes(
                 X_sample, ones_mask, return_votes=True)
-            base_pred = self.classes_[np.argmax(base_votes, axis=1)]
         else:
             base_votes = None
-            base_pred = None
             base_total = None
 
         # Coverage-aware growth: mark samples the current tree does not cover
@@ -907,6 +935,12 @@ class FERL(BaseEstimator, ClassifierMixin):
         else:
             uncovered_mask = None
 
+        # Class codes and macro-F1 counts of the baseline predictions, shared by every candidate of the scan.
+        n_classes = len(self.classes_)
+        y_codes = np.searchsorted(self.classes_, y_sample)
+        skeleton_codes = np.searchsorted(self.classes_, skeleton_yhat)
+        base_codes = np.argmax(base_votes, axis=1) if consistent else None
+
         return {
             'sample_indices': sample_indices,
             'X_sample': X_sample,
@@ -915,8 +949,13 @@ class FERL(BaseEstimator, ClassifierMixin):
             'skeleton_yhat': skeleton_yhat,
             'consistent': consistent,
             'base_votes': base_votes,
-            'base_pred': base_pred,
             'uncovered_mask': uncovered_mask,
+            'y_codes': y_codes,
+            'class_counts': np.bincount(y_codes, minlength=n_classes),
+            'skeleton_codes': skeleton_codes,
+            'skeleton_counts': _f1_counts(y_codes, skeleton_codes, n_classes),
+            'base_codes': base_codes,
+            'base_counts': None if base_codes is None else _f1_counts(y_codes, base_codes, n_classes),
         }
 
 
@@ -925,19 +964,29 @@ class FERL(BaseEstimator, ClassifierMixin):
         from ._ferl_backend import load_kernels
         return load_kernels()
 
-    def _candidate_vote_prediction(self, base_votes, membership, probabilities):
-        """Simulate one candidate without changing probability or tie semantics."""
+    def _split_cci(self, ctx: dict, truth_values: np.ndarray, new_codes: np.ndarray, baseline: str) -> float:
+        """
+        :func:`compute_fuzzy_cci` of a candidate, from the class codes of its predictions against the scan's
+        ``baseline`` predictions (``'base'``: soft votes; ``'skeleton'``: the tree's hard predictions).
+        """
+        if len(truth_values) == 0 or np.sum(truth_values) == 0:
+            return float(0.0)
+        if _calculate_coverage(truth_values, len(truth_values)) < self.coverage_threshold:
+            return float(-1.0)
+        return _cci_from_codes(ctx['y_codes'], ctx[f'{baseline}_codes'], new_codes, ctx['class_counts'],
+                               ctx[f'{baseline}_counts'])
+
+    def _candidate_vote_codes(self, base_votes, membership, probabilities):
+        """Class codes (positions in ``classes_``) of one simulated candidate's soft-vote predictions."""
         if self.backend == "cython":
             kernels = self._load_native_kernels()
-            indices = kernels.added_vote_argmax(
+            return kernels.added_vote_argmax(
                 np.ascontiguousarray(base_votes, dtype=np.float64),
                 np.ascontiguousarray(membership, dtype=np.float64),
                 np.ascontiguousarray(probabilities, dtype=np.float64),
             )
-        else:
-            votes = base_votes + membership[:, None] * probabilities[None, :]
-            indices = np.argmax(votes, axis=1)
-        return self.classes_[indices]
+        votes = base_votes + membership[:, None] * probabilities[None, :]
+        return np.argmax(votes, axis=1)
 
     def _node_cci_checks(self, node, X: np.array, y: np.array, ctx: dict = None) -> float:
         """
@@ -988,10 +1037,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         sample_indices = ctx['sample_indices']
         y_sample = ctx['y_sample']
         cached_memberships = ctx['cached_memberships']
-        skeleton_yhat = ctx['skeleton_yhat']
         consistent = ctx['consistent']
         base_votes = ctx['base_votes']
-        base_pred = ctx['base_pred']
         uncovered_mask = ctx.get('uncovered_mask')
         coverage_weight = getattr(self, 'coverage_weight', 0.0)
         n_uncovered = int(uncovered_mask.sum()) if uncovered_mask is not None else 0
@@ -1039,18 +1086,14 @@ class FERL(BaseEstimator, ClassifierMixin):
                         # Simulate adding this candidate node in the soft-vote space:
                         # add its membership-weighted class distribution and re-argmax.
                         child_probs = self._class_probabilities(y_sample, full_path_membership)
-                        new_pred = self._candidate_vote_prediction(
-                            base_votes, full_path_membership, child_probs)
-                        cci = compute_fuzzy_cci(y_sample, full_path_membership, base_pred, new_pred, self.coverage_threshold,
-                                                self.classes_)
+                        new_codes = self._candidate_vote_codes(base_votes, full_path_membership, child_probs)
+                        cci = self._split_cci(ctx, full_path_membership, new_codes, 'base')
                     else:
                         # Legacy: hard override of predictions for samples with
                         # significant membership in the candidate node.
-                        skeleton_yhat_child = skeleton_yhat.copy()
-                        significant_membership = full_path_membership > 0.01
-                        skeleton_yhat_child[significant_membership] = child_prediction
-                        cci = compute_fuzzy_cci(y_sample, full_path_membership, skeleton_yhat, skeleton_yhat_child,
-                                                self.coverage_threshold, self.classes_)
+                        child_codes = ctx['skeleton_codes'].copy()
+                        child_codes[full_path_membership > 0.01] = np.searchsorted(self.classes_, child_prediction)
+                        cci = self._split_cci(ctx, full_path_membership, child_codes, 'skeleton')
                     purity = compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold)
 
                     # Coverage-aware growth: reward reaching currently-uncovered
@@ -1124,7 +1167,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         y_sample = ctx['y_sample']
         sample_indices = ctx['sample_indices']
         base_votes = ctx['base_votes']
-        base_pred = ctx['base_pred']
         uncovered_mask = ctx.get('uncovered_mask')
         coverage_weight = getattr(self, 'coverage_weight', 0.0)
         n_uncovered = int(uncovered_mask.sum()) if uncovered_mask is not None else 0
@@ -1190,9 +1232,8 @@ class FERL(BaseEstimator, ClassifierMixin):
                     if coverage < self.coverage_threshold:
                         continue
                     child_probs = self._class_probabilities(y_sample, full)
-                    new_pred = self._candidate_vote_prediction(
-                        base_votes, full, child_probs)
-                    cci = compute_fuzzy_cci(y_sample, full, base_pred, new_pred, self.coverage_threshold, self.classes_)
+                    new_codes = self._candidate_vote_codes(base_votes, full, child_probs)
+                    cci = self._split_cci(ctx, full, new_codes, 'base')
                     if coverage_weight > 0.0 and n_uncovered > 0:
                         cci = cci + coverage_weight * np.mean(full[uncovered_mask] > 1e-3)
                     purity = compute_fuzzy_purity(full, y_sample, self.coverage_threshold)
