@@ -90,6 +90,25 @@ Performance
   - Measured in CPU time at background priority, a fit with optimised partitions takes 0.26 to 0.55 of its
     former time on ten tasks of 479 to 25,000 rows and 0.83 at 100 rows; a fit with fixed partitions takes
     0.81 to 0.93; Type-2 fits take what they took. Timings on idle cores are pending.
+- **BaseFuzzyRulesRegressor** (genetic search), scoring of a candidate. Every score, the search, the fitted
+  model and its predictions are identical to the bit, and so is the PyTorch objective:
+
+  - The memberships are laid out once as a table of one row per term, and a rule's conditions are gathered
+    as whole rows; a population is decoded in one pass.
+  - Mamdani defuzzification folds the clipped output sets into a running maximum, so its memory no longer
+    grows with the number of output sets.
+  - In the ``sufficient`` mode with crisp consequents a sample is predicted from its strongest rule, without
+    a samples by rules matrix.
+  - A chromosome scored before in the same fit, in an earlier generation or earlier in the same population,
+    is not scored again.
+  - With ``unique_antecedents=True`` repeated rules are found from one integer per rule for the whole
+    population.
+  - Measured in CPU time at background priority, a fit with crisp consequents takes 0.31 to 0.58 of its
+    former time on seven fits of 150 to 20,000 rows, and a fit with fuzzy consequents 0.69 to 0.88 on three.
+    One step is not a gain everywhere: the running maximum is 1.23 to 1.41 times quicker on four shapes and
+    0.95 to 0.97 times on 3,000 rows with 60 rules and 5 output sets. Timings on idle cores are pending.
+  - The class attribute ``condition_gather_elements`` and the method ``_gathers_conditions`` of the regression
+    problem are removed: the objective has one gather.
 - **Rule protocol** (``rule_report``, ``rule_evidence``) and imported models. Reports, evidence, p-values and
   the random stream are identical to the bit:
 
