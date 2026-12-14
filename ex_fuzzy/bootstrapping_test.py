@@ -95,15 +95,37 @@ def generate_random_rules(nAnts: int, nRules: int, n_linguistic_variables: int, 
         a list of tuples with the antecedents and consequents of the rules.
     """
     rules = []
+    bound = _term_bound(n_linguistic_variables)
     for i in range(nRules):
-        antecedents = []
-        for j in range(nAnts):
-            antecedents.append(np.random.randint(-1, n_linguistic_variables, size=1)[0])
-        
+        if bound is not None and nAnts > 0:
+            # One draw per antecedent used to be one call each; the legacy generator gives the same values, and
+            # leaves the same state, for a batch of nAnts as for nAnts calls of size 1 (tests/test_evaluation_speedups.py).
+            antecedents = list(np.random.randint(-1, bound, size=nAnts))
+        else:
+            antecedents = []
+            for j in range(nAnts):
+                antecedents.append(np.random.randint(-1, n_linguistic_variables, size=1)[0])
+
         consequent = np.random.choice(class_names)
         rules.append((antecedents, consequent))
-    
+
     return rules
+
+
+def _term_bound(n_linguistic_variables):
+    """
+    The exclusive upper bound ``np.random.randint(-1, n_linguistic_variables, size=1)`` draws below: the number itself,
+    or, for a list with one count per variable, its first entry (the call broadcasts the list against a draw of
+    size one). None for anything else, which keeps the call as it was.
+    """
+    if np.ndim(n_linguistic_variables) == 0:
+        bound = n_linguistic_variables
+    elif np.ndim(n_linguistic_variables) == 1 and len(n_linguistic_variables) > 0:
+        bound = n_linguistic_variables[0]
+    else:
+        return None
+
+    return bound if isinstance(bound, (int, np.integer)) and not isinstance(bound, (bool, np.bool_)) else None
 
 
 def membership_randomrule(rule, X: np.array, fuzzy_variables: list[fs.fuzzyVariable]):

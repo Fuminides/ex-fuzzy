@@ -349,3 +349,71 @@ class TestColumnPermutations:
             rng = np.random.default_rng(5)
             errors = [np.mean(master.predict(pt._permute_within_classes(data, y, rng)) != y) for _ in range(3)]
             assert pt.permute_columns_class_test(master, data, y, k=3, r=1, random_state=5) == _slow_p_value(errors, og)
+
+
+# ------------------------------------------------------------------------------------------------ null distribution
+def _slow_random_rules(n_ants, n_rules, bounds, class_names):
+    """generate_random_rules as it was: one generator call per antecedent."""
+    out = []
+    for _ in range(n_rules):
+        antecedents = [np.random.randint(-1, bounds, size=1)[0] for _ in range(n_ants)]
+        out.append((antecedents, np.random.choice(class_names)))
+    return out
+
+
+class TestRandomRules:
+    """EVAL-12: the antecedents of a random rule come from one draw, with the stream of one call each."""
+
+    @pytest.mark.parametrize('bound', [1, 2, 3, 7, 300, 2 ** 33])
+    @pytest.mark.parametrize('n', [1, 5, 40])
+    def test_a_batch_of_draws_is_the_draws_one_at_a_time_in_numpy(self, bound, n):
+        # The speed-up relies on this of the legacy generator: same values, same state afterwards.
+        for bounds in ([bound] * 4, bound):
+            np.random.seed(17)
+            singles = [np.random.randint(-1, bounds, size=1)[0] for _ in range(n)]
+            single_state = np.random.get_state()
+            np.random.seed(17)
+            batch = np.random.randint(-1, bound, size=n)
+            batch_state = np.random.get_state()
+            assert singles == list(batch)
+            assert single_state[0] == batch_state[0] and np.array_equal(single_state[1], batch_state[1])
+            assert single_state[2:] == batch_state[2:]
+            assert batch.dtype == np.asarray(singles).dtype
+
+    @pytest.mark.parametrize('bounds', [[3, 3, 2, 3], [4, 2, 5, 3], 3, (2, 2, 2, 2), np.array([5, 2, 2, 2])])
+    @pytest.mark.parametrize('classes', [np.array([0, 1]), np.arange(5), np.array(['a', 'bb', 'c'])])
+    def test_random_rules_equal_the_draws_one_antecedent_at_a_time(self, bounds, classes):
+        np.random.seed(3)
+        expected = _slow_random_rules(4, 12, bounds, classes)
+        expected_state = np.random.get_state()
+        np.random.seed(3)
+        got = bt.generate_random_rules(4, 12, bounds, classes)
+        got_state = np.random.get_state()
+        assert len(got) == len(expected)
+        for (antecedents, consequent), (slow_antecedents, slow_consequent) in zip(got, expected):
+            assert antecedents == slow_antecedents and consequent == slow_consequent
+            assert all(type(code) is np.int64 for code in antecedents)
+            assert type(consequent) is type(slow_consequent)
+        assert np.array_equal(got_state[1], expected_state[1]) and got_state[2:] == expected_state[2:]
+
+    def test_only_the_first_count_bounds_the_codes(self):
+        # As the call has always done: the other variables' counts are not read.
+        np.random.seed(0)
+        codes = {code for antecedents, _ in bt.generate_random_rules(3, 200, [2, 9, 9], np.array([0, 1]))
+                 for code in antecedents}
+        assert codes == {-1, 0, 1}
+
+    def test_unusual_bounds_keep_the_old_calls(self):
+        assert bt._term_bound([]) is None and bt._term_bound([3.0, 3.0]) is None and bt._term_bound(True) is None
+        assert bt._term_bound([[3]]) is None
+        for bounds in ([3.0, 3.0, 3.0], [0, 0, 0]):
+            np.random.seed(1)
+            expected = _slow_random_rules(3, 4, bounds, np.array([0, 1]))
+            np.random.seed(1)
+            got = bt.generate_random_rules(3, 4, bounds, np.array([0, 1]))
+            assert [(list(a), c) for a, c in got] == [(list(a), c) for a, c in expected]
+
+    def test_no_antecedents_and_no_rules(self):
+        np.random.seed(2)
+        assert bt.generate_random_rules(0, 3, [3], np.array([0, 1]))[0][0] == []
+        assert bt.generate_random_rules(4, 0, [3], np.array([0, 1])) == []
