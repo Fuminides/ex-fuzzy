@@ -88,6 +88,201 @@ def test_selection_keeps_a_minority_rule_that_accuracy_would_drop():
     assert np.mean(prediction == y) < np.mean(y == 0)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Rule selection scores each mask from its selected rules only.
+# The references below are slow and dense: they multiply every mask by the whole pool and reduce with NumPy.
+
+def _dense_reference(pool, y_index, n_classes, default_class, rule_mode, masks):
+    """Macro F1 of each mask: masks x weighted firing, ``np.*.reduceat`` over the class runs, counted by loops."""
+    association = (pool['firing'] * pool['weight'][:, None]).T                       # (n, N)
+    consequents = pool['consequent']
+    starts = np.flatnonzero(np.r_[True, np.diff(consequents) != 0])
+    selected = masks.astype(float)[:, None, :] * association[None, :, :]
+    reduce = np.maximum.reduceat if rule_mode == 'sufficient' else np.add.reduceat
+    scores = np.zeros(selected.shape[:2] + (n_classes,))
+    scores[:, :, consequents[starts]] = reduce(selected, starts, axis=2)
+    prediction = scores.argmax(2)
+    prediction[scores.max(2) <= 0.0] = default_class
+    result = []
+    for row in prediction:
+        total = 0.0
+        for c in range(n_classes):
+            predicted, actual = int((row == c).sum()), int((y_index == c).sum())
+            true_positive = int(((row == c) & (y_index == c)).sum())
+            if predicted + actual:
+                total += 2 * true_positive / (predicted + actual)
+        result.append(total / n_classes)
+    return np.array(result)
+
+
+def _synthetic_pool(runs, n=70, density=0.3, weights=(0.05, 1.0), prototypes=None, silent=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    n_rules = sum(runs)
+    if prototypes:                                           # samples copied from a few distinct ones
+        base = rng.random((n_rules, prototypes)) * (rng.random((n_rules, prototypes)) < density)
+        firing = base[:, rng.integers(0, prototypes, n)]
+    else:
+        firing = rng.random((n_rules, n)) * (rng.random((n_rules, n)) < density)
+    firing[:, rng.random(n) < silent] = 0.0                  # samples no rule fires on
+    pool = dict(features=[(0,)] * n_rules, terms=[(0,)] * n_rules, consequent=np.repeat(np.arange(len(runs)), runs),
+                weight=rng.uniform(*weights, n_rules), confidence=np.zeros(n_rules), support=np.zeros(n_rules),
+                quality=rng.random(n_rules), firing=np.ascontiguousarray(firing))
+    y_index = np.r_[np.arange(len(runs)), rng.integers(0, len(runs), n - len(runs))]
+    return pool, y_index
+
+
+def _scorer_for(pool, y_index, n_classes, default_class, rule_mode, budget=association.MEMORY_BUDGET):
+    consequents = pool['consequent']
+    starts = np.flatnonzero(np.r_[True, np.diff(consequents) != 0])
+    weighted = np.ascontiguousarray(pool['firing'] * pool['weight'][:, None])
+    return association._mask_scorer(weighted, starts, consequents[starts], y_index, n_classes, default_class,
+                                    rule_mode, budget)
+
+
+def _random_masks(n_rules, seed=0):
+    rng = np.random.default_rng(seed)
+    masks = [np.zeros(n_rules, bool), np.ones(n_rules, bool)]
+    masks += [rng.random(n_rules) < density for density in (0.03, 0.1, 0.3, 0.5, 0.9) for _ in range(3)]
+    return np.array(masks + [masks[4].copy()])
+
+
+RUN_LENGTHS = [1, 2, 7, 8, 9, 16, 130, 137]
+SCORING_CASES = {
+    'distinct samples': dict(),
+    'repeated samples': dict(prototypes=12, silent=0.2),
+    'sparse, silent samples': dict(density=0.03, silent=0.3),
+    'negative weights': dict(weights=(-0.6, 1.0)),
+    'negative weights, repeated samples': dict(weights=(-1.0, 0.4), prototypes=10),
+    'only negative weights': dict(weights=(-1.0, -0.1)),
+}
+
+
+@pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
+@pytest.mark.parametrize('case', list(SCORING_CASES))
+def test_scoring_matches_the_dense_reference(case, rule_mode):
+    pool, y_index = _synthetic_pool(RUN_LENGTHS, seed=len(case), **SCORING_CASES[case])
+    masks = _random_masks(len(pool['consequent']), seed=3)
+    expected = _dense_reference(pool, y_index, len(RUN_LENGTHS), 1, rule_mode, masks)
+    np.testing.assert_array_equal(_scorer_for(pool, y_index, len(RUN_LENGTHS), 1, rule_mode)(masks), expected)
+    np.testing.assert_array_equal(_scorer_for(pool, y_index, len(RUN_LENGTHS), 1, rule_mode, budget=300)(masks),
+                                  expected)
+
+
+@pytest.mark.filterwarnings('ignore:invalid value encountered')
+def test_a_non_finite_value_takes_the_dense_path():
+    pool, y_index = _synthetic_pool([3, 9], n=40, seed=5)
+    pool['weight'][4] = np.inf                                # 0 * inf is nan: an unselected rule still counts
+    masks = _random_masks(12, seed=1)
+    for rule_mode in ('additive', 'sufficient'):
+        np.testing.assert_array_equal(_scorer_for(pool, y_index, 2, 0, rule_mode)(masks),
+                                      _dense_reference(pool, y_index, 2, 0, rule_mode, masks))
+
+
+def test_additive_sums_follow_numpys_reduceat_order_for_every_run_length():
+    rng = np.random.default_rng(0)
+    for length in range(1, 301):
+        # Values of very different sizes, so that any other order of the additions changes the last bits.
+        rows = rng.random((length, 4)) * 10.0 ** rng.integers(-6, 7, (length, 4))
+        plan = association._additive_run_plan(0, length)
+        masks = np.vstack([np.zeros(length, bool), np.ones(length, bool), rng.random((6, length)) < 0.5,
+                           rng.random((3, length)) < 0.1, rng.random((3, length)) < 0.9])
+        expected = np.add.reduceat(masks.astype(float)[:, None, :] * rows.T[None, :, :], [0], axis=2)[:, :, 0]
+        for mask, want in zip(masks, expected):
+            total = association._additive_run_sum(rows, mask.tolist(), 0, plan)
+            np.testing.assert_array_equal(np.zeros(4) if total is None else total, want)
+
+
+def test_additive_sums_in_a_run_that_does_not_start_at_zero():
+    rng = np.random.default_rng(1)
+    runs = [5, 9, 140, 1, 33]
+    starts = np.cumsum([0] + runs[:-1])
+    rows = rng.random((sum(runs), 6)) * 10.0 ** rng.integers(-4, 5, (sum(runs), 6))
+    masks = rng.random((10, sum(runs))) < 0.4
+    expected = np.add.reduceat(masks.astype(float)[:, None, :] * rows.T[None, :, :], starts, axis=2)
+    for i, mask in enumerate(masks):
+        for j, (start, length) in enumerate(zip(starts, runs)):
+            plan = association._additive_run_plan(int(start), int(start + length))
+            total = association._additive_run_sum(rows, mask.tolist(), int(start), plan)
+            np.testing.assert_array_equal(np.zeros(6) if total is None else total, expected[i, :, j])
+
+
+def _reference_selection(pool, y_index, n_classes, default_class, rule_mode, max_rules, rule_penalty, n_gen,
+                         pop_size, patience, rng):
+    """The genetic algorithm of ``select_rules`` with every mask scored afresh by the dense reference."""
+    n_rules = len(pool['consequent'])
+    priority = np.argsort(-pool['quality'], kind='stable')
+
+    def repair(masks):
+        if max_rules is None:
+            return masks
+        for row in np.flatnonzero(masks.sum(1) > max_rules):
+            keep = priority[masks[row, priority]][:max_rules]
+            masks[row] = False
+            masks[row, keep] = True
+        return masks
+
+    def evaluate(masks):
+        score = _dense_reference(pool, y_index, n_classes, default_class, rule_mode, masks)
+        return score - rule_penalty * masks.sum(1) / n_classes
+
+    starts = np.flatnonzero(np.r_[True, np.diff(pool['consequent']) != 0])
+    per_class_best = np.zeros(n_rules, dtype=bool)
+    for start, end in zip(starts, np.r_[starts[1:], n_rules]):
+        per_class_best[start + int(np.argmax(pool['quality'][start:end]))] = True
+    population = [np.ones(n_rules, dtype=bool), per_class_best]
+    target = n_rules if max_rules is None else min(n_rules, max_rules)
+    densities = np.clip(np.array([0.5, 2.0 * target / n_rules, target / n_rules]), 1.0 / n_rules, 1.0)
+    while len(population) < pop_size:
+        population.append(rng.random(n_rules) < densities[len(population) % 3])
+    population = repair(np.array(population[:pop_size]))
+    fitness = evaluate(population)
+    best, stale = fitness.max(), 0
+    for _ in range(n_gen):
+        first, second = rng.integers(pop_size, size=(pop_size, 2)), rng.integers(pop_size, size=(pop_size, 2))
+        parents_a = population[np.where(fitness[first[:, 0]] >= fitness[first[:, 1]], first[:, 0], first[:, 1])]
+        parents_b = population[np.where(fitness[second[:, 0]] >= fitness[second[:, 1]], second[:, 0], second[:, 1])]
+        children = np.where(rng.random((pop_size, n_rules)) < 0.5, parents_a, parents_b)
+        children ^= rng.random((pop_size, n_rules)) < 1.0 / n_rules
+        children = repair(children)
+        merged = np.vstack([population, children])
+        merged_fitness = np.concatenate([fitness, evaluate(children)])
+        order = np.argsort(-merged_fitness, kind='stable')[:pop_size]
+        population, fitness = merged[order], merged_fitness[order]
+        if fitness[0] > best + 1e-12:
+            best, stale = fitness[0], 0
+        else:
+            stale += 1
+            if stale >= patience:
+                break
+    return population[int(np.argmax(fitness))].copy()
+
+
+@pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
+@pytest.mark.parametrize('max_rules', [None, 5])
+def test_selection_matches_a_search_that_scores_every_mask_densely(rule_mode, max_rules, monkeypatch):
+    pool, y_index = _synthetic_pool([5, 9, 12], n=80, prototypes=25, silent=0.1, seed=4)
+    seen = []
+    original = association._mask_scorer
+
+    def recording(*args, **kwargs):
+        score = original(*args, **kwargs)
+
+        def scored(masks):
+            seen.extend(mask.tobytes() for mask in masks)
+            return score(masks)
+        return scored
+
+    monkeypatch.setattr(association, '_mask_scorer', recording)
+    generator = np.random.default_rng(3)
+    mask = association.select_rules(pool, y_index, 3, 1, rule_mode=rule_mode, max_rules=max_rules, n_gen=10,
+                                    pop_size=20, patience=50, rng=generator)
+    reference_generator = np.random.default_rng(3)
+    expected = _reference_selection(pool, y_index, 3, 1, rule_mode, max_rules, 1e-3, 10, 20, 50,
+                                    reference_generator)
+    np.testing.assert_array_equal(mask, expected)
+    assert generator.bit_generator.state == reference_generator.bit_generator.state
+
+
 def test_prescreen_picks_what_a_plain_covering_loop_picks(iris_memberships):
     memberships, y = iris_memberships
     mined = association.mine_candidates(memberships, y, 3, max_conditions=2, min_support=0.0, min_confidence=0.0)

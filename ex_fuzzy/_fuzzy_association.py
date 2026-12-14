@@ -375,6 +375,134 @@ def _population_predictions(association: np.ndarray, masks: np.ndarray, run_star
     return prediction
 
 
+def _pairwise_plan(lo: int, m: int):
+    """
+    Order in which NumPy adds the ``m`` values at positions ``lo, lo + 1, ...`` (``DOUBLE_pairwise_sum``).
+
+    Fewer than 8 values are added left to right; up to 128, eight accumulators take every eighth value of the
+    first ``m - m % 8`` and are combined as ``((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))``, then the last
+    ``m % 8`` values are added left to right; above that the values are split at ``m // 2`` rounded down to a
+    multiple of 8 and the two halves are added.
+    """
+    if m < 8:
+        return ('sequence', tuple(range(lo, lo + m)))
+    if m <= 128:
+        full = m - m % 8
+        return ('lanes', tuple(tuple(range(lo + j, lo + full, 8)) for j in range(8)),
+                tuple(range(lo + full, lo + m)))
+    half = m // 2
+    half -= half % 8
+    return ('split', _pairwise_plan(lo, half), _pairwise_plan(lo + half, m - half))
+
+
+def _add(a, b):
+    """``a + b`` where ``None`` stands for an all-zero vector (adding zeros is exact)."""
+    return b if a is None else (a if b is None else a + b)
+
+
+def _add_selected(rows: np.ndarray, chosen, positions, total=None):
+    for position in positions:
+        if chosen[position]:
+            total = _add(total, rows[position])
+    return total
+
+
+def _pairwise_selected(rows: np.ndarray, chosen, plan):
+    kind = plan[0]
+    if kind == 'sequence':
+        return _add_selected(rows, chosen, plan[1])
+    if kind == 'lanes':
+        r = [_add_selected(rows, chosen, lane) for lane in plan[1]]
+        total = _add(_add(_add(r[0], r[1]), _add(r[2], r[3])), _add(_add(r[4], r[5]), _add(r[6], r[7])))
+        return _add_selected(rows, chosen, plan[2], total)
+    return _add(_pairwise_selected(rows, chosen, plan[1]), _pairwise_selected(rows, chosen, plan[2]))
+
+
+def _additive_run_plan(start: int, end: int):
+    """Plan of the additions ``np.add.reduceat`` does over ``[start, end)``: the first value plus the pairwise rest."""
+    return _pairwise_plan(start + 1, end - start - 1) if end - start > 1 else None
+
+
+def _additive_run_sum(rows: np.ndarray, chosen, start: int, plan):
+    """
+    Sum of the chosen rows of one class run, or ``None`` when none is chosen.
+
+    Same additions in the same order as ``np.add.reduceat`` over ``mask * rows`` along the run: an unchosen row
+    adds ``+0.0`` there, which changes no value, so it is left out of the unchanged bracketing. ``rows`` holds one
+    pool rule per row (rule-major), ``chosen`` the mask as a list of bools.
+    """
+    first = rows[start] if chosen[start] else None
+    return first if plan is None else _add(first, _pairwise_selected(rows, chosen, plan))
+
+
+def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: np.ndarray,
+                 y_index: np.ndarray, n_classes: int, default_class: int, rule_mode: str,
+                 memory_budget: int = MEMORY_BUDGET):
+    """
+    Return ``score(masks)``: the training macro F1 of each rule mask, a ``(m, n_rules)`` bool array.
+
+    ``association`` is ``(n_rules, n_samples)``, the pool's weighted firing, rule-major and C-contiguous. Every
+    mask is scored from its selected rules only (see ``_additive_run_sum`` for the additive order), and the class
+    counts are integers. Memory is a few ``(n_classes, n_samples)`` vectors, whatever the population size;
+    ``memory_budget`` bounds the dense fallback, used when a value is not finite (``mask * nan`` is ``nan``
+    there, not zero) or the array is not float64.
+    """
+    n_rules, n = association.shape
+    actual = np.bincount(y_index, minlength=n_classes)
+    run_ends = np.r_[run_starts[1:], n_rules]
+    if association.dtype != np.float64 or not np.isfinite(association).all():
+        chunk = int(max(1, memory_budget // max(1, n * n_rules)))
+        members = [y_index == c for c in range(n_classes)]
+
+        def score_dense(masks):
+            score = np.empty(len(masks))
+            for start in range(0, len(masks), chunk):
+                prediction = _population_predictions(association.T, masks[start:start + chunk].astype(float),
+                                                     run_starts, run_classes, n_classes, default_class, rule_mode)
+                predicted = np.stack([(prediction == c).sum(1) for c in range(n_classes)], axis=1)
+                true_positive = np.stack([(prediction[:, member] == c).sum(1)
+                                          for c, member in enumerate(members)], axis=1)
+                score[start:start + chunk] = _macro_f1(true_positive, predicted,
+                                                       np.broadcast_to(actual, predicted.shape))
+            return score
+        return score_dense
+
+    rows, pair_row, pair_class, pair_count = association, np.arange(n), y_index, None
+    additive = rule_mode != "sufficient"
+    plans = [(int(c), int(s), int(e), _additive_run_plan(int(s), int(e)) if additive else None)
+             for c, s, e in zip(run_classes, run_starts, run_ends)]
+    scores = np.zeros((n_classes, rows.shape[1]))
+
+    def score(masks):
+        predicted = np.empty((len(masks), n_classes), dtype=np.int64)
+        true_positive = np.empty((len(masks), n_classes), dtype=np.int64)
+        for i, mask in enumerate(masks):
+            scores.fill(0.0)
+            if additive:
+                chosen = mask.tolist()
+                for c, s, e, plan in plans:
+                    total = _additive_run_sum(rows, chosen, s, plan)
+                    if total is not None:
+                        scores[c] = total
+            else:
+                # The old code's maximum also took the 0 of each unselected rule (0 * a), which only matters
+                # when every selected value is negative; a class score of at most 0 never decides the
+                # prediction (a positive score beats it, and if none is positive the default class is taken),
+                # so the maximum over the selected rules alone gives the same predictions.
+                for c, s, e, _ in plans:
+                    picked = s + np.flatnonzero(mask[s:e])
+                    if picked.size:
+                        np.max(rows[picked], axis=0, out=scores[c])
+            prediction = scores.argmax(0)
+            prediction[scores.max(0) <= 0.0] = default_class
+            counts = np.bincount(prediction[pair_row] * n_classes + pair_class, weights=pair_count,
+                                 minlength=n_classes * n_classes).astype(np.int64).reshape(n_classes, n_classes)
+            predicted[i] = counts.sum(1)                     # integer counts: order-safe
+            true_positive[i] = np.diagonal(counts)
+        return _macro_f1(true_positive, predicted, np.broadcast_to(actual, predicted.shape))
+    return score
+
+
 def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class: int,
                  rule_mode: str = "additive", max_rules: int = None, rule_penalty: float = 1e-3,
                  n_gen: int = 100, pop_size: int = 60, patience: int = 20, rng=None,
@@ -398,14 +526,12 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
     if n_rules == 0:
         return np.zeros(0, dtype=bool)
     firing = pool['firing']                                  # (N, n)
-    association = (firing * pool['weight'][:, None]).T       # (n, N)
+    association = np.ascontiguousarray(firing * pool['weight'][:, None])    # (N, n), rule-major
     consequents = pool['consequent']
     if np.any(np.diff(consequents) < 0):
         raise ValueError("The rule pool must be sorted by consequent.")
     run_starts = np.flatnonzero(np.r_[True, np.diff(consequents) != 0])
     run_classes = consequents[run_starts]
-    n = len(y_index)
-    chunk = int(max(1, memory_budget // max(1, n * n_rules)))
     priority = np.argsort(-pool['quality'], kind='stable')
 
     def repair(masks):
@@ -417,21 +543,11 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
             masks[row, keep] = True
         return masks
 
-    members = [y_index == c for c in range(n_classes)]
-    actual = np.array([member.sum() for member in members])
+    score_masks = _mask_scorer(association, run_starts, run_classes, y_index, n_classes, default_class,
+                               rule_mode, memory_budget)
 
     def evaluate(masks):
-        score = np.empty(len(masks))
-        for start in range(0, len(masks), chunk):
-            part = masks[start:start + chunk].astype(float)
-            prediction = _population_predictions(association, part, run_starts, run_classes,
-                                                 n_classes, default_class, rule_mode)
-            predicted = np.stack([(prediction == c).sum(1) for c in range(n_classes)], axis=1)
-            true_positive = np.stack([(prediction[:, member] == c).sum(1) for c, member in enumerate(members)],
-                                     axis=1)
-            score[start:start + chunk] = _macro_f1(true_positive, predicted,
-                                                   np.broadcast_to(actual, predicted.shape))
-        return score - rule_penalty * masks.sum(1) / n_classes
+        return score_masks(masks) - rule_penalty * masks.sum(1) / n_classes
 
     target = n_rules if max_rules is None else min(n_rules, max_rules)
     seeds = [np.ones(n_rules, dtype=bool)]
