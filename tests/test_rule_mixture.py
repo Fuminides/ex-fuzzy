@@ -368,3 +368,178 @@ def test_explainable_predict_refuses_the_mixture_and_clone_keeps_its_options(iri
         model.explainable_predict(X)
     copied = clone(model)
     assert copied.get_params()['mixture_C'] == 0.3 and copied.mixture_non_negative and copied.mixture_ is None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# REG-18: the memo of MixtureObjective.score is keyed by the model, not only by the rule codes.
+# ---------------------------------------------------------------------------------------------------------------
+
+def _partition_problem():
+    """Data, and the same three-term partitions of its two features placed twice: at the quantiles, and shifted."""
+    rng = np.random.default_rng(4)
+    X = rng.uniform(0, 1, size=(400, 2))
+    y = np.digitize(X[:, 0] + 0.3 * X[:, 1] + 0.1 * rng.normal(size=400), [0.45, 0.85])
+    quantile = utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=3)
+    shifted = utils.construct_partitions(X ** 3, fs.FUZZY_SETS.t1, n_partitions=3)
+    return X, y, quantile, shifted
+
+
+def _same_rules_over(variables, weights=(1.0, 1.0, 1.0, 1.0, 1.0), ds_mode=1):
+    rule_lists = [[rules.RuleSimple([0, -1], 0)],
+                  [rules.RuleSimple([1, -1], 1), rules.RuleSimple([-1, 1], 1)],
+                  [rules.RuleSimple([2, -1], 2), rules.RuleSimple([-1, 2], 2)]]
+    for rule, weight in zip([rule for rule_list in rule_lists for rule in rule_list], weights):
+        rule.weight = weight
+    return rules.MasterRuleBase([rules.RuleBaseT1(variables, rule_list) for rule_list in rule_lists], ds_mode=ds_mode)
+
+
+def _objective(**kwargs):
+    return rm.MixtureObjective(1.0, False, 6, **kwargs)
+
+
+def _score(objective, rule_base, X, y, copy_it=True):
+    return objective.score(copy.deepcopy(rule_base) if copy_it else rule_base, X, y, 0.01, 0.0, 0.0)
+
+
+@pytest.mark.parametrize('pruning', ['mixture', 'winning_rule'])
+def test_same_rules_over_different_partitions_get_their_own_score(pruning):
+    X, y, quantile, shifted = _partition_problem()
+    first, second = _same_rules_over(quantile), _same_rules_over(shifted)
+    truth_first = _score(_objective(pruning=pruning), first, X, y)
+    truth_second = _score(_objective(pruning=pruning), second, X, y)
+    assert truth_first != truth_second, 'the problem must make the partitions matter'
+
+    memoised = _objective(pruning=pruning)
+    assert _score(memoised, first, X, y) == truth_first
+    assert _score(memoised, second, X, y) == truth_second
+    assert len(memoised.cache) == 2 and memoised.fits == 2
+
+
+def test_the_same_rule_base_scored_twice_is_computed_once():
+    X, y, quantile, _ = _partition_problem()
+    objective = _objective()
+    base = _same_rules_over(quantile)
+    first = _score(objective, base, X, y)
+    fits = objective.fits
+    assert fits == 1
+    # Another object, equal in every respect (also over partitions built again from the same data).
+    assert _score(objective, _same_rules_over(utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=3)), X, y) == first
+    assert _score(objective, base, X, y) == first
+    assert objective.fits == fits and len(objective.cache) == 1
+
+
+def test_the_memo_key_holds_the_variables_the_rules_read_and_not_the_others():
+    X, y, quantile, shifted = _partition_problem()
+    key = lambda base, **kwargs: _objective(**kwargs)._memo_key(base, 0.01, 0.0, 0.0)
+    read_only_x0 = lambda variables: rules.MasterRuleBase(
+        [rules.RuleBaseT1(variables, [rules.RuleSimple([0, -1], 0)]), rules.RuleBaseT1(variables, [rules.RuleSimple([2, -1], 1)])],
+        ds_mode=1)
+    mixed = [shifted[0], quantile[1]]
+    assert key(read_only_x0(quantile)) == key(read_only_x0([quantile[0], shifted[1]])), \
+        'a variable no rule reads is not part of the model'
+    assert key(read_only_x0(quantile)) != key(read_only_x0([shifted[0], quantile[1]]))
+    assert key(_same_rules_over(quantile)) != key(_same_rules_over(mixed))
+
+
+def test_the_memo_key_holds_the_rule_weights_only_where_the_score_reads_them():
+    X, y, quantile, _ = _partition_problem()
+    light, heavy = _same_rules_over(quantile, (0.2, 0.5, 0.9, 0.4, 0.7), ds_mode=2), \
+        _same_rules_over(quantile, (0.9, 0.5, 0.2, 0.4, 0.1), ds_mode=2)
+    key = lambda base, pruning: _objective(pruning=pruning)._memo_key(base, 0.01, 0.0, 0.0)
+    assert key(light, 'winning_rule') != key(heavy, 'winning_rule')
+    assert key(light, 'mixture') == key(heavy, 'mixture'), 'the mixture route does not read the weights'
+    unweighted = lambda weights: _same_rules_over(quantile, weights, ds_mode=1)
+    assert key(unweighted((0.2, 0.5, 0.9, 0.4, 0.7)), 'winning_rule') == key(unweighted((0.9, 0.5, 0.2, 0.4, 0.1)), 'winning_rule')
+
+
+def test_scores_with_other_weights_are_their_own_under_the_winning_rule_route():
+    X, y, quantile, _ = _partition_problem()
+    light = _same_rules_over(quantile, (0.9, 0.9, 0.9, 0.9, 0.9), ds_mode=2)
+    heavy = _same_rules_over(quantile, (0.05, 0.9, 0.05, 0.9, 0.05), ds_mode=2)
+    memoised = _objective(pruning='winning_rule')
+    for base in (light, heavy):
+        assert _score(memoised, base, X, y) == _score(_objective(pruning='winning_rule'), base, X, y)
+    assert len(memoised.cache) == 2
+
+
+def _mixture_fit(X, y, fixed, n_gen=8, pop_size=20, seed=0, **kwargs):
+    if fixed:
+        kwargs['linguistic_variables'] = utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=3)
+    model = evf.BaseFuzzyRulesClassifier(nRules=12, nAnts=3, inference='mixture', mixture_search=True, **kwargs)
+    return model.fit(X, y, n_gen=n_gen, pop_size=pop_size, patience=None, random_state=seed, record_incumbents=True)
+
+
+def _fit_data(n=240, d=5):
+    rng = np.random.default_rng(0)
+    X = rng.uniform(size=(n, d))
+    score = X[:, 0] + 0.8 * X[:, 1] * X[:, 2] - 0.6 * X[:, 3] + 0.15 * rng.normal(size=n)
+    return X, np.digitize(score, np.quantile(score, [1 / 3, 2 / 3]))
+
+
+def _audited_fit(fixed, pruning='mixture'):
+    """The auditor's check: every score the search receives against a fresh objective without memo."""
+    X, y = _fit_data()
+    original = rm.MixtureObjective.score
+    stats = dict(calls=0, hits=0, wrong=0)
+
+    def checked(self, rule_base, X_, y_, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+        twin = copy.deepcopy(rule_base)
+        size = len(self.cache)
+        value = original(self, rule_base, X_, y_, tolerance, alpha, beta, precomputed_truth)
+        fresh = rm.MixtureObjective(self.C, self.non_negative, self.max_conditions, pruning=self.pruning,
+                                    threshold=self.threshold)
+        truth = original(fresh, twin, X_, y_, tolerance, alpha, beta, precomputed_truth)
+        stats['calls'] += 1
+        stats['hits'] += len(self.cache) == size
+        stats['wrong'] += value != truth
+        return value
+
+    rm.MixtureObjective.score = checked
+    try:
+        _mixture_fit(X, y, fixed, mixture_pruning=pruning)
+    finally:
+        rm.MixtureObjective.score = original
+    return stats
+
+
+@pytest.mark.parametrize('pruning', ['mixture', 'winning_rule'])
+def test_no_memo_hit_is_wrong_with_optimised_partitions(pruning):
+    stats = _audited_fit(fixed=False, pruning=pruning)
+    assert stats['wrong'] == 0
+    assert stats['calls'] > 100 and stats['hits'] > 0, 'the memo must still work'
+
+
+def test_no_memo_hit_is_wrong_with_fixed_partitions_and_the_memo_is_as_effective_as_the_rule_codes():
+    X, y = _fit_data()
+    seen, calls = set(), []
+    original = rm.MixtureObjective.score
+
+    def recording(self, rule_base, *args, **kwargs):
+        calls.append(repr(rm.rule_keys(rule_base)))
+        seen.add(calls[-1])
+        return original(self, rule_base, *args, **kwargs)
+
+    rm.MixtureObjective.score = recording
+    try:
+        model = _mixture_fit(X, y, fixed=True, n_gen=8)
+    finally:
+        rm.MixtureObjective.score = original
+    assert len(calls) > len(seen) > 0, 'the population repeats candidates'
+    assert model.mixture_ is not None
+    assert _audited_fit(fixed=True)['wrong'] == 0
+
+
+def test_the_fixed_partition_fit_is_the_same_without_any_memo(monkeypatch):
+    X, y = _fit_data()
+    memoised = _mixture_fit(X, y, fixed=True, seed=3)
+
+    counter = iter(range(10 ** 9))
+    monkeypatch.setattr(rm.MixtureObjective, '_memo_key', lambda self, *args: next(counter))
+    unmemoised = _mixture_fit(X, y, fixed=True, seed=3)
+    np.testing.assert_array_equal(memoised.predict_proba(X), unmemoised.predict_proba(X))
+    np.testing.assert_array_equal(memoised.predict(X), unmemoised.predict(X))
+    assert memoised.rule_base.print_rules(True, bootstrap_results=False) == \
+        unmemoised.rule_base.print_rules(True, bootstrap_results=False)
+    np.testing.assert_array_equal(memoised.mixture_.coef_, unmemoised.mixture_.coef_)
+    assert len(memoised.search_log_['performance']) == 8
+    np.testing.assert_array_equal(memoised.search_log_['performance'], unmemoised.search_log_['performance'])
