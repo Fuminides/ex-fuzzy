@@ -266,6 +266,25 @@ def test_fit_constants_follow_the_rows(monkeypatch):
     assert [problem._array_score(g.copy()) for g in genes] == full
 
 
+def test_rows_outside_the_normalisation_domain_are_clipped_as_the_gather_clips_them(monkeypatch):
+    # A problem keeps the domain of the rows it first saw; rows that arrive later can lie outside it.
+    X, y = _data(400, 5, categorical=())
+    inner = np.flatnonzero(np.all(np.abs(X) < 1.2, axis=1))
+    assert 20 < len(inner) < 300
+    problem = _problem(X, y)
+    problem._normalization_domain_cache = _problem(X[inner], y[inner])._normalization_domain()
+    minimum, maximum, _ = problem._normalization_domain()
+    assert np.any(X < minimum) and np.any(X > maximum)
+    genes = _variants(problem, 12, 3)
+    monkeypatch.setattr(evf.FitRuleBase, 'rule_major_min_rows', 10 ** 9)
+    assert not problem._rule_major_route()
+    gather = [problem._array_score(g.copy()) for g in genes]
+    monkeypatch.setattr(evf.FitRuleBase, 'rule_major_min_rows', 0)
+    assert problem._rule_major_route()
+    assert [problem._array_score(g.copy()) for g in genes] == gather
+    assert len(set(gather)) > 3
+
+
 def test_fit_constants_are_read_only_and_bounded():
     X, y = _data(100, 7)
     problem = _problem(X, y)
