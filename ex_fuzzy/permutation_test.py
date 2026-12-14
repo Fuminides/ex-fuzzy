@@ -156,6 +156,68 @@ def _permute_within_classes(X: np.array, groups: np.array, rng: np.random.Genera
     return permuted
 
 
+class _ColumnPermuter:
+    """
+    The winning rules of a rule base on ``X`` with every column permuted within groups, without permuting ``X``.
+
+    A membership is a function of one value, so the memberships of a permuted column are the memberships of ``X``
+    with the same rows permuted. They are computed once, only for the features some rule reads, and every draw
+    permutes those rows and fires the rules from them: no copy of ``X`` and no new fuzzification per draw. The draws
+    of the generator are exactly those of :func:`_permute_within_classes`, one per group and column (columns no rule
+    reads included), so the stream and the permutations are the same.
+    """
+
+    def __init__(self, classifier, values: np.ndarray, truth: list, used: np.ndarray):
+        self.classifier = classifier
+        self.values = values
+        self.truth = truth
+        self.used = used
+
+    @staticmethod
+    def of(classifier, X):
+        """The permuter of ``classifier`` on ``X``, or None when its memberships cannot be shared (other path)."""
+        if not _is_plain_rule_base(classifier):
+            return None
+        values = np.asarray(X)
+        used = classifier._shared_used_features()
+        block_rows = getattr(classifier, '_block_rows', None)
+        if values.ndim != 2 or used is None or block_rows is None or len(used) > values.shape[1]:
+            return None
+        if block_rows(used) < values.shape[0]:
+            return None  # the rule base would fire it in blocks of samples: its own path keeps the memory bounded
+        truth = classifier._shared_antecedent_memberships(values)
+        if truth is None:
+            return None
+        for column in np.flatnonzero(used):
+            table = truth[column]
+            if not isinstance(table, np.ndarray) or table.ndim < 2 or table.shape[1] != values.shape[0]:
+                return None
+        return _ColumnPermuter(classifier, values, truth, used)
+
+    def permuted_truth(self, groups: np.ndarray, rng: np.random.Generator):
+        """
+        The memberships of X permuted within ``groups``, drawing from ``rng`` as :func:`_permute_within_classes`
+        does; None, with no draw, when ``groups`` is not one entry per row.
+        """
+        n_rows, n_columns = self.values.shape
+        if np.ndim(groups) != 1 or len(groups) != n_rows:
+            return None
+        source = {}
+        for group in np.unique(groups):
+            rows = np.flatnonzero(groups == group)
+            for column in range(n_columns):
+                permutation = rng.permutation(len(rows))
+                if column < len(self.used) and self.used[column]:
+                    if column not in source:
+                        source[column] = np.arange(n_rows)
+                    source[column][rows] = rows[permutation]
+        truth = list(self.truth)
+        for column, rows in source.items():
+            truth[column] = np.take(self.truth[column], rows, axis=1)
+
+        return truth
+
+
 def permutation_labels_test(classifier, X, labels, k=100, r=10, random_state=None):
     """
     Label permutation test of a fitted classifier: is its error below that of the same predictions against
@@ -214,10 +276,16 @@ def permute_columns_class_test(classifier, X:np.array, labels:np.array, k:int=10
         og_error_rate = _og_error_rate_of(classifier.predict(X), labels, r)
     else:
         og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
+    permuter = _ColumnPermuter.of(classifier, X) if k > 0 else None
 
     for i in range(k):
-        permuted_X = _permute_within_classes(X, labels, rng)
-        error_rates.append(np.mean(classifier.predict(permuted_X) != labels))
+        truth = None if permuter is None else permuter.permuted_truth(labels, rng)
+        if truth is not None:
+            predictions = classifier.winning_rule_predict(permuter.values, precomputed_truth=truth)
+        else:
+            permuted_X = _permute_within_classes(X, labels, rng)
+            predictions = classifier.predict(permuted_X)
+        error_rates.append(np.mean(predictions != labels))
 
     return permutation_p_compute(np.array(error_rates), og_error_rate)
 
@@ -278,6 +346,7 @@ def rulewise_column_permutation_test(classifier: rules.MasterRuleBase, X: np.arr
     rng = np.random.default_rng(random_state)
     plain = _is_plain_rule_base(classifier)
     winners = None
+    permuter = _ColumnPermuter.of(classifier, X) if k > 0 else None
     for ix_rule, rule in enumerate(classifier.get_rules()):
         error_rates = []
         ruleOVA_classifier, new_labels = _aux_ova_rule_classifier(classifier, ix_rule, labels)
@@ -289,7 +358,12 @@ def rulewise_column_permutation_test(classifier: rules.MasterRuleBase, X: np.arr
             og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
 
         for i in range(k):
-            permuted_X = _permute_within_classes(X, new_labels, rng)
-            error_rates.append(np.mean(ruleOVA_classifier.predict(permuted_X) != new_labels))
+            truth = None if permuter is None else permuter.permuted_truth(new_labels, rng)
+            if truth is not None:
+                predictions = classifier._winning_rules(permuter.values, precomputed_truth=truth)[0] == ix_rule
+            else:
+                permuted_X = _permute_within_classes(X, new_labels, rng)
+                predictions = ruleOVA_classifier.predict(permuted_X)
+            error_rates.append(np.mean(predictions != new_labels))
 
         rule.p_value_feature_coalitions = permutation_p_compute(np.array(error_rates), og_error_rate)
