@@ -563,3 +563,133 @@ def test_a_fitted_model_does_not_carry_the_rule_row_cache():
     model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=3, n_linguistic_variables=3)
     model.fit(X, y, n_gen=4, pop_size=10, random_state=0)
     assert b'_RuleRowCache' not in pickle.dumps(model)
+
+
+def test_gene_keys_are_the_genes_of_each_partition():
+    gene = np.arange(40)
+    keys = arrfit.GeneKeys(gene, [(2, 5), None, (10, 14)])
+    assert keys(0) == gene[2:5].tobytes() and keys(1) == b'' and keys(2) == gene[10:14].tobytes()
+    assert keys(2) is keys(2)
+
+
+def _reserved(problem, feature):
+    """The genes a feature's partition takes in a chromosome, whether or not the feature is categorical."""
+    pointer = 2 * problem.nAnts * problem.nRules
+    for earlier in range(feature):
+        pointer += evf._partition_genes(problem.n_lv_possible[earlier], problem.fuzzy_type)
+    return pointer, pointer + evf._partition_genes(problem.n_lv_possible[feature], problem.fuzzy_type)
+
+
+# ---------------------------------------------------------------------------------------------------- GA-09
+def _trapezoids_by_hand(genes, n_terms):
+    """The raw trapezoids ``[a, b, c, d]`` of a Type-1 variable, from the genes: neighbours share their borders."""
+    terms, shared, last = [], None, None
+    position = 0
+    for term in range(n_terms):
+        if term == 0:
+            a = genes[0]
+            b = a
+            c = b + genes[1]
+            shared = c + genes[2]
+            d = shared + genes[3]
+            position = 4
+        elif term == n_terms - 1:
+            a = shared
+            b = last + genes[position]
+            c = b + genes[position + 1]
+            d = c
+            position += 2
+        else:
+            a = shared
+            b = last + genes[position]
+            c = b + genes[position + 1]
+            shared = c + genes[position + 2]
+            d = shared + genes[position + 3]
+            position += 4
+        terms.append([a, b, c, d])
+        last = d
+    return np.array(terms, dtype=np.int64)
+
+
+def _normalized_by_hand(problem, gene, feature):
+    """One term at a time, as the object route normalised the partition of a variable."""
+    minimum, maximum, span = problem._normalization_domain()
+    start, stop = _reserved(problem, feature)
+    raw = _trapezoids_by_hand([int(g) for g in gene[start:stop]], problem.n_lv_possible[feature])
+    low, high = raw.min(), raw.max()
+    with np.errstate(all='ignore'):
+        return [((term - low) / (high - low) * span[feature] + minimum[feature]).tolist() for term in raw]
+
+
+@pytest.mark.parametrize('n_terms', [2, 3, 5])
+def test_normalized_parameters_are_those_of_the_term_by_term_arithmetic(n_terms):
+    X, y = _data(150, 7, categorical=(3,))
+    problem = _problem(X, y, n_lv=n_terms)
+    genes = list(_genes(problem, 20, n_terms))
+    flat = genes[0].copy()
+    flat[2 * problem.nAnts * problem.nRules:problem._consequent_pointer(problem.fuzzy_type)] = 0      # no range
+    genes += [flat, np.full_like(flat, 99)]
+    for gene in genes:
+        decoded = problem._decode_antecedents(gene, problem.fuzzy_type)
+        for feature in range(7):
+            if feature == 3:
+                assert decoded[feature] is problem.categorical_variables[3]
+                continue
+            expected = _normalized_by_hand(problem, gene, feature)
+            actual = problem._normalized_t1_parameters(gene, feature)
+            assert [np.float64(v).tobytes() for row in actual for v in row] \
+                == [np.float64(v).tobytes() for row in expected for v in row]
+            assert [term.membership_parameters for term in decoded[feature].linguistic_variables] == actual \
+                or np.isnan(np.array(actual)).any()
+            for term in decoded[feature].linguistic_variables:
+                assert term.domain == (problem._normalization_domain()[0][feature],
+                                       problem._normalization_domain()[1][feature])
+
+
+def test_type_1_partitions_are_built_once_and_the_rule_major_route_builds_none(monkeypatch):
+    X, y = _data(150, 7, categorical=(3,))
+    problem = _problem(X, y)
+    gene = _genes(problem, 1, 4)[0]
+    built = {'sets': 0, 'variables': 0}
+    set_init, variable_init = fs.FS.__init__, fs.fuzzyVariable.__init__
+
+    def counting_set(self, *args, **kwargs):
+        built['sets'] += 1
+        return set_init(self, *args, **kwargs)
+
+    def counting_variable(self, *args, **kwargs):
+        built['variables'] += 1
+        return variable_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(fs.FS, '__init__', counting_set)
+    monkeypatch.setattr(fs.fuzzyVariable, '__init__', counting_variable)
+    problem._decode_antecedents(gene, problem.fuzzy_type)
+    assert built == {'sets': 6 * 3, 'variables': 6}                      # six numeric features of three terms
+    used = np.zeros(7, dtype=bool)
+    used[[0, 3, 5]] = True
+    built.update(sets=0, variables=0)
+    problem._decode_antecedents(gene, problem.fuzzy_type, used)
+    assert built == {'sets': 2 * 3, 'variables': 2}
+    built.update(sets=0, variables=0)
+    parameters = problem._decode_t1_parameters(gene, used)
+    assert built == {'sets': 0, 'variables': 0}
+    assert [p is not None for p in parameters] == [True, False, False, False, False, True, False]
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.float32, np.int64])
+def test_membership_rows_from_parameters_are_those_of_the_variables(dtype):
+    X, y = _data(150, 7, categorical=(3,))
+    X = (X * 50).astype(dtype) if np.issubdtype(dtype, np.integer) else X.astype(dtype)
+    problem = _problem(X, y)
+    constants = problem._rule_major_constants()
+    for gene in _genes(problem, 8, 3):
+        variables = problem._decode_antecedents(gene, problem.fuzzy_type)
+        parameters = problem._decode_t1_parameters(gene, np.ones(7, dtype=bool))
+        for feature in range(7):
+            for code in range(problem.n_lv_possible[feature]):
+                if constants.is_categorical(feature):
+                    row = constants.categorical_row(feature, code)
+                else:
+                    row = constants.parameter_row(parameters[feature], feature, code)
+                reference = constants.term_row(variables, feature, code)
+                assert row.dtype == reference.dtype and row.tobytes() == reference.tobytes()

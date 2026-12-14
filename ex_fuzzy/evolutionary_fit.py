@@ -1723,6 +1723,142 @@ class FitRuleBase(Problem):
         return self._normalization_domain_cache
 
 
+    def _decode_t1_terms(self, x: np.array, pointer: int, n_terms: int) -> list:
+        """
+        The raw trapezoids of one Type-1 variable of ``n_terms`` terms whose genes start at ``pointer``: one array
+        ``[a, b, c, d]`` per term. Neighbouring trapezoids share their borders, so the first term takes 4 genes,
+        the last one 3 and each of the others 4, as ``_partition_genes`` counts, and every parameter is the
+        running sum of the genes before it.
+        """
+        lv_FS = []
+        for lx in range(n_terms):
+            parameter_pointer = pointer
+            if lx == 0:
+                fz_parameters_idx0 = x[parameter_pointer]
+                fz_parameters_idx1 = x[parameter_pointer + 1]
+                fz_parameters_idx2 = x[parameter_pointer + 2]
+                fz_parameters_idx3 = x[parameter_pointer + 3]
+
+                fz0 = fz_parameters_idx0
+                fz1 = fz_parameters_idx0
+                fz2 = fz1 + fz_parameters_idx1
+                next_fz0 = fz2 + fz_parameters_idx2
+                fz3 = next_fz0 + fz_parameters_idx3
+
+                fz_parameters = np.array([fz0, fz1, fz2, fz3])
+                pointer += 4
+
+            elif lx == n_terms - 1:
+                fz_parameters_idx1 = x[parameter_pointer]
+                fz_parameters_idx2 = x[parameter_pointer + 1]
+
+                fz0 = next_fz0
+                fz1 = fz3 + fz_parameters_idx1
+                fz2 = fz1 + fz_parameters_idx2
+                fz3 = fz2
+
+                fz_parameters = np.array([fz0, fz1, fz2, fz3])
+                pointer += 3
+            else:
+                fz_parameters_idx1 = x[parameter_pointer]
+                fz_parameters_idx2 = x[parameter_pointer + 1]
+                fz_parameters_idx3 = x[parameter_pointer + 2]
+                fz_parameters_idx4 = x[parameter_pointer + 3]
+
+                fz0 = next_fz0
+                fz1 = fz3 + fz_parameters_idx1
+                fz2 = fz1 + fz_parameters_idx2
+                next_fz0 = fz2 + fz_parameters_idx3
+                fz3 = next_fz0 + fz_parameters_idx4
+                pointer += 4
+                
+                fz_parameters = np.array([fz0, fz1, fz2, fz3])
+
+            lv_FS.append(fz_parameters)
+        return lv_FS
+
+
+    def _decode_t2_terms(self, x: np.array, pointer: int, n_terms: int) -> list:
+        """
+        The raw interval trapezoids of one Type-2 variable of ``n_terms`` terms whose genes start at ``pointer``:
+        a pair ``(lower, upper)`` of arrays ``[a, b, c, d]`` per term (6 genes for the first and each middle term,
+        2 for the last).
+        """
+        lv_FS = []
+        for lx in range(n_terms):
+            parameter_pointer = pointer
+            if lx == 0:
+                fz_parameters_idx0 = x[parameter_pointer]
+                fz_parameters_idx1 = x[parameter_pointer + 1]
+                fz_parameters_idx2 = x[parameter_pointer + 2]
+                fz_parameters_idx3 = x[parameter_pointer + 3]
+                fz_parameters_idx4 = x[parameter_pointer + 4]
+                fz_parameters_idx5 = x[parameter_pointer + 5]
+                
+                l_fz0 = fz_parameters_idx0
+                l_fz1 = l_fz0
+                l_fz2 = l_fz1 + fz_parameters_idx1
+                next_ufz0 = l_fz2 + fz_parameters_idx2
+                next_lfz0 = next_ufz0 + fz_parameters_idx3
+                l_fz3 = next_lfz0 + fz_parameters_idx4
+
+                u_fz0 = l_fz0
+                u_fz1 = u_fz0
+                u_fz2 = l_fz2
+                u_fz3 = l_fz3 + fz_parameters_idx5
+
+                l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
+                u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
+                next_init = l_fz2 + fz_parameters_idx4
+                pointer += 6
+                
+            elif lx == n_terms - 1:
+                fz_parameters_idx0 = x[parameter_pointer]
+                fz_parameters_idx1 = x[parameter_pointer + 1]
+                
+                u_fz0 = next_ufz0
+                l_fz0 = next_lfz0
+                u_fz1 = u_fz3 + fz_parameters_idx0
+                l_fz1 = u_fz1
+                u_fz2 = l_fz1 + fz_parameters_idx1
+                l_fz2 = u_fz2
+                l_fz3 = l_fz2
+                u_fz3 = l_fz3
+
+                l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
+                u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
+                pointer += 2
+                
+            else:
+                fz_parameters_idx0 = x[parameter_pointer]
+                fz_parameters_idx1 = x[parameter_pointer + 1]
+                fz_parameters_idx2 = x[parameter_pointer + 2]
+                fz_parameters_idx3 = x[parameter_pointer + 3]
+                fz_parameters_idx4 = x[parameter_pointer + 4]
+                fz_parameters_idx5 = x[parameter_pointer + 5]
+
+                u_fz0 = next_ufz0
+                l_fz0 = next_lfz0
+
+                l_fz1 = u_fz3 + fz_parameters_idx0
+                u_fz1 = l_fz1
+                l_fz2 = l_fz1 + fz_parameters_idx1
+                u_fz2 = l_fz2
+
+                next_ufz0 = l_fz2 + fz_parameters_idx2
+                next_lfz0 = next_ufz0 + fz_parameters_idx3
+
+                l_fz3 = next_lfz0 + fz_parameters_idx4
+                u_fz3 = l_fz3 + fz_parameters_idx5
+
+                l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
+                u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
+                pointer += 6
+
+            lv_FS.append((l_fz_parameters, u_fz_parameters))
+        return lv_FS
+
+
     def _decode_membership_functions(self, x: np.array, fuzzy_type: fs.FUZZY_SETS,
                                      used: Optional[np.ndarray] = None) -> list[fs.fuzzyVariable]:
         """
@@ -1743,7 +1879,6 @@ class FitRuleBase(Problem):
 
         for fuzzy_variable in range(self.X.shape[1]):
             linguistic_variables = []
-            lv_FS = []
 
             # Each variable takes exactly the genes the chromosome holds for it. Decoding a variable with a single
             # term (a constant column, which becomes a one-category categorical variable) reads more genes than
@@ -1762,122 +1897,8 @@ class FitRuleBase(Problem):
                 antecedents.append(self.categorical_variables[fuzzy_variable])
                 continue
 
-            for lx in range(self.n_lv_possible[fuzzy_variable]):
-                parameter_pointer = third_pointer + aux_pointer
-                if fuzzy_type == fs.FUZZY_SETS.t1:
-                    if lx == 0:
-                        fz_parameters_idx0 = x[parameter_pointer]
-                        fz_parameters_idx1 = x[parameter_pointer + 1]
-                        fz_parameters_idx2 = x[parameter_pointer + 2]
-                        fz_parameters_idx3 = x[parameter_pointer + 3]
-
-                        fz0 = fz_parameters_idx0
-                        fz1 = fz_parameters_idx0
-                        fz2 = fz1 + fz_parameters_idx1
-                        next_fz0 = fz2 + fz_parameters_idx2
-                        fz3 = next_fz0 + fz_parameters_idx3
-
-                        fz_parameters = np.array([fz0, fz1, fz2, fz3])
-                        aux_pointer += 4
-
-                    elif lx == self.n_lv_possible[fuzzy_variable] - 1:
-                        fz_parameters_idx1 = x[parameter_pointer]
-                        fz_parameters_idx2 = x[parameter_pointer + 1]
-
-                        fz0 = next_fz0
-                        fz1 = fz3 + fz_parameters_idx1
-                        fz2 = fz1 + fz_parameters_idx2
-                        fz3 = fz2
-
-                        fz_parameters = np.array([fz0, fz1, fz2, fz3])
-                        aux_pointer += 3
-                    else:
-                        fz_parameters_idx1 = x[parameter_pointer]
-                        fz_parameters_idx2 = x[parameter_pointer + 1]
-                        fz_parameters_idx3 = x[parameter_pointer + 2]
-                        fz_parameters_idx4 = x[parameter_pointer + 3]
-
-                        fz0 = next_fz0
-                        fz1 = fz3 + fz_parameters_idx1
-                        fz2 = fz1 + fz_parameters_idx2
-                        next_fz0 = fz2 + fz_parameters_idx3
-                        fz3 = next_fz0 + fz_parameters_idx4
-                        aux_pointer += 4
-                        
-                        fz_parameters = np.array([fz0, fz1, fz2, fz3])
-
-                    lv_FS.append(fz_parameters)
-
-                elif fuzzy_type == fs.FUZZY_SETS.t2:  # pragma: no branch - callers restrict decoding to T1/T2
-                    if lx == 0:
-                        fz_parameters_idx0 = x[parameter_pointer]
-                        fz_parameters_idx1 = x[parameter_pointer + 1]
-                        fz_parameters_idx2 = x[parameter_pointer + 2]
-                        fz_parameters_idx3 = x[parameter_pointer + 3]
-                        fz_parameters_idx4 = x[parameter_pointer + 4]
-                        fz_parameters_idx5 = x[parameter_pointer + 5]
-                        
-                        l_fz0 = fz_parameters_idx0
-                        l_fz1 = l_fz0
-                        l_fz2 = l_fz1 + fz_parameters_idx1
-                        next_ufz0 = l_fz2 + fz_parameters_idx2
-                        next_lfz0 = next_ufz0 + fz_parameters_idx3
-                        l_fz3 = next_lfz0 + fz_parameters_idx4
-
-                        u_fz0 = l_fz0
-                        u_fz1 = u_fz0
-                        u_fz2 = l_fz2
-                        u_fz3 = l_fz3 + fz_parameters_idx5
-
-                        l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
-                        u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
-                        next_init = l_fz2 + fz_parameters_idx4
-                        aux_pointer += 6
-                        
-                    elif lx == self.n_lv_possible[fuzzy_variable] - 1:
-                        fz_parameters_idx0 = x[parameter_pointer]
-                        fz_parameters_idx1 = x[parameter_pointer + 1]
-                        
-                        u_fz0 = next_ufz0
-                        l_fz0 = next_lfz0
-                        u_fz1 = u_fz3 + fz_parameters_idx0
-                        l_fz1 = u_fz1
-                        u_fz2 = l_fz1 + fz_parameters_idx1
-                        l_fz2 = u_fz2
-                        l_fz3 = l_fz2
-                        u_fz3 = l_fz3
-
-                        l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
-                        u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
-                        aux_pointer += 2
-                        
-                    else:
-                        fz_parameters_idx0 = x[parameter_pointer]
-                        fz_parameters_idx1 = x[parameter_pointer + 1]
-                        fz_parameters_idx2 = x[parameter_pointer + 2]
-                        fz_parameters_idx3 = x[parameter_pointer + 3]
-                        fz_parameters_idx4 = x[parameter_pointer + 4]
-                        fz_parameters_idx5 = x[parameter_pointer + 5]
-
-                        u_fz0 = next_ufz0
-                        l_fz0 = next_lfz0
-
-                        l_fz1 = u_fz3 + fz_parameters_idx0
-                        u_fz1 = l_fz1
-                        l_fz2 = l_fz1 + fz_parameters_idx1
-                        u_fz2 = l_fz2
-
-                        next_ufz0 = l_fz2 + fz_parameters_idx2
-                        next_lfz0 = next_ufz0 + fz_parameters_idx3
-
-                        l_fz3 = next_lfz0 + fz_parameters_idx4
-                        u_fz3 = l_fz3 + fz_parameters_idx5
-
-                        l_fz_parameters = np.array([l_fz0, l_fz1, l_fz2, l_fz3])
-                        u_fz_parameters = np.array([u_fz0, u_fz1, u_fz2, u_fz3])
-                        aux_pointer += 6
-
-                    lv_FS.append((l_fz_parameters, u_fz_parameters))
+            terms = self._decode_t1_terms if fuzzy_type == fs.FUZZY_SETS.t1 else self._decode_t2_terms
+            lv_FS = terms(x, third_pointer + variable_start, self.n_lv_possible[fuzzy_variable])
             aux_pointer = variable_start + variable_genes
 
             # Build fuzzy variable from the decoded parameters
@@ -1989,6 +2010,35 @@ class FitRuleBase(Problem):
                 len(self.n_lv_possible) * 2 + sum(np.array(self.n_lv_possible)-1) * mf_size
 
 
+    def _normalized_t1_parameters(self, x: np.array, feature: int) -> list:
+        """
+        The trapezoids ``[a, b, c, d]`` (lists of floats, one per term) of the optimized Type-1 partition of a
+        numeric feature, decoded from its own genes and mapped onto the feature's normalization domain.
+
+        This is the one place the partition is normalized: the variable objects of ``_decode_antecedents`` are built
+        from it, and so are the membership rows of the rule-major route, which needs no objects. The parameters of
+        all the terms go through the same arithmetic at once (every operation is elementwise, so each value is the
+        one computed on its term alone).
+        """
+        min_domain, max_domain, range_domain = self._normalization_domain()
+        raw = np.array(self._decode_t1_terms(x, self._partition_gene_slices()[feature][0], self.n_lv_possible[feature]))
+        min_lv = np.min(raw)
+        max_lv = np.max(raw)
+        return ((raw - min_lv) / (max_lv - min_lv) * range_domain[feature] + min_domain[feature]).tolist()
+
+    def _decode_t1_parameters(self, x: np.array, used: np.ndarray) -> list:
+        """
+        The normalized trapezoids (see ``_normalized_t1_parameters``) of every numeric feature in the boolean mask
+        ``used``, indexed by feature; None for the others. No variable object is built: the rule-major route reads
+        the parameters alone.
+        """
+        slices = self._partition_gene_slices()
+        parameters = [None] * len(slices)
+        for feature in np.flatnonzero(used).tolist():
+            if slices[feature] is not None:
+                parameters[feature] = self._normalized_t1_parameters(x, feature)
+        return parameters
+
     def _decode_antecedents(self, x: np.array, fuzzy_type: fs.FUZZY_SETS, used: Optional[np.ndarray] = None) -> list:
         """
         Decodes the fuzzy variables a subject uses as antecedents.
@@ -2007,29 +2057,27 @@ class FitRuleBase(Problem):
         """
         if self.lvs is None:
             min_domain, max_domain, range_domain = self._normalization_domain()
-            antecedents_raw = self._decode_membership_functions(x, fuzzy_type, used)
-            
+            # Type-1 sets are built once, from the normalized parameters; the raw variables an interval set is
+            # normalized from (its constructor checks them) are built as before.
+            antecedents_raw = (None if fuzzy_type == fs.FUZZY_SETS.t1
+                               else self._decode_membership_functions(x, fuzzy_type, used))
+
             # Normalize the membership functions to the data domain
             antecedents = []
-            for fuzzy_variable, fv_raw in enumerate(antecedents_raw):
+            for fuzzy_variable in range(self.X.shape[1]):
                 if used is not None and not used[fuzzy_variable]:
                     antecedents.append(None)
                 elif self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
-                    antecedents.append(fv_raw)
+                    antecedents.append(self.categorical_variables[fuzzy_variable])
                 else:
                     # Extract raw parameters and normalize based on fuzzy type
                     if fuzzy_type == fs.FUZZY_SETS.t1:
-                        lv_FS = [lv.membership_parameters for lv in fv_raw.linguistic_variables]
-                        min_lv = np.min(np.array(lv_FS))
-                        max_lv = np.max(np.array(lv_FS))
-
-                        linguistic_variables = []
-                        for lx, relevant_lv in enumerate(lv_FS):
-                            relevant_lv = np.array(relevant_lv)
-                            relevant_lv = (relevant_lv - min_lv) / (max_lv - min_lv) * range_domain[fuzzy_variable] + min_domain[fuzzy_variable]
-                            proper_FS = fs.FS(self.vl_names[fuzzy_variable][lx], relevant_lv.tolist(), (min_domain[fuzzy_variable], max_domain[fuzzy_variable]))
-                            linguistic_variables.append(proper_FS)
+                        domain = (min_domain[fuzzy_variable], max_domain[fuzzy_variable])
+                        linguistic_variables = [
+                            fs.FS(self.vl_names[fuzzy_variable][lx], parameters, domain)
+                            for lx, parameters in enumerate(self._normalized_t1_parameters(x, fuzzy_variable))]
                     else:
+                        fv_raw = antecedents_raw[fuzzy_variable]
                         # For T2/IVFS, extract both lower and upper parameters
                         lv_lower = [lv.secondMF_lower for lv in fv_raw.linguistic_variables]
                         lv_upper = [lv.secondMF_upper for lv in fv_raw.linguistic_variables]
@@ -2739,25 +2787,25 @@ class FitRuleBase(Problem):
         from . import _array_fitness as arrfit
 
         constants = self._rule_major_constants()
+        rule_rows = self._rule_row_cache()
+        genes = arrfit.GeneKeys(x, self._partition_gene_slices())
 
         def term_rows(used: np.ndarray):
-            variables = self._decode_antecedents(x, self.fuzzy_type, used)
-            return lambda feature, code: constants.term_row(variables, feature, code)
+            parameters = self._decode_t1_parameters(x, used)
+            return lambda feature, code: (constants.categorical_row(feature, code) if constants.is_categorical(feature)
+                                          else constants.parameter_row(parameters[feature], feature, code))
 
         table = None
         if len(decoded.consequents):
-            cache = self._rule_row_cache()
-            if cache is None:
+            if rule_rows is None:
                 features = decoded.antecedents.features
                 used = np.zeros(self.X.shape[1], dtype=bool)
                 used[features[features >= 0]] = True
                 table = rules._rule_major_firing(decoded.antecedents, term_rows(used), len(self.X))
             else:
-                slices = self._partition_gene_slices()
-                keys = arrfit.rule_row_keys(
-                    decoded.antecedents,
-                    lambda feature: b'' if slices[feature] is None else x[slices[feature][0]:slices[feature][1]].tobytes())
-                table = arrfit.cached_rule_major_firing(decoded.antecedents, keys, cache, term_rows, len(self.X))
+                table = arrfit.cached_rule_major_firing(
+                    decoded.antecedents, arrfit.rule_row_keys(decoded.antecedents, genes), rule_rows, term_rows,
+                    len(self.X))
         return arrfit.score_candidate_rule_major(
             decoded, table, self.y, constants.class_rows, self.n_classes, self.ds_mode, self.allow_unknown,
             self.tolerance, self.alpha_, self.beta_, self._label_domain(), max_conditions=self._max_conditions,

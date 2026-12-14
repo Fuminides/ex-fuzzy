@@ -17,6 +17,7 @@ import numpy as np
 from typing import Callable, Optional
 
 from . import rules
+from .fuzzy_sets import trapezoidal_membership
 from ._fitness import (_ClassMaskCache, _ClassRows, _FiringCache, _LabelDomain, _as_score, _association,
                        _class_counts, _class_counts_encoded, _decoded_conditions, _dominance, _macro_f1,
                        _majority_class, _penalized_objective, remap_terms)
@@ -459,17 +460,28 @@ class _FitConstants:
         self.columns, self.fixed = {}, {}
         self.class_rows = _ClassRows(y)
 
+    def is_categorical(self, feature: int) -> bool:
+        return self.categorical is not None and bool(self.categorical[feature])
+
     def term_row(self, variables: list, feature: int, code: int) -> np.ndarray:
         """The membership row of condition ``code`` of ``feature``, on all the samples, read-only."""
-        if self.categorical is not None and self.categorical[feature]:
-            rows = self.fixed.get(feature)
-            if rows is None:
-                rows = self.categorical_variables[feature].compute_memberships(self.X[:, feature])
-                rows.flags.writeable = False
-                if self.bytes + rows.nbytes <= self.max_bytes:
-                    self.fixed[feature] = rows
-                    self.bytes += rows.nbytes
-            return rows[code]
+        if self.is_categorical(feature):
+            return self.categorical_row(feature, code)
+        return variables[feature].linguistic_variables[code].membership(self.column(feature))
+
+    def categorical_row(self, feature: int, code: int) -> np.ndarray:
+        """The crisp membership row of category ``code`` of a categorical ``feature``, read-only."""
+        rows = self.fixed.get(feature)
+        if rows is None:
+            rows = self.categorical_variables[feature].compute_memberships(self.X[:, feature])
+            rows.flags.writeable = False
+            if self.bytes + rows.nbytes <= self.max_bytes:
+                self.fixed[feature] = rows
+                self.bytes += rows.nbytes
+        return rows[code]
+
+    def column(self, feature: int) -> np.ndarray:
+        """A numeric column clipped to the normalisation domain, contiguous and read-only."""
         column = self.columns.get(feature)
         if column is None:
             column = np.ascontiguousarray(np.clip(self.X[:, feature], self.minimum[feature], self.maximum[feature]))
@@ -477,4 +489,32 @@ class _FitConstants:
             if self.bytes + column.nbytes <= self.max_bytes:
                 self.columns[feature] = column
                 self.bytes += column.nbytes
-        return variables[feature].linguistic_variables[code].membership(column)
+        return column
+
+    def parameter_row(self, parameters: list, feature: int, code: int) -> np.ndarray:
+        """
+        The membership row of term ``code`` of a numeric ``feature`` whose trapezoids are ``parameters`` (the
+        ``[a, b, c, d]`` lists of ``FitRuleBase._normalized_t1_parameters``): what ``FS.membership`` of that term
+        computes on the clipped column.
+        """
+        return trapezoidal_membership(self.column(feature), parameters[code])
+
+
+class GeneKeys:
+    """
+    The partition genes of a chromosome as bytes, one feature at a time, kept for the candidate:
+    ``keys(feature)`` is the bytes of the feature's genes, or ``b''`` for a feature whose partition no gene changes
+    (``slices[feature]`` is None, a categorical feature).
+    """
+
+    __slots__ = ('x', 'slices', 'keys')
+
+    def __init__(self, x: np.ndarray, slices: list) -> None:
+        self.x, self.slices, self.keys = x, slices, {}
+
+    def __call__(self, feature: int) -> bytes:
+        key = self.keys.get(feature)
+        if key is None:
+            window = self.slices[feature]
+            key = self.keys[feature] = b'' if window is None else self.x[window[0]:window[1]].tobytes()
+        return key
