@@ -1332,3 +1332,72 @@ class TestRuleMatrix:
         frame = vis_rules.matrix_rule_base_form(master.get_rulebases()[1])
         assert all(str(dtype) == 'float64' for dtype in frame.dtypes)
         assert isinstance(frame.index, pd.RangeIndex) and list(frame.columns) == [v.name for v in master.antecedents]
+
+
+def _slow_filter_useless_columns(df):
+    """filter_useless_columns as it was: one drop per column."""
+    for column in df.columns:
+        if (df[column] == -1).all():
+            df.drop(column, axis=1, inplace=True)
+    return df
+
+
+def _run(function, frame):
+    """The result, or the error, and the state the frame is left in."""
+    try:
+        out = function(frame)
+        return ('returned', out is frame, frame.copy(), None)
+    except Exception as error:  # noqa: BLE001
+        return ('raised', type(error), frame.copy(), str(error))
+
+
+FRAMES = {
+    'plain': lambda: pd.DataFrame([[-1, 0, -1], [-1, 2, -1], [-1, 1, -1]], columns=list('abc')),
+    'floats and nan': lambda: pd.DataFrame([[-1.0, np.nan, -1], [-1.0, 2, -1]], columns=list('abc')),
+    'nothing to drop': lambda: pd.DataFrame([[0, 1], [2, 1]], columns=['x', 'y']),
+    'all dropped': lambda: pd.DataFrame([[-1, -1], [-1, -1]], columns=['x', 'y']),
+    'no rows': lambda: pd.DataFrame(np.zeros((0, 3)), columns=list('abc')),
+    'no columns': lambda: pd.DataFrame(np.zeros((3, 0))),
+    'integer labels': lambda: pd.DataFrame([[-1, 0, -1], [-1, 1, -1]]),
+    'index not a range': lambda: pd.DataFrame([[-1, 0], [-1, 1]], columns=['p', 'q'], index=[5, 7]),
+    'objects': lambda: pd.DataFrame([['-1', 0], [-1, 1]], columns=['p', 'q'], dtype=object),
+    'repeated labels': lambda: pd.DataFrame([[-1, 0, -1, 4], [-1, 2, -1, 5]], columns=list('abab')),
+    'repeated label after others': lambda: pd.DataFrame([[-1, -1, 3, 4], [-1, -1, 5, 6]], columns=list('xyaa')),
+    'multi index': lambda: pd.DataFrame([[-1, 0], [-1, 1]], columns=pd.MultiIndex.from_tuples([('a', 1), ('a', 2)])),
+}
+
+
+class TestFilterUselessColumns:
+    """EVAL-22: the useless columns are dropped with one call."""
+
+    @pytest.mark.parametrize('label', list(FRAMES))
+    def test_the_result_and_the_state_of_the_frame_equal_the_loop(self, label):
+        fast, slow = _run(vis_rules.filter_useless_columns, FRAMES[label]()), _run(_slow_filter_useless_columns, FRAMES[label]())
+        assert fast[:2] == slow[:2] and fast[3] == slow[3]
+        assert _same_frame(fast[2], slow[2])
+
+    def test_one_drop_for_all_the_columns(self, monkeypatch):
+        calls = []
+        original = pd.DataFrame.drop
+        monkeypatch.setattr(pd.DataFrame, 'drop', lambda self, *args, **kwargs: calls.append(1) or original(self, *args, **kwargs))
+        wide = pd.DataFrame(-np.ones((4, 50)))
+        wide[7] = [0, 1, 2, 3]
+        wide[31] = [-1, 5, -1, 5]
+        out = vis_rules.filter_useless_columns(wide)
+        assert out is wide and list(out.columns) == [7, 31] and calls == [1]
+        calls.clear()
+        vis_rules.filter_useless_columns(pd.DataFrame([[0, 1], [2, 3]]))
+        assert calls == []  # nothing to drop: no call at all
+
+    def test_a_frame_from_a_rule_base(self, hand):
+        master, _, _ = hand
+        for base in master.get_rulebases():
+            fast = vis_rules.filter_useless_columns(vis_rules.matrix_rule_base_form(base))
+            slow = _slow_filter_useless_columns(_slow_matrix_rule_base_form(base))
+            assert _same_frame(fast, slow)
+
+    def test_a_repeated_label_raises_after_dropping_what_came_before_it(self):
+        frame = FRAMES['repeated label after others']()
+        with pytest.raises(ValueError):
+            vis_rules.filter_useless_columns(frame)
+        assert list(frame.columns) == ['a', 'a']  # x and y were dropped in place before the first repeated label
