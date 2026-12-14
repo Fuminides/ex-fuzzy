@@ -363,3 +363,203 @@ def test_survivors_keep_the_scores_of_the_first_pass(monkeypatch, kind, ds_mode,
                 elif kind == fs.FUZZY_SETS.t2:
                     assert seen['passes'] == 2
     assert pruned == {'none', 'some'}
+
+
+# ---------------------------------------------------------------------------------------------------- GA-03
+def _product_rows(rows, truth):
+    """Each rule's firing row as the left-to-right product of its conditions' membership rows (the definition)."""
+    out = []
+    for rule in range(len(rows)):
+        factors = [truth[f][c] for f, c in zip(rows.features[rule], rows.codes[rule]) if f >= 0]
+        row = factors[0].copy()
+        for values in factors[1:]:
+            row = row * values
+        out.append(row)
+    return np.asarray(out)
+
+
+def _rows_with_conditions(rng, n_rules, width, n_features, n_terms):
+    """Condition rows of rules with one to ``width`` conditions each."""
+    features = np.full((n_rules, width), -1, dtype=np.int64)
+    codes = np.full((n_rules, width), -1, dtype=np.int64)
+    for rule in range(n_rules):
+        count = rng.integers(1, width + 1)
+        features[rule, :count] = np.sort(rng.choice(n_features, size=count, replace=False))
+        codes[rule, :count] = rng.integers(0, n_terms, size=count)
+    return rules._ConditionRows(features, codes, n_features)
+
+
+def test_rule_row_keys_hold_the_conditions_and_their_partitions_without_the_padding():
+    rows = rules._ConditionRows(np.array([[1, 4, -1], [2, -1, -1], [1, 4, -1]]),
+                                np.array([[0, 2, -1], [1, -1, -1], [0, 2, -1]]), 6)
+    keys = arrfit.rule_row_keys(rows, lambda feature: bytes([feature]))
+    assert keys[0] == keys[2] and len(set(keys)) == 2
+    # the same rule beside wider rules, and with the other partition of one of its features
+    wide = rules._ConditionRows(np.array([[1, 4, 5, 6], [0, 1, 4, 5]]), np.array([[0, 2, 1, 1], [1, 0, 2, 2]]), 7)
+    assert arrfit.rule_row_keys(rows[:1], lambda feature: bytes([feature]))[0] == keys[0]
+    assert arrfit.rule_row_keys(rows[:1], lambda feature: bytes([feature, feature == 4]))[0] != keys[0]
+    assert arrfit.rule_row_keys(wide, lambda feature: b'')[0][:6] == (1, 0, b'', 4, 2, b'')
+    # a different term of a feature, or another feature, is another rule
+    other = rules._ConditionRows(np.array([[1, 4]]), np.array([[0, 1]]), 6)
+    assert arrfit.rule_row_keys(other, lambda feature: bytes([feature]))[0] != keys[0]
+
+
+@pytest.mark.parametrize('n_samples', [1, 9, 130, 2000])
+@pytest.mark.parametrize('width', [1, 3, 5])
+def test_cached_rule_major_firing_is_the_left_to_right_product(n_samples, width):
+    rng = np.random.default_rng(n_samples + width)
+    n_features, n_terms = 7, 3
+    truth = [[rng.random(n_samples) for _ in range(n_terms)] for _ in range(n_features)]
+    truth[1][2][::3] = 0.0
+    truth[3][0][1::4] = 1.0
+    rows = _rows_with_conditions(rng, 14, width, n_features, n_terms)
+    partitions = [bytes([f]) for f in range(n_features)]
+    keys = arrfit.rule_row_keys(rows, lambda feature: partitions[feature])
+    expected = _product_rows(rows, truth)
+    asked = []
+
+    def make_term_row(used):
+        asked.append(used.copy())
+        return lambda feature, code: truth[feature][code]
+
+    cache = _fitness._RuleRowCache()
+    cache.fit_to(n_samples)
+    first = arrfit.cached_rule_major_firing(rows, keys, cache, make_term_row, n_samples)
+    assert first.flags.c_contiguous and first.shape == (14, n_samples)
+    assert first.tobytes() == expected.tobytes()
+    assert first.tobytes() == rules._rule_major_firing(rows, lambda f, c: truth[f][c], n_samples).tobytes()
+    # nothing is missing now: no term is asked for, the rows come from the cache, copied
+    asked.clear()
+    second = arrfit.cached_rule_major_firing(rows, keys, cache, make_term_row, n_samples)
+    assert not asked and second.tobytes() == expected.tobytes()
+    second[:] = -1.0                                 # writing the table cannot change a stored row
+    assert all(not row.flags.writeable for row in cache.entries.values())
+    third = arrfit.cached_rule_major_firing(rows, keys, cache, make_term_row, n_samples)
+    assert third.tobytes() == expected.tobytes()
+    # another partition of one feature: only the rules that read it are computed, from the features they read
+    partitions[2] = b'other'
+    changed = arrfit.rule_row_keys(rows, lambda feature: partitions[feature])
+    truth[2] = [rng.random(n_samples) for _ in range(n_terms)]
+    asked.clear()
+    fourth = arrfit.cached_rule_major_firing(rows, changed, cache, make_term_row, n_samples)
+    reading = [2 in rows.features[rule] for rule in range(len(rows))]
+    assert fourth.tobytes() == _product_rows(rows, truth).tobytes()
+    if any(reading):
+        wanted = np.zeros(n_features, dtype=bool)
+        for rule in np.flatnonzero(reading):
+            wanted[rows.features[rule][rows.features[rule] >= 0]] = True
+        assert len(asked) == 1 and np.array_equal(asked[0], wanted)
+    else:
+        assert not asked
+
+
+def test_rule_row_cache_is_bounded_and_follows_the_rows():
+    cache = _fitness._RuleRowCache()
+    cache.fit_to(1000)
+    assert cache.max_bytes == min(cache.capacity_rows * 8 * 1000, cache.max_bytes_limit)
+    cache.fit_to(10 ** 7)                            # long data: the limit binds
+    assert cache.max_bytes == cache.max_bytes_limit
+    cache.fit_to(50)
+    row = np.arange(50.0)
+    row.flags.writeable = False
+    cache.put('a', row)
+    assert cache.get('a') is row and cache.hits == 1 and cache.lookups == 1
+    cache.fit_to(50)                                 # the same rows: kept
+    assert cache.get('a') is row
+    cache.fit_to(51)                                 # other rows: emptied
+    assert cache.get('a') is None and not cache.entries and cache.bytes == 0
+    cache.capacity_rows, cache.n_samples = 3, None
+    cache.fit_to(40)
+    for index in range(10):
+        cache.put(index, np.zeros(40))
+    assert list(cache.entries) == [7, 8, 9] and cache.bytes == 3 * 40 * 8
+
+
+def _scored_in_scope(problem, genes, **settings):
+    scope = _fitness._fitness_cache_scope(problem, True, 30)
+    with scope:
+        for name, value in settings.items():
+            setattr(problem._rule_rows, name, value)
+        problem._rule_rows.n_samples = None
+        return [problem._array_score(g.copy()) for g in genes], problem._rule_rows.hits, problem._rule_rows.lookups
+
+
+def _partition_changes(problem, genes, seed):
+    """Copies of ``genes`` with the same rules and other genes for the partitions of a few features."""
+    rng = np.random.default_rng(seed)
+    pointer = 2 * problem.nAnts * problem.nRules
+    widths = [evf._partition_genes(n_terms, problem.fuzzy_type) for n_terms in problem.n_lv_possible]
+    starts = pointer + np.concatenate(([0], np.cumsum(widths)))
+    out = []
+    for gene in genes:
+        for feature in rng.choice(len(widths), size=3, replace=False):
+            changed = gene.copy()
+            window = slice(starts[feature], starts[feature] + widths[feature])
+            changed[window] = rng.integers(problem.xl.astype(int)[window], problem.xu.astype(int)[window] + 1)
+            out.append(changed)
+    return out
+
+
+@pytest.mark.parametrize('settings', [{}, dict(capacity_rows=4), dict(capacity_rows=1)])
+@pytest.mark.parametrize('ds_mode', [0, 2])
+def test_cached_rows_score_as_the_object_decoder(monkeypatch, settings, ds_mode):
+    monkeypatch.setattr(evf.FitRuleBase, 'rule_major_min_rows', 0)
+    X, y = _data(150, 9)
+    problem = _problem(X, y, ds_mode=ds_mode, tolerance=0.01)
+    assert problem._rule_major_route()
+    base = _variants(problem, 16, 5)
+    swapped = _partition_changes(problem, base[:12], 2)
+    # the sequence is played twice (everything cached), then shuffled with other partitions of the same rules
+    order = base + swapped + base + swapped[::-1] + base[::-1]
+    scores, hits, lookups = _scored_in_scope(problem, order, **settings)
+    assert scores == [_reference(problem, g) for g in order]
+    assert lookups > 0 and hits > 0                  # (with a row or two held, the repeated rules of a candidate)
+
+
+def test_rows_cached_for_one_partition_are_not_served_for_another(monkeypatch):
+    monkeypatch.setattr(evf.FitRuleBase, 'rule_major_min_rows', 0)
+    X, y = _data(200, 6, categorical=())
+    problem = _problem(X, y, tolerance=0.0)
+    gene = _genes(problem, 1, 7)[0]
+    others = _partition_changes(problem, [gene], 3)
+    scores, hits, lookups = _scored_in_scope(problem, [gene] + others + [gene])
+    assert scores == [_reference(problem, g) for g in [gene] + others + [gene]]
+    assert len(set(scores)) > 1 and scores[0] == scores[-1]
+
+
+def test_the_rule_row_cache_lives_with_the_fit_scope(monkeypatch):
+    monkeypatch.setattr(evf.FitRuleBase, 'rule_major_min_rows', 0)
+    X, y = _data(120, 7)
+    problem = _problem(X, y)
+    genes = _variants(problem, 6, 1)
+    assert getattr(problem, '_rule_rows', None) is None
+    expected = [problem._array_score(g.copy()) for g in genes]            # no scope: no cache
+    with _fitness._fitness_cache_scope(problem, True, 30):
+        cache = problem._rule_rows
+        assert [problem._array_score(g.copy()) for g in genes] == expected
+        assert cache.entries and cache.n_samples == len(X)
+        problem._activate_rows(np.arange(0, 120, 2))                      # other rows: the rows are dropped
+        assert not cache.entries
+        assert [problem._array_score(g.copy()) for g in genes] and cache.n_samples == 60
+        problem._restore_rows()
+        assert not cache.entries
+    assert '_rule_rows' not in problem.__dict__
+    with pytest.raises(RuntimeError):
+        with _fitness._fitness_cache_scope(problem, True, 30):
+            problem._array_score(genes[0].copy())
+            raise RuntimeError
+    assert '_rule_rows' not in problem.__dict__
+    # fixed partitions keep the firing cache of their own, and no row cache
+    from ex_fuzzy import utils
+    fixed = evf.FitRuleBase(X, y, 6, 3, 3, linguistic_variables=utils.construct_partitions(X, fs.FUZZY_SETS.t1))
+    with _fitness._fitness_cache_scope(fixed, True, 30):
+        assert '_rule_rows' not in fixed.__dict__ and fixed._firing_cache is not None
+    assert '_rule_rows' not in fixed.__dict__
+
+
+def test_a_fitted_model_does_not_carry_the_rule_row_cache():
+    import pickle
+    X, y = _data(160, 7)
+    model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=3, n_linguistic_variables=3)
+    model.fit(X, y, n_gen=4, pop_size=10, random_state=0)
+    assert b'_RuleRowCache' not in pickle.dumps(model)

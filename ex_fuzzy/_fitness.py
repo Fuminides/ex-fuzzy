@@ -185,6 +185,42 @@ class _FiringCache:
         self.bytes = 0
 
 
+class _RuleRowCache(_FiringCache):
+    """
+    Fit-local cache of the firing rows of the rule-major route under optimised partitions.
+
+    A row is the firing strength of one rule over the samples. It is keyed on the rule's conditions together with
+    the partition genes of exactly the features it reads (see ``_array_fitness.rule_row_keys``), which determine
+    every factor of its product, so two candidates that share a rule and those partitions share the row. Rows are
+    stored read-only and only ever copied out. The budget grows with the number of samples (a row is
+    ``8 * n_samples`` bytes) up to ``max_bytes``; the cache belongs to one set of rows, so ``fit_to`` empties it
+    when the number of rows changes.
+    """
+
+    #: Rows held when the byte limit does not bind, and the limit that bounds them on long data.
+    capacity_rows = 1024
+    max_bytes_limit = 128 * 2 ** 20
+
+    def __init__(self) -> None:
+        super().__init__(0)
+        self.n_samples = None
+        self.hits = self.lookups = 0
+
+    def fit_to(self, n_samples: int) -> None:
+        """Make the cache hold rows of ``n_samples`` samples: a different length empties it and re-sizes it."""
+        if n_samples != self.n_samples:
+            self.clear()
+            self.n_samples = n_samples
+            self.max_bytes = min(self.capacity_rows * 8 * n_samples, self.max_bytes_limit)
+
+    def get(self, key) -> Optional[np.ndarray]:
+        row = super().get(key)
+        self.lookups += 1
+        if row is not None:
+            self.hits += 1
+        return row
+
+
 #: Populations of genotypes the fitness cache holds when the fit's size is known.
 _FITNESS_CACHE_POPULATIONS = 4
 
@@ -214,6 +250,10 @@ def _fitness_cache_scope(problem, enabled: bool,
     fixed_partitions = getattr(problem, 'lvs', None) is not None
     if fixed_partitions:
         problem._firing_cache = _FiringCache()
+    else:
+        # Optimised partitions: the rows are keyed on the genes of the partitions they read, so they stay valid
+        # across candidates. Sized on first use, when the rows are known.
+        problem._rule_rows = _RuleRowCache()
     # Populated on first use by the population evaluator, which owns the class.
     # Creating the slot here keeps the route choice fit-local, like the caches.
     problem._route_probe = None
@@ -228,6 +268,8 @@ def _fitness_cache_scope(problem, enabled: bool,
         del problem._torch_route
         if fixed_partitions:
             del problem._firing_cache
+        else:
+            del problem._rule_rows
 
 
 def _dominance_reference(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,

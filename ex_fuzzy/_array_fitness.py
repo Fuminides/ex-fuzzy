@@ -14,7 +14,7 @@ custom losses, modifiers, GT2 and custom t-norms keep their
 previous behavior.
 """
 import numpy as np
-from typing import Optional
+from typing import Callable, Optional
 
 from . import rules
 from ._fitness import (_ClassMaskCache, _ClassRows, _FiringCache, _LabelDomain, _as_score, _association,
@@ -307,7 +307,84 @@ def _objective(prediction: np.ndarray, consequents: np.ndarray, antecedents, y: 
                                           max_conditions, alpha, beta, pareto))
 
 
-def score_candidate_rule_major(decoded: _DecodedCandidate, term_row, n_samples: int, y: np.ndarray,
+def rule_row_keys(rows: rules._ConditionRows, partition_key: Callable[[int], bytes]) -> list:
+    """
+    One hashable key per rule of ``rows`` that determines the rule's firing row, whatever the other rules say.
+
+    The row is the product of the membership rows of the rule's conditions, in the order of ``rows``; a membership
+    row is fixed by the feature, the term code and the genes of the feature's partition (the data and the
+    normalisation domain belong to the fit). ``partition_key(feature)`` returns those genes as bytes (empty for a
+    feature whose partition no gene changes). The key holds the conditions without the padding of ``rows``, so a
+    rule has the same key beside any other rules.
+    """
+    keys, genes = [], {}
+    for rule_features, rule_codes in zip(rows.features.tolist(), rows.codes.tolist()):
+        key = []
+        for feature, code in zip(rule_features, rule_codes):
+            if feature < 0:
+                break
+            part = genes.get(feature)
+            if part is None:
+                part = genes[feature] = partition_key(feature)
+            key += (feature, code, part)
+        keys.append(tuple(key))
+    return keys
+
+
+def cached_rule_major_firing(rows: rules._ConditionRows, keys: list, cache: _FiringCache,
+                             make_term_row: Callable[[np.ndarray], Callable], n_samples: int) -> np.ndarray:
+    """
+    :func:`rules._rule_major_firing` taking the rows ``cache`` holds under ``keys`` (see :func:`rule_row_keys`) and
+    computing the others.
+
+    ``make_term_row(used)`` returns the ``term_row`` of ``rules._rule_major_firing`` for the features in the boolean
+    mask ``used``, those some missing rule reads (it is not called when nothing is missing). A computed row is the
+    product ``_rule_major_firing`` forms, in the table itself, and a copy of it goes to the cache, read-only; a
+    cached row is copied into the table, so no stored row is ever written to and the table is the one
+    ``_rule_major_firing`` returns, bit for bit.
+    """
+    table = np.empty((len(keys), n_samples))
+    missing = []
+    for index, key in enumerate(keys):
+        row = cache.get(key)
+        if row is None:
+            missing.append(index)
+        else:
+            table[index] = row
+    if not missing:
+        return table
+    features, codes = rows.features.tolist(), rows.codes.tolist()
+    used = np.zeros(rows.n_features, dtype=bool)
+    for index in missing:
+        for feature in features[index]:
+            if feature < 0:
+                break
+            used[feature] = True
+    term_row = make_term_row(used)
+    terms = {}
+    for index in missing:
+        row = table[index]
+        first = True
+        for feature, code in zip(features[index], codes[index]):
+            if feature < 0:
+                break
+            values = terms.get((feature, code))
+            if values is None:
+                values = terms[(feature, code)] = term_row(feature, code)
+            if first:
+                np.copyto(row, values)
+                first = False
+            else:
+                np.multiply(row, values, out=row)
+        if first:
+            row[:] = 0.
+        stored = row.copy()
+        stored.flags.writeable = False
+        cache.put(keys[index], stored)
+    return table
+
+
+def score_candidate_rule_major(decoded: _DecodedCandidate, table: Optional[np.ndarray], y: np.ndarray,
                                class_rows: _ClassRows, n_classes: int, ds_mode: int, allow_unknown: bool,
                                tolerance: float, alpha: float, beta: float,
                                labels: Optional[_LabelDomain] = None, *, max_conditions: int,
@@ -315,19 +392,19 @@ def score_candidate_rule_major(decoded: _DecodedCandidate, term_row, n_samples: 
     """
     :func:`score_candidate` for a Type-1 candidate of condition rows, on a rule-major firing table.
 
-    ``term_row(feature, code)`` gives the membership row of a condition (see ``rules._rule_major_firing``), so only
-    the terms some rule reads are evaluated. The firing, the dominance, the association and the winners are
-    ``(rules, samples)`` tables and reductions that read each row as the sample-major code reads the same values,
-    so every sum, product and maximum is that of :func:`score_candidate`, bit for bit; the winner's value is read
-    where it is, instead of in a second maximum.
+    ``table`` is the candidate's ``(rules, samples)`` firing table, as ``rules._rule_major_firing`` or
+    :func:`cached_rule_major_firing` build it (it may be None for a candidate without rules). The firing, the
+    dominance, the association and the winners are ``(rules, samples)`` tables and reductions that read each row as
+    the sample-major code reads the same values, so every sum, product and maximum is that of
+    :func:`score_candidate`, bit for bit; the winner's value is read where it is, instead of in a second maximum.
     """
     n_rules = len(decoded.consequents)
     if n_rules == 0:
         return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta, pareto))
     y = np.asarray(y)
+    n_samples = table.shape[1]
     consequents = decoded.consequents
     weights = decoded.weights if ds_mode == 2 else np.ones(n_rules)
-    table = rules._rule_major_firing(decoded.antecedents, term_row, n_samples)
     scores = _dominance(table, y, consequents, rule_major=True, class_rows=class_rows)
     if ds_mode == 1:
         association = table

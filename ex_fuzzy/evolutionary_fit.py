@@ -2586,7 +2586,8 @@ class FitRuleBase(Problem):
         self.__dict__.pop('_label_domain_cache', None)
         self.__dict__.pop('_packed_memberships_cache', None)
         self.__dict__.pop('_rule_major_cache', None)
-        for name in ('_firing_cache',) if keep_scores else ('_fitness_cache', '_firing_cache'):
+        for name in (('_firing_cache', '_rule_rows') if keep_scores
+                     else ('_fitness_cache', '_firing_cache', '_rule_rows')):
             cache = getattr(self, name, None)
             if cache is not None:
                 cache.clear()
@@ -2737,18 +2738,58 @@ class FitRuleBase(Problem):
         """
         from . import _array_fitness as arrfit
 
-        if len(decoded.consequents) == 0:
-            variables = None
-        else:
-            features = decoded.antecedents.features
-            used = np.zeros(self.X.shape[1], dtype=bool)
-            used[features[features >= 0]] = True
-            variables = self._decode_antecedents(x, self.fuzzy_type, used)
         constants = self._rule_major_constants()
+
+        def term_rows(used: np.ndarray):
+            variables = self._decode_antecedents(x, self.fuzzy_type, used)
+            return lambda feature, code: constants.term_row(variables, feature, code)
+
+        table = None
+        if len(decoded.consequents):
+            cache = self._rule_row_cache()
+            if cache is None:
+                features = decoded.antecedents.features
+                used = np.zeros(self.X.shape[1], dtype=bool)
+                used[features[features >= 0]] = True
+                table = rules._rule_major_firing(decoded.antecedents, term_rows(used), len(self.X))
+            else:
+                slices = self._partition_gene_slices()
+                keys = arrfit.rule_row_keys(
+                    decoded.antecedents,
+                    lambda feature: b'' if slices[feature] is None else x[slices[feature][0]:slices[feature][1]].tobytes())
+                table = arrfit.cached_rule_major_firing(decoded.antecedents, keys, cache, term_rows, len(self.X))
         return arrfit.score_candidate_rule_major(
-            decoded, lambda feature, code: constants.term_row(variables, feature, code), len(self.X), self.y,
-            constants.class_rows, self.n_classes, self.ds_mode, self.allow_unknown, self.tolerance, self.alpha_,
-            self.beta_, self._label_domain(), max_conditions=self._max_conditions, pareto=self.pareto)
+            decoded, table, self.y, constants.class_rows, self.n_classes, self.ds_mode, self.allow_unknown,
+            self.tolerance, self.alpha_, self.beta_, self._label_domain(), max_conditions=self._max_conditions,
+            pareto=self.pareto)
+
+    def _rule_row_cache(self):
+        """
+        The cache of firing rows installed for this fit (see ``_fitness_cache_scope``), sized to the current rows, or
+        None outside a fit. It serves the rule-major route, which starts at ``rule_major_min_rows``: measured on
+        credit-g, heloc and 100-row data the cache is quicker per candidate at every size that route reaches, so it
+        needs no threshold of its own.
+        """
+        cache = getattr(self, '_rule_rows', None)
+        if cache is not None:
+            cache.fit_to(len(self.X))
+        return cache
+
+    def _partition_gene_slices(self) -> list:
+        """
+        ``(start, stop)`` of each feature's partition genes in a chromosome, None for a categorical feature (its
+        partition is crisp and no gene changes it). The offsets are those ``_decode_membership_functions`` walks.
+        """
+        slices = self.__dict__.get('_partition_gene_slices_cache')
+        if slices is None:
+            slices, pointer = [], 2 * self.nAnts * self.nRules
+            for feature, n_terms in enumerate(self.n_lv_possible):
+                width = _partition_genes(n_terms, self.fuzzy_type)
+                categorical = self.categorical_boolean_mask is not None and self.categorical_boolean_mask[feature]
+                slices.append(None if categorical else (pointer, pointer + width))
+                pointer += width
+            self._partition_gene_slices_cache = slices
+        return slices
 
     #: The array evaluation gathers each rule's conditions only (``rules._ConditionRows``), instead of a code per
     #: feature, when the rules are sparse or the features outnumber the antecedent slots of a rule (``nAnts``)
