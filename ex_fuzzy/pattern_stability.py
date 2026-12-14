@@ -156,19 +156,79 @@ def consensus_keys(frequencies: dict, pi: float) -> list[tuple]:
     return sorted(kept, key=lambda key: (-frequencies[key], *_key_order(key)))
 
 
+#: What a Type-1 set is made of, for the classes whose ``membership_parameters`` hold all of it.
+_PARAMETER_SETS = (fs.FS, fs.triangularFS, fs.gaussianFS, fs.intervalFS, fs.supportFS)
+#: The text of a category that is a missing value: it is the same category as itself, unlike NaN.
+_MISSING_CATEGORY = ('missing category',)
+
+
+def _numbers(values) -> list:
+    """
+    The numbers as plain Python floats, built anew on each call. Compared exactly (no tolerance); a NaN differs
+    from itself, so a set with NaN parameters is not shared even with its own copy.
+    """
+    return np.asarray(values, dtype=float).tolist()
+
+
+def _category(category):
+    """A category, with every missing value (NaN, ``pd.NA``) as the same one."""
+    try:
+        if category != category:
+            return _MISSING_CATEGORY
+    except TypeError:  # pd.NA: its comparison has no truth value
+        return _MISSING_CATEGORY
+    return category
+
+
+def _set_spec(fuzzy_set) -> tuple:
+    """
+    What defines a fuzzy set, to compare it with another: its class, its name and the numbers or categories that
+    make it (see :func:`check_shared_variables`). The classes are those of :mod:`fuzzy_sets`, matched exactly.
+
+    Raises:
+        ValueError: for a set of another class, which this check cannot describe.
+    """
+    kind = type(fuzzy_set)
+    if kind in _PARAMETER_SETS:
+        definition = _numbers(fuzzy_set.membership_parameters)
+    elif kind is fs.rampFS:  # its direction is not among its parameters
+        definition = (_numbers(fuzzy_set.membership_parameters), fuzzy_set.direction)
+    elif kind in (fs.categoricalFS, fs.categoricalIVFS):  # no membership parameters
+        definition = _category(fuzzy_set.category)
+    elif kind is fs.productFS:  # no membership parameters: its factors, in order
+        definition = tuple(_set_spec(factor) for factor in fuzzy_set.factors)
+    elif kind in (fs.IVFS, fs.gaussianIVFS):  # no membership parameters: both functions and the lower height
+        definition = (_numbers(fuzzy_set.secondMF_lower), _numbers(fuzzy_set.secondMF_upper),
+                      _numbers(fuzzy_set.lower_height))
+    elif kind is fs.GT2:  # what its constructor stores; the alpha-cut tables are derived from it
+        definition = (_numbers(fuzzy_set.domain), _numbers(fuzzy_set.alpha_cuts), _numbers(fuzzy_set.unit_resolution),
+                      _numbers(fuzzy_set.significant_decimals), _numbers(fuzzy_set.domain_init),
+                      [(str(key), _set_spec(secondary)) for key, secondary in fuzzy_set.secondary_memberships.items()])
+    else:
+        raise ValueError(f'The fuzzy set {getattr(fuzzy_set, "name", fuzzy_set)!r} is of class {kind.__name__}, which '
+                         'check_shared_variables cannot describe, so it cannot tell whether two fits share it.')
+    return kind, str(fuzzy_set.name), definition
+
+
 def check_shared_variables(rule_bases: list[rl.MasterRuleBase]) -> None:
     """
-    Checks that all the fits use the same linguistic variables, terms and membership parameters.
+    Checks that all the fits use the same linguistic variables, terms and fuzzy sets.
 
     Rule keys are comparable across fits only then. A classifier built without ``linguistic_variables`` searches
     its own partitions in every fit, so its terms of the same name are different fuzzy sets.
 
+    Two variables are the same when they have the same name and the same terms, in order, with the same names
+    and the same definition. A set is defined by its class and what makes it: the parameters of a Type-1 set
+    (and the direction of a ramp), the category of a categorical set (Type-1 or Type-2), the factors of a product
+    set, both membership functions and the lower height of an interval Type-2 set, and what the constructor
+    stores for a general Type-2 set. Numbers are compared exactly.
+
     Raises:
-        ValueError: if some rule base differs from the first one.
+        ValueError: if some rule base differs from the first one, or holds a fuzzy set of a class this check
+            cannot describe (its message names the set and its class).
     """
     def variable_spec(var):
-        return (str(var.name), [(str(fz.name), np.asarray(fz.membership_parameters, dtype=float).tolist())
-                                for fz in var.linguistic_variables])
+        return (str(var.name), [_set_spec(fz) for fz in var.linguistic_variables])
 
     # The spec of a variable object is derived once, and its comparison with the reference variable of its position
     # is made once. The reference is built apart from the others: a fit that holds the reference's own variables

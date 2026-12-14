@@ -3,12 +3,17 @@ Tests for the rule-set stability diagnostics of ex_fuzzy.pattern_stability:
 rule keys, selection frequencies, pairwise Jaccard, consensus rules and the
 resampled stabilizer run.
 """
+import copy
+
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.datasets import load_iris
 
+from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import pattern_stability as ps
+from ex_fuzzy import rule_protocol
 from ex_fuzzy import rules as rl
 from ex_fuzzy import utils
 
@@ -244,3 +249,222 @@ class TestStabilizerRun:
             stabilizer.rule_set_stability(n=1)
         with pytest.raises(ValueError, match='pi'):
             stabilizer.rule_set_stability(n=2, pi=1.5)
+
+
+# ------------------------------------------------------------------------------------------------ shared variables
+def _term_variable(name, terms):
+    return fs.fuzzyVariable(name, list(terms))
+
+
+def _trapezoids(shift=0.0, ctor=fs.FS):
+    return [ctor('low', [0.0, 0.0, 1.0 + shift, 2.0], [0.0, 10.0]), ctor('mid', [1.0, 2.0, 3.0, 4.0], [0.0, 10.0]),
+            ctor('high', [3.0, 4.0, 10.0, 10.0], [0.0, 10.0])]
+
+
+def _interval_sets(shift=0.0):
+    return [fs.intervalFS('<= 2', -np.inf, 2.0 + shift), fs.intervalFS('(2, 5]', 2.0, 5.0), fs.intervalFS('> 5', 5.0, np.inf)]
+
+
+def _ramp_sets(shift=0.0, direction='below'):
+    return [fs.rampFS('below 3', 3.0 + shift, 1.0, direction), fs.rampFS('above 3', 3.0, 1.0, 'above')]
+
+
+def _support_sets(shift=0.0):
+    return [fs.supportFS('near', 1.0, 2.0 + shift, 0.5), fs.supportFS('far', 5.0, 6.0, 0.5)]
+
+
+def _product_sets(shift=0.0, swap=False):
+    first, second = fs.rampFS('r', 3.0 + shift, 1.0, 'below'), fs.intervalFS('i', 0.0, 9.0)
+    return [fs.productFS('both', [second, first] if swap else [first, second]), fs.intervalFS('rest', 9.0, np.inf)]
+
+
+def _categorical_sets(category='b', cls=fs.categoricalFS):
+    return [cls('a', 'a'), cls('b', category), cls('c', 'c')]
+
+
+def _iv_sets(lower=(2.0, 3.0, 7.0, 8.0), upper=(1.0, 2.0, 8.0, 9.0), height=1.0, cls=fs.IVFS):
+    return [cls('low', list(lower), list(upper), [0.0, 10.0], height), cls('high', [5.0, 6.0, 9.0, 10.0], [4.0, 5.0, 10.0, 11.0], [0.0, 10.0], 1.0)]
+
+
+def _gt2_variable():
+    X = np.linspace(0.0, 1.0, 30).reshape(-1, 1)
+    return utils.construct_partitions(X, fs.FUZZY_SETS.gt2)[0]
+
+
+KINDS = {
+    'trapezoid': lambda shift=0.0: _trapezoids(shift),
+    'triangular': lambda shift=0.0: _trapezoids(shift, fs.triangularFS),
+    'gaussian': lambda shift=0.0: _trapezoids(shift, fs.gaussianFS),
+    'interval': _interval_sets,
+    'ramp': _ramp_sets,
+    'support': _support_sets,
+    'product': _product_sets,
+    'interval type-2': lambda shift=0.0: _iv_sets(lower=(2.0 + shift, 3.0, 7.0, 8.0)),
+    'gaussian interval type-2': lambda shift=0.0: _iv_sets(lower=(2.0 + shift, 3.0), upper=(1.0, 2.0), cls=fs.gaussianIVFS)[:1]
+    + [fs.gaussianIVFS('high', [5.0, 1.0], [5.0, 2.0], [0.0, 10.0], 1.0)],
+}
+
+
+def _rule_base_of(variables):
+    """A rule base over ``variables`` (one rule on the first), whatever their kind of set."""
+    rule_base_class = {fs.FUZZY_SETS.t1: rl.RuleBaseT1, fs.FUZZY_SETS.t2: rl.RuleBaseT2,
+                       fs.FUZZY_SETS.gt2: rl.RuleBaseGT2}[variables[0].fuzzy_type()]
+    return rl.MasterRuleBase([rule_base_class(variables, [rl.RuleSimple([0] + [-1] * (len(variables) - 1))])], ['a'])
+
+
+def _fits(first, second):
+    """Two fits whose one variable is ``first`` or ``second`` (a list of sets), the other being the same objects."""
+    other = _term_variable('other', _trapezoids())
+    return [_rule_base_of([_term_variable('v', first), other]), _rule_base_of([_term_variable('v', second), other])]
+
+
+class TestSharedVariables:
+    """check_shared_variables describes every kind of fuzzy set by what defines it."""
+
+    @pytest.mark.parametrize('kind', list(KINDS))
+    def test_equal_sets_built_twice_are_shared(self, kind):
+        ps.check_shared_variables(_fits(KINDS[kind](), KINDS[kind]()))
+
+    @pytest.mark.parametrize('kind', list(KINDS))
+    def test_a_changed_parameter_is_not_shared(self, kind):
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(KINDS[kind](), KINDS[kind](shift=0.5)))
+
+    @pytest.mark.parametrize('kind', list(KINDS))
+    def test_a_renamed_term_a_term_added_and_a_renamed_variable_are_not_shared(self, kind):
+        base = KINDS[kind]()
+        renamed = KINDS[kind]()
+        renamed[0].name = 'another name'
+        added = KINDS[kind]() + [fs.intervalFS('extra', 0.0, 1.0)] if base[0].type() == fs.FUZZY_SETS.t1 else None
+        for other in (renamed, added):
+            if other is not None:
+                with pytest.raises(ValueError, match='do not share'):
+                    ps.check_shared_variables(_fits(base, other))
+        fits = _fits(base, KINDS[kind]())
+        fits[1].antecedents[0].name = 'another variable'
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(fits)
+
+    def test_a_term_dropped_or_reordered_is_not_shared(self):
+        sets = _trapezoids()
+        for other in (sets[:2], sets[::-1]):
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables(_fits(sets, other))
+
+    def test_categorical_sets_are_told_apart_by_their_category(self):
+        for cls in (fs.categoricalFS, fs.categoricalIVFS):
+            ps.check_shared_variables(_fits(_categorical_sets(cls=cls), _categorical_sets(cls=cls)))
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables(_fits(_categorical_sets(cls=cls), _categorical_sets('other', cls=cls)))
+
+    def test_a_missing_value_is_the_same_category_as_itself(self):
+        ps.check_shared_variables(_fits(_categorical_sets(float('nan')), _categorical_sets(float('nan'))))
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(_categorical_sets(float('nan')), _categorical_sets('b')))
+
+    def test_an_interval_type_2_set_is_told_apart_by_each_of_its_parts(self):
+        reference = _iv_sets()
+        for changed in (_iv_sets(lower=(2.5, 3.0, 7.0, 8.0)), _iv_sets(lower=(2.0, 3.0, 7.0, 7.5)),
+                        _iv_sets(upper=(1.5, 2.0, 8.0, 9.0)), _iv_sets(upper=(1.0, 2.0, 8.0, 9.5)),
+                        _iv_sets(height=0.8)):
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables(_fits(reference, changed))
+        ps.check_shared_variables(_fits(reference, _iv_sets()))
+
+    def test_a_ramp_is_told_apart_by_its_direction_and_a_product_by_its_factors(self):
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(_ramp_sets(), _ramp_sets(direction='above')))
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(_product_sets(), _product_sets(swap=True)))
+
+    def test_a_set_of_another_class_is_another_set(self):
+        for other in (_trapezoids(ctor=fs.gaussianFS), _trapezoids(ctor=fs.triangularFS)):
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables(_fits(_trapezoids(), other))
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(_categorical_sets(), _categorical_sets(cls=fs.categoricalIVFS)))
+
+    def test_numbers_are_compared_exactly(self):
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables(_fits(_trapezoids(), _trapezoids(shift=1e-12)))
+
+    def test_a_general_type_2_variable_is_shared_with_its_copy_and_not_with_a_changed_one(self):
+        variable = _gt2_variable()
+        fits = [_rule_base_of([variable]), _rule_base_of([copy.deepcopy(variable)])]
+        ps.check_shared_variables(fits)
+        for attribute, value in (('unit_resolution', 0.5), ('alpha_cuts', [0.5, 1.0]), ('significant_decimals', 3), ('domain', [-1.0, 7.0])):
+            changed = copy.deepcopy(variable)
+            setattr(changed.linguistic_variables[0], attribute, value)
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables([fits[0], _rule_base_of([changed])])
+        changed = copy.deepcopy(variable)
+        secondary = next(iter(changed.linguistic_variables[1].secondary_memberships.values()))
+        secondary.membership_parameters = [value + 0.25 for value in secondary.membership_parameters]
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([fits[0], _rule_base_of([changed])])
+
+    def test_a_kind_of_set_it_cannot_describe_raises_a_value_error_that_names_it(self):
+        class OddSet(fs.FS):
+            pass
+
+        odd = [OddSet('weird', [0.0, 1.0, 2.0, 3.0], [0.0, 3.0])]
+        for fits in (_fits(odd, odd), _fits(_trapezoids(), odd)):
+            with pytest.raises(ValueError, match='OddSet') as raised:
+                ps.check_shared_variables(fits)
+            assert 'weird' in str(raised.value)
+
+    def test_fits_that_hold_the_same_variable_objects_are_shared(self, lvs):
+        fits = [master(lvs, [[[0, -1, 1, -1]], [], []]), master(lvs, [[[1, -1, -1, 0]], [], []])]
+        ps.check_shared_variables(fits)
+
+
+def _mixed_data(seed=0, n=90):
+    """Two numeric columns and two categorical ones (whole numbers with few values), two classes."""
+    rng = np.random.default_rng(seed)
+    numeric = rng.normal(size=(n, 2))
+    code = rng.integers(0, 3, size=n)
+    flag = (rng.random(n) < 0.5).astype(int)
+    y = ((numeric[:, 0] + (code == 1) + 0.3 * rng.normal(size=n)) > 0.4).astype(int)
+    frame = pd.DataFrame({'a': numeric[:, 0], 'b': numeric[:, 1], 'code': code, 'flag': flag})
+    return frame, y
+
+
+class TestStabilityOfFitsOnSharedPartitions:
+    """The reproductions: refits on the same partitions are shared whatever the kind of set."""
+
+    def _fits(self, fuzzy_type, seeds, shared=True):
+        X, y = _mixed_data()
+        partitions = utils.construct_partitions(X, fuzzy_type)
+        models = []
+        for seed in seeds:
+            clf = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=3, n_gen=3, pop_size=10, random_state=seed, verbose=False,
+                                               linguistic_variables=partitions if shared else None, fuzzy_type=fuzzy_type)
+            clf.fit(X, y)
+            models.append(clf)
+        return X, models
+
+    def test_three_type_1_fits_with_categorical_variables_share_their_variables(self):
+        X, models = self._fits(fs.FUZZY_SETS.t1, [0, 1, 2])
+        assert any(isinstance(term, fs.categoricalFS) for term in models[0].lvs[2].linguistic_variables)
+        rule_bases = [model.rule_base for model in models]
+        ps.check_shared_variables(rule_bases)
+        report = rule_protocol.model_set_stability(models, X)
+        assert report['symbolic'] is not None and report['symbolic_reason'] is None
+        assert report['symbolic']['n_fits'] == 3
+
+    def test_two_type_2_fits_share_their_variables(self):
+        X, models = self._fits(fs.FUZZY_SETS.t2, [0, 1])
+        assert isinstance(models[0].lvs[0].linguistic_variables[0], fs.IVFS)
+        ps.check_shared_variables([model.rule_base for model in models])
+        report = rule_protocol.model_set_stability(models, X)
+        assert report['symbolic'] is not None and report['symbolic_reason'] is None
+
+    def test_fits_on_other_data_do_not_share_their_partitions(self):
+        X, y = _mixed_data()
+        models = []
+        for rows in (slice(0, 60), slice(30, 90)):  # each fit builds its partitions from its own rows
+            clf = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=3, n_gen=2, pop_size=10, random_state=0, verbose=False)
+            clf.fit(X.iloc[rows], y[rows])
+            models.append(clf)
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([model.rule_base for model in models])
