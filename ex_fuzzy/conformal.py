@@ -422,12 +422,18 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
 
         X = np.asarray(X)
 
-        # Get per-rule association degrees
-        rule_scores = self.clf.predict_proba_rules(X, truth_degrees=False)
-        rule_consequents = self.clf.rule_base.get_consequents()
-        nonconformity = self._class_nonconformity(X)
+        # Get per-rule association degrees. The class scores come from the same association degrees: the rule
+        # base fires on X once for both.
+        with self._firing_scope():
+            rule_scores = self.clf.predict_proba_rules(X, truth_degrees=False)
+            rule_consequents = self.clf.rule_base.get_consequents()
+            nonconformity = self._class_nonconformity(X)
 
         n_samples = X.shape[0]
+        explained = self._explain_with_rules(X, alpha, rule_scores, rule_consequents, nonconformity)
+        if explained is not None:
+            return explained
+
         results = []
 
         for i in range(n_samples):
@@ -541,6 +547,85 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
             # (#{s_i >= s} + 1) / (n + 1)
             p_values[:, c] = (_count_scores(cal_scores, nonconformity[:, c], at_least=True) + 1) / (len(cal_scores) + 1)
         return p_values, absent
+
+    def _explain_with_rules(self, X, alpha, rule_scores, rule_consequents, nonconformity):
+        """
+        The result of :meth:`predict_set_with_rules` for all the samples at once, or None when the per-sample loop
+        must be used (the conditions of :meth:`_class_p_values`, scores that are not a float64 matrix with a
+        column per rule, consequents that are not class indexes, calibration scores that are not float64 arrays).
+
+        The p-values come from :meth:`_class_p_values`, the confidence of a rule from the count of its calibration
+        scores ``<=`` each firing strength, and the dicts are built only for the (sample, rule) pairs that fire
+        in a class of the prediction set.
+        """
+        n_samples = X.shape[0]
+        n_classes = self.clf.nclasses_
+        p_values = self._class_p_values(nonconformity, n_classes, alpha)
+        n_rules = len(rule_consequents)
+        consequents = np.asarray(rule_consequents)
+        calibration = self._rule_calibration
+        if (p_values is None or p_values[0].shape[0] != n_samples
+                or '_get_rule_confidence' in vars(self)
+                or type(self)._get_rule_confidence is not ConformalFuzzyClassifier._get_rule_confidence
+                or not isinstance(rule_scores, np.ndarray) or rule_scores.dtype != np.float64
+                or rule_scores.shape != (n_samples, n_rules)
+                or (n_rules > 0 and consequents.dtype.kind not in 'iu')
+                or not (calibration is None or isinstance(calibration, dict))):
+            return None
+        for cal_scores in ([] if calibration is None else calibration.values()):
+            if not (isinstance(cal_scores, np.ndarray) and cal_scores.dtype == np.float64 and cal_scores.ndim == 1
+                    and len(cal_scores) > 0):
+                return None
+
+        p_matrix, absent = p_values
+        accepted = p_matrix > alpha
+        labels = {}
+
+        def label(c):
+            if c not in labels:
+                labels[c] = self._class_label(c)
+            return labels[c]
+
+        results = []
+        class_labels = [label(c) for c in range(n_classes)] if n_samples > 0 else []
+        columns = [[0.0] * n_samples if absent[c] else list(p_matrix[:, c]) for c in range(n_classes)]
+        for i in range(n_samples):
+            result = {'prediction_set': set(), 'rule_contributions': [], 'class_p_values': {}}
+            for c in range(n_classes):
+                result['class_p_values'][class_labels[c]] = columns[c][i]
+            results.append(result)
+        for i, c in zip(*(index.tolist() for index in np.nonzero(accepted))):
+            results[i]['prediction_set'].add(class_labels[c])
+
+        # The rules that fire in a class of the prediction set, as (sample, rule) pairs of the matrix.
+        in_set = np.zeros((n_samples, n_rules), dtype=bool)
+        if n_rules > 0:
+            valid = (consequents >= 0) & (consequents < n_classes)
+            in_set[:, valid] = accepted[:, consequents[valid]]
+        fires = in_set & (rule_scores > 0)
+        for rule_idx in range(n_rules):
+            rows = np.nonzero(fires[:, rule_idx])[0]
+            if len(rows) == 0:
+                continue
+            strengths = rule_scores[rows, rule_idx]
+            if calibration is None or rule_idx not in calibration:
+                confidences = [0.0] * len(rows)
+            else:
+                cal_scores = calibration[rule_idx]
+                confidences = (_count_scores(cal_scores, strengths, at_least=False) / len(cal_scores)).tolist()
+            rule_class = label(consequents[rule_idx])
+            for i, strength, confidence in zip(rows.tolist(), strengths.tolist(), confidences):
+                results[i]['rule_contributions'].append({
+                    'rule_index': rule_idx,
+                    'class': rule_class,
+                    'firing_strength': strength,
+                    'rule_confidence': confidence
+                })
+
+        # Sort by firing strength (highest first)
+        for result in results:
+            result['rule_contributions'].sort(key=lambda x: x['firing_strength'], reverse=True)
+        return results
 
     def _calibrate_rules(self, X_cal: np.ndarray, y_cal: np.ndarray):
         """Calibrate per-rule thresholds for rule-wise conformal prediction."""
