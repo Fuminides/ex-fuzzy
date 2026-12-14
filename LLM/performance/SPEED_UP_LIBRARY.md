@@ -331,10 +331,10 @@ log), *decision* (waits for the maintainer).
 | [MINE-03](speedup_audit/deep_mine.md) | bit-identical | measured | score each distinct association row once, with counts | done |
 | [MINE-04](speedup_audit/deep_mine.md) | bit-identical / rounding-only | measured, code reading | compiled kernel for the population score over the non-zero firing | open; part needs a decision |
 | [MINE-05](speedup_audit/deep_mine.md) | rounding-only | measured | class scores by one matrix product per class | decision |
-| [MINE-06](speedup_audit/deep_mine.md) | bit-identical | measured | mining re-runs identical work per class when features are capped | open |
+| [MINE-06](speedup_audit/deep_mine.md) | bit-identical | measured | mining re-runs identical work per class when features are capped | (a), (b) done; (c) exact, not faster, dropped |
 | [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | done |
 | [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | open |
-| [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | open |
+| [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | (a), (b) done; (c) needs a decision |
 | [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | done |
 | [DEEP-02](speedup_audit/deep_mine.md) | bit-identical | measured | draw the resamples without `Generator.choice` | done |
 | [DEEP-03](speedup_audit/deep_mine.md) | bit-identical | measured | sort each feature once at the root and hand the orders down | done |
@@ -530,6 +530,10 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | FERL-03 | defdb91 | As above; memberships that are positive but tiny stay in the support. | A further 1.71x to 1.79x. |
 | 2026-12-14 | FERL-09 | a8456a1 | As above; sampled scans are not kept and every scan draws. | Gini fits a further 1.61x to 1.93x. |
 | 2026-12-14 | FERL-04 | 4f6dc93 | As above; the draws against `Generator.choice` with the generator's state; the cut from counts against sorting the resample. | Learned splits 1.76x to 2.34x. Whole series (CPU time): fixed CCI 3.5x to 4.9x on the three problems and 2.7x to 7.6x on the larger cases, Gini 2.0x to 2.9x (1.2x with multiway splits), learned 1.7x to 2.3x (none with a fixed width). |
+| 2026-12-14 | MINE-08 (a), (b) | 1b9344a | `class_features_` and every feature score, the mined pools field by field, and whole fits (selected rules, weights, predictions, probabilities) on about 170 cases; by the coordinator 14 larger fits in both rule modes (479 to 8,000 rows, 2 to 8 classes, up to 338 columns). A test pins that discrete columns are recomputed (their last bit differs between the two labellings). | Default fits 1.50x to 1.68x on three two-class tasks (CPU time, efficiency cores); (a) alone nothing. |
+| 2026-12-14 | MINE-06 (a) | 5f948de | As above; the pool kept for the next class is not changed by the first. | Default fits a further 1.04x to 1.17x on two-class tasks; 1.83x to 2.00x with 16 features per class and 4 conditions. |
+| 2026-12-14 | MINE-06 (b) | fec67a3 | As above; `only_class` against filtering the full pool on 518 cases, and by the coordinator on the mining calls of five fits. | Mining stage 2.05x (MIC, 8 classes), 1.87x (anneal, 5), 1.06x to 1.18x (3 classes); under the noise on a whole fit. |
+| 2026-12-14 | MINE-06 (c) | not committed | Exact (snapshot `15-MINE-06c`). | 1.00x to 1.04x on six fits: dropped. |
 
 Notes on the log:
 
@@ -555,3 +559,10 @@ Notes on the log:
   probabilities. The default `'soft'` mode does not read the root. Its repair is scheduled with the next FERL items.
 - FERL-03: the coverage guard inside `_split_cci` can never fire on the fixed path, because candidates under the
   threshold are skipped before they are scored; the scoring on the support rows does not repeat it.
+- MINE-08 (b): the finding said a discrete column gives the same bits for both labellings of a two-class task. It
+  does not: scikit-learn sums the contingency terms in the order of the labels, and the last bit differs on
+  five-valued columns. Discrete columns are computed again (no random numbers are drawn for them); continuous
+  columns are reused, since the estimator computes the same radii and neighbour counts with the same noise draw.
+- The per-snapshot timings of a whole Mine+Search fit move by 10 to 30% between rounds on the shared efficiency
+  cores (a three-class task showed 1.33x for an item that only touches two-class tasks). MINE-06 (b) was judged
+  on its own stage, replaying the mining calls of real fits, not on whole fits.
