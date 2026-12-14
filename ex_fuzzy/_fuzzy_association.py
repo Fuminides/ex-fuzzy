@@ -34,6 +34,20 @@ from ._fitness import _macro_f1
 
 #: Float64 entries of firing kept per mining or scoring call.
 MEMORY_BUDGET = 32_000_000
+#: Fewer training samples than this, per rule mode: ``select_rules`` scores a population with the dense
+#: ``(individuals, samples, rules)`` product instead of mask by mask. The per-mask route pays a fixed number of
+#: NumPy calls per mask whatever ``n`` is, so below the crossover the dense product is faster. Measured as the
+#: whole ``select_rules`` call (same pool and seed, so the same masks) forced to each route, on random row
+#: subsamples of 40 to 600 rows of diabetes, credit-g, anneal and MIC (pools of 22 to 150 rules, 2 to 8 classes),
+#: efficiency cores under load, minimum of 3 interleaved repeats: additive crosses at 200 to 250 rows
+#: (sufficient 100 to 200, hence 125; anneal, whose samples collapse to few distinct rows, crosses earlier).
+#: Both routes give the same bits.
+DENSE_SCORING_SAMPLES = {'additive': 225, 'sufficient': 125}
+#: Share of the samples that must repeat another one for ``select_rules`` to score the distinct samples only.
+#: Measured on the pools of default fits (splice, credit-g, heloc, anneal, MIC, SDSS17 with 8,000 rows) with
+#: grouping forced on and off over 900 real masks: the one-off cost is under 10 ms (33 ms at 8,000 rows) and
+#: grouping was never slower beyond noise, down to 3% repeated samples; below the limit the gain cannot repay it.
+GROUPING_MIN_REPEATS = 0.1
 RULE_MODES = ("additive", "sufficient")
 
 
@@ -452,7 +466,7 @@ def _group_identical_rows(rows: np.ndarray, memory_budget: int):
         digest += (bits[start:start + block] * multipliers[start:start + block, None]).sum(0, dtype=np.uint64)
     _, first, inverse = np.unique(digest, return_index=True, return_inverse=True)
     inverse = inverse.reshape(-1)
-    if n - len(first) < 0.1 * n:
+    if n - len(first) < GROUPING_MIN_REPEATS * n:
         return None
     representative = first[inverse]
     for start in range(0, n_rules, block):
@@ -471,13 +485,15 @@ def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: n
     mask is scored from its selected rules only (see ``_additive_run_sum`` for the additive order), on the
     distinct association columns when enough repeat, with integer counts per (distinct column, class). Memory is
     a few ``(n_classes, n_samples)`` vectors, whatever the population size; ``memory_budget`` bounds the grouping
-    and the dense fallback, used when a value is not finite (``mask * nan`` is ``nan`` there, not zero) or the
-    array is not float64.
+    and the dense route. The dense route (``score.route == 'dense'``) is taken for fewer than
+    ``DENSE_SCORING_SAMPLES`` samples, and when a value is not finite (``mask * nan`` is ``nan`` there, not zero)
+    or the array is not float64; both routes give the same bits.
     """
     n_rules, n = association.shape
     actual = np.bincount(y_index, minlength=n_classes)
     run_ends = np.r_[run_starts[1:], n_rules]
-    if association.dtype != np.float64 or not np.isfinite(association).all():
+    small = n < DENSE_SCORING_SAMPLES['sufficient' if rule_mode == 'sufficient' else 'additive']
+    if small or association.dtype != np.float64 or not np.isfinite(association).all():
         chunk = int(max(1, memory_budget // max(1, n * n_rules)))
         members = [y_index == c for c in range(n_classes)]
 
@@ -492,6 +508,7 @@ def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: n
                 score[start:start + chunk] = _macro_f1(true_positive, predicted,
                                                        np.broadcast_to(actual, predicted.shape))
             return score
+        score_dense.route = 'dense'
         return score_dense
 
     grouping = _group_identical_rows(association, memory_budget)
@@ -535,6 +552,7 @@ def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: n
             predicted[i] = counts.sum(1)                     # integer counts: order-safe
             true_positive[i] = np.diagonal(counts)
         return _macro_f1(true_positive, predicted, np.broadcast_to(actual, predicted.shape))
+    score.route = 'per-mask'
     return score
 
 
