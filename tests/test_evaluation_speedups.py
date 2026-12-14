@@ -17,6 +17,7 @@ from sklearn.datasets import load_iris
 from ex_fuzzy import bootstrapping_test as bt
 from ex_fuzzy import conformal as cf
 from ex_fuzzy import eval_rules as evr
+from ex_fuzzy import eval_tools
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import pattern_stability as ps
@@ -1401,3 +1402,120 @@ class TestFilterUselessColumns:
         with pytest.raises(ValueError):
             vis_rules.filter_useless_columns(frame)
         assert list(frame.columns) == ['a', 'a']  # x and y were dropped in place before the first repeated label
+
+
+# ------------------------------------------------------------------------------------------------ evaluation report
+class _Counting:
+    """A classifier that counts the rows it is asked to predict and can fail on one split."""
+
+    def __init__(self, clf, fail_rows=None, classes_names=None):
+        self.clf, self.fail_rows, self.calls = clf, fail_rows, []
+        self.classes_names = clf.classes_names if classes_names is None else classes_names
+
+    def predict(self, X):
+        self.calls.append(len(X))
+        if len(X) == self.fail_rows:
+            raise RuntimeError('cannot predict these')
+        return self.clf.predict(X)
+
+    def print_rules(self, *args, **kwargs):
+        return self.clf.print_rules(*args, **kwargs)
+
+
+class _EachMetricPredicts(eval_tools.FuzzyEvaluator):
+    """The evaluator as it was for the report: every metric predicts (an own ``predict`` is why the report does not share)."""
+
+    def predict(self, X):
+        return super().predict(X)
+
+
+@pytest.fixture(scope='module')
+def split():
+    clf, X, y = _fit(fs.FUZZY_SETS.t1)
+    return clf, X[:60], y[:60], X[60:], y[60:]
+
+
+class TestReport:
+    """EVAL-23: the report predicts each split once, in the order it prints."""
+
+    @pytest.mark.parametrize('flags', [(True, True), (True, False), (False, True), (False, False)])
+    def test_the_printed_report_equals_the_one_that_predicts_for_every_metric(self, split, capsys, flags):
+        clf, X_train, y_train, X_test, y_test = split
+        accuracy, matthew = flags
+        shared, each = _Counting(clf), _Counting(clf)
+        eval_tools.FuzzyEvaluator(shared).eval_fuzzy_model(X_train, y_train, X_test, y_test, plot_partitions=False,
+                                                           print_rules=False, print_accuracy=accuracy, print_matthew=matthew)
+        shared_out = capsys.readouterr().out
+        _EachMetricPredicts(each).eval_fuzzy_model(X_train, y_train, X_test, y_test, plot_partitions=False,
+                                                   print_rules=False, print_accuracy=accuracy, print_matthew=matthew)
+        assert capsys.readouterr().out == shared_out
+        assert len(shared.calls) == (2 if accuracy or matthew else 0)
+        assert shared.calls == [60, len(X_test)][:len(shared.calls)]
+        assert len(each.calls) == 2 * (accuracy + matthew)  # it was two predictions per metric
+
+    def test_the_order_of_printing_and_failing_is_kept(self, split, capsys):
+        clf, X_train, y_train, X_test, y_test = split
+        for kwargs in ({}, {'print_accuracy': False}):
+            outputs = []
+            for evaluator in (eval_tools.FuzzyEvaluator, _EachMetricPredicts):
+                with pytest.raises(RuntimeError, match='cannot predict'):
+                    evaluator(_Counting(clf, fail_rows=len(X_test))).eval_fuzzy_model(
+                        X_train, y_train, X_test, y_test, plot_partitions=False, print_rules=False, **kwargs)
+                outputs.append(capsys.readouterr().out)
+            assert outputs[0] == outputs[1] and 'Train performance' in outputs[0] and 'Test performance' not in outputs[0]
+
+    def test_an_evaluator_with_its_own_predict_or_get_metric_is_asked_for_every_metric(self, split):
+        clf, X_train, y_train, X_test, y_test = split
+        asked = []
+
+        class Own(eval_tools.FuzzyEvaluator):
+            def get_metric(self, metric, X_true, y_true, **kwargs):
+                asked.append(metric)
+                return super().get_metric(metric, X_true, y_true, **kwargs)
+
+        Own(clf).eval_fuzzy_model(X_train, y_train, X_test, y_test, plot_partitions=False, print_rules=False)
+        assert asked == ['accuracy_score'] * 2 + ['matthews_corrcoef'] * 2
+        evaluator = eval_tools.FuzzyEvaluator(clf)
+        seen = []
+        evaluator.predict = lambda X: seen.append(len(X)) or clf.predict(X)  # an own predict on the instance
+        evaluator.eval_fuzzy_model(X_train, y_train, X_test, y_test, plot_partitions=False, print_rules=False)
+        assert len(seen) == 4
+
+    def test_get_metric_still_predicts_each_time_it_is_called(self, split):
+        clf, X_train, y_train, _, _ = split
+        counting = _Counting(clf)
+        evaluator = eval_tools.FuzzyEvaluator(counting)
+        values = [evaluator.get_metric('accuracy_score', X_train, y_train) for _ in range(3)]
+        assert len(counting.calls) == 3 and len(set(values)) == 1
+        with pytest.raises(ValueError, match='not found'):
+            evaluator.get_metric('nonsense', X_train, y_train)
+
+    @pytest.mark.parametrize('names', [['low', 'mid', 'high'], np.array(['low', 'mid', 'high']), ('low', 'mid', 'high'),
+                                       list(np.array(['low', 'mid', 'high'])), ['low', 'mid', 'high', 'mid'], ['low', 5, 'high', 'mid']])
+    def test_text_labels_are_indexed_as_list_index_does(self, names):
+        labels = np.array(['high', 'low', 'mid', 'low', 'mid', 'high'])
+        expected = np.array([list(names).index(str(y)) for y in labels])
+        got = eval_tools._label_indexes(names, labels)
+        assert np.array_equal(got, expected) and got.dtype == expected.dtype
+        assert eval_tools._label_indexes(names, labels[:0]).dtype == np.array([]).dtype
+
+    def test_a_missing_label_is_the_error_of_list_index(self):
+        for names in (['low', 'mid'], np.array(['low', 'mid']), [1, 2]):
+            with pytest.raises(ValueError) as fast:
+                eval_tools._label_indexes(names, np.array(['low', 'zzz']))
+            with pytest.raises(ValueError) as slow:
+                [list(names).index(str(y)) for y in np.array(['low', 'zzz'])]
+            assert str(fast.value) == str(slow.value)
+
+    def test_names_that_can_be_used_up_are_listed_for_every_label(self):
+        names = iter(['low', 'mid'])
+        with pytest.raises(ValueError):  # the iterator is empty for the second label, as it always was
+            eval_tools._label_indexes(names, np.array(['low', 'mid']))
+
+    def test_text_labels_against_class_indexes(self, split):
+        clf, X_train, y_train, X_test, y_test = split
+        names = ['low', 'mid', 'high']
+        counting = _Counting(clf, classes_names=names)
+        text = np.array(names)[y_test]
+        evaluator = eval_tools.FuzzyEvaluator(counting)
+        assert evaluator.get_metric('accuracy_score', X_test, text) == evaluator.get_metric('accuracy_score', X_test, y_test)
