@@ -26,6 +26,8 @@ Example:
     >>> conf_clf.fit(X_train, y_train, X_cal, y_cal, n_gen=50)
 """
 
+import contextlib
+
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin
 from typing import Union, Optional, List, Dict
@@ -237,19 +239,27 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
 
         # Compute nonconformity scores for calibration samples, by class index
         y_index = self._encode_labels(y_cal)
-        scores = self._compute_nonconformity_scores(X_cal, y_index)
+        # The class scores and the rule scores are both read from the association degrees of X_cal: the rule base
+        # fires on it once for the two.
+        with self._firing_scope():
+            scores = self._compute_nonconformity_scores(X_cal, y_index)
 
-        # Store scores grouped by true class
-        self._calibration_scores = {}
-        for class_idx in np.unique(y_index):
-            mask = y_index == class_idx
-            self._calibration_scores[int(class_idx)] = scores[mask]
+            # Store scores grouped by true class
+            self._calibration_scores = {}
+            for class_idx in np.unique(y_index):
+                mask = y_index == class_idx
+                self._calibration_scores[int(class_idx)] = scores[mask]
 
-        # Compute rule-wise calibration if applicable
-        self._calibrate_rules(X_cal, y_index)
+            # Compute rule-wise calibration if applicable
+            self._calibrate_rules(X_cal, y_index)
 
         self._calibrated = True
         return self
+
+    def _firing_scope(self):
+        """The wrapped rule base's firing cache scope: calls on the same data inside it fire the rules once."""
+        scope = getattr(getattr(self.clf, 'rule_base', None), '_firing_cache_scope', None)
+        return scope() if scope is not None else contextlib.nullcontext()
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         """
@@ -456,10 +466,13 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
         n_rules = len(consequents)
 
         self._rule_calibration = {}
+        class_masks = {}  # one mask per class, not one per rule
         for rule_idx in range(n_rules):
             rule_class = consequents[rule_idx]
             # Get scores for samples where this rule's class is correct
-            correct_mask = y_cal == rule_class
+            if rule_class not in class_masks:
+                class_masks[rule_class] = y_cal == rule_class
+            correct_mask = class_masks[rule_class]
             if np.sum(correct_mask) > 0:
                 self._rule_calibration[rule_idx] = rule_scores[correct_mask, rule_idx]
 
