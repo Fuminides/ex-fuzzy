@@ -1723,13 +1723,16 @@ class FitRuleBase(Problem):
         return self._normalization_domain_cache
 
 
-    def _decode_membership_functions(self, x: np.array, fuzzy_type: fs.FUZZY_SETS) -> list[fs.fuzzyVariable]:
+    def _decode_membership_functions(self, x: np.array, fuzzy_type: fs.FUZZY_SETS,
+                                     used: Optional[np.ndarray] = None) -> list[fs.fuzzyVariable]:
         """
         Decode membership function parameters from gene encoding.
 
         Args:
             x: gene array containing encoded membership function parameters
             fuzzy_type: type of fuzzy set (t1 or t2)
+            used: optional boolean mask of the features whose partitions are needed; the others are None in the
+                result. A variable is decoded from its own genes alone, so the ones built are unchanged.
 
         Returns:
             list of fuzzyVariable objects with decoded membership functions
@@ -1748,6 +1751,11 @@ class FitRuleBase(Problem):
             # variable onto the wrong genes, up to the consequents or past the chromosome's end.
             variable_start = aux_pointer
             variable_genes = _partition_genes(self.n_lv_possible[fuzzy_variable], fuzzy_type)
+            if used is not None and not used[fuzzy_variable]:
+                # No rule reads it: its genes are skipped, by the width the chromosome reserves for them.
+                aux_pointer = variable_start + variable_genes
+                antecedents.append(None)
+                continue
             if self.categorical_boolean_mask is not None and self.categorical_boolean_mask[fuzzy_variable]:
                 # A categorical variable keeps its crisp partition, so its genes are skipped.
                 aux_pointer = variable_start + variable_genes
@@ -1999,7 +2007,7 @@ class FitRuleBase(Problem):
         """
         if self.lvs is None:
             min_domain, max_domain, range_domain = self._normalization_domain()
-            antecedents_raw = self._decode_membership_functions(x, fuzzy_type)
+            antecedents_raw = self._decode_membership_functions(x, fuzzy_type, used)
             
             # Normalize the membership functions to the data domain
             antecedents = []
