@@ -27,7 +27,7 @@ import numbers
 import copy
 import warnings
 from contextlib import contextmanager
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from . import fuzzy_sets as fs
@@ -436,6 +436,45 @@ def _gather_firing_from_conditions(rows: _ConditionRows, truth, n_samples: int, 
             result[start:stop, first:last] = np.prod(np.take(block, indexes[first:last], axis=1), axis=2)
     result[:, ~valid.any(axis=1)] = 0.
     return result
+
+
+def _rule_major_firing(rows: _ConditionRows, term_row: Callable, n_samples: int) -> np.ndarray:
+    """
+    Type-1 firing strengths of rules given as :class:`_ConditionRows`, as a C-contiguous ``(n_rules, n_samples)``
+    table: row ``r`` is rule ``r``'s firing over the samples.
+
+    The values are those of :func:`_gather_firing_from_conditions` (which returns the transpose): a rule's row is
+    its first condition's membership row multiplied, left to right in the order of ``rows``, by the rows of its other
+    conditions. That is the product the gather computes with ones as padding, and a factor of exactly 1.0 changes no
+    bit. A rule without conditions fires 0.
+
+    Args:
+        rows: the decoded rules; every condition code must be a valid term of its feature.
+        term_row: ``term_row(feature, code)`` returns the ``(n_samples,)`` membership row of that condition. It is
+            called once per distinct condition of the call and its result is only read.
+        n_samples: the length of every membership row.
+    """
+    features, codes = rows.features.tolist(), rows.codes.tolist()
+    table = np.empty((len(features), n_samples))
+    terms = {}
+    for index, (rule_features, rule_codes) in enumerate(zip(features, codes)):
+        row = table[index]
+        first = True
+        for feature, code in zip(rule_features, rule_codes):
+            if feature < 0:
+                break
+            key = (feature, code)
+            values = terms.get(key)
+            if values is None:
+                values = terms[key] = term_row(feature, code)
+            if first:
+                np.copyto(row, values)
+                first = False
+            else:
+                np.multiply(row, values, out=row)
+        if first:
+            row[:] = 0.
+    return table
 
 
 def rule_length(rule) -> int:
