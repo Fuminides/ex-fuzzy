@@ -112,6 +112,11 @@ class evalRuleBase():
         antecedent_memberships = self.mrule_base.compute_firing_strengths(
             data_X, precomputed_truth=precomputed_truth)
 
+        return self._support_from_firing(antecedent_memberships, data_y)
+
+
+    def _support_from_firing(self, antecedent_memberships: np.array, data_y: np.array) -> np.array:
+        """The pattern support of every rule, given the firing strengths of the samples and their labels."""
         patterns = self._get_all_rules()
 
         if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
@@ -210,7 +215,11 @@ class evalRuleBase():
         antecedent_memberships = self.mrule_base.compute_firing_strengths(
             data_X, precomputed_truth=precomputed_truth)
 
+        return self._confidence_from_firing(antecedent_memberships, data_y)
 
+
+    def _confidence_from_firing(self, antecedent_memberships: np.array, data_y: np.array) -> np.array:
+        """The pattern confidence of every rule, given the firing strengths of the samples and their labels."""
         patterns = self._get_all_rules()
 
         if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
@@ -575,13 +584,21 @@ class evalRuleBase():
         """
         Bootstraps the support of the rules in the classifier.
         """
-        samples = bt.generate_bootstrap_samples(X, y, n_samples)
         supports = np.zeros((n_samples, len(self.mrule_base.get_rules())))
-    
 
-        for i, sample in enumerate(samples):
-            supports[i] = self.compute_pattern_support(sample[0], sample[1])
-    
+        if self.precomputed_truth is not None:
+            # The firing then comes from the stored memberships whatever rows are resampled: keep the draw-by-draw path.
+            samples = bt.generate_bootstrap_samples(X, y, n_samples)
+            for i, sample in enumerate(samples):
+                supports[i] = self.compute_pattern_support(sample[0], sample[1])
+            return supports
+
+        # A sample's firing does not depend on the other samples, so a resample's firing is the rows of the firing of
+        # X: the rows are the same numbers, and the per-rule reductions run on them as before.
+        firing = self.mrule_base.compute_firing_strengths(X)
+        for i, idx in enumerate(bt.bootstrap_indices(X.shape[0], n_samples)):
+            supports[i] = self._support_from_firing(firing[idx], y[idx])
+
         return supports
 
 
@@ -589,12 +606,20 @@ class evalRuleBase():
         """
         Bootstraps the confidence of the rules in the classifier.
         """
-        samples = bt.generate_bootstrap_samples(X, np.array(y), n_samples)
+        y = np.array(y)
         confidences = np.zeros((n_samples, len(self.mrule_base.get_rules())))
 
-        for i, sample in enumerate(samples):
-            confidences[i] = self.compute_pattern_confidence(sample[0], sample[1])
-    
+        if self.precomputed_truth is not None:
+            # See bootstrap_support_rules.
+            samples = bt.generate_bootstrap_samples(X, y, n_samples)
+            for i, sample in enumerate(samples):
+                confidences[i] = self.compute_pattern_confidence(sample[0], sample[1])
+            return confidences
+
+        firing = self.mrule_base.compute_firing_strengths(X)
+        for i, idx in enumerate(bt.bootstrap_indices(X.shape[0], n_samples)):
+            confidences[i] = self._confidence_from_firing(firing[idx], y[idx])
+
         return confidences
 
 
