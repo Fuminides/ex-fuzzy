@@ -615,11 +615,11 @@ class TestStabilitySummary:
         return _hand_rule_base(fs.FUZZY_SETS.t1, request.param[1])
 
     @pytest.mark.parametrize('fuzzy_type', [fs.FUZZY_SETS.t2, fs.FUZZY_SETS.gt2])
-    def test_other_fuzzy_types_fail_as_before(self, fuzzy_type):
+    def test_other_fuzzy_types_are_shared_by_their_copies(self, fuzzy_type):
+        # Interval and general Type-2 sets have no membership_parameters: the check describes them by what makes
+        # them (it raised AttributeError before), so a fit and its copy share their variables.
         master, _, _ = _hand_rule_base(fuzzy_type)
-        fits = [master, copy.deepcopy(master)]
-        assert _raised(ps.check_shared_variables, fits) == _raised(_slow_check_shared_variables, fits)
-        assert _raised(ps.check_shared_variables, fits)[0] == 'error'
+        ps.check_shared_variables([master, copy.deepcopy(master)])
 
     @pytest.mark.parametrize('variant', STABILITY_VARIANTS)
     def test_the_variables_check_decides_and_fails_as_before(self, shared_t1, variant):
