@@ -110,7 +110,11 @@ cuts remain wider. Learned splits are chosen by CCI, the Complete
 Classification Index, which scores a split by the relative gain in the tree's
 training macro F1 (so a split that isolates a rare class counts even when the
 accuracy does not change); combining learned splits with
-``target_metric="purity"`` raises ``ValueError``.
+``target_metric="purity"`` raises ``ValueError``, and so does
+``multiway_splits=True``, because a learned split already adds both ramps of
+its cut. Learned splits are always scored on the soft vote, so the tree does
+not depend on ``prediction_mode``, which only decides how the finished tree is
+read.
 
 The configuration below is the *medium* operating point of the FERL paper: a
 larger rule budget with learned splits, still grown greedily under that budget.

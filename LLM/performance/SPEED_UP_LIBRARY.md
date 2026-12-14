@@ -192,9 +192,9 @@ These are not speed-ups. They are recorded here because the audit found them, an
 | REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. **Fixed in 0fde300** (2026-12-14): end points by sorted switch points, equal to a brute force over the corners on 3,960 random rule sets; `compute_centroid_t2_l` / `_r` had the same loop (80 of 3,000 random sets hung) and use the same computation. |
 | HARN-03 | A benchmark unit that ends its process without a result stops its worker, or is rerun without end when the exit code is 1; two workers can take over the same dead claim. | Code reading only; no occurrence in the pilot or the grids. |
 | FERL node list | The cached list of nodes that prediction reads is not dropped when the root gets its prediction at the end of a fit, nor when a tree is pruned or restored. | Measured: after a fit that stops without a further split, `'winner'` predicts -1 where only the root covers a sample and `'hard_gate'` gives uniform probabilities (15 of 30 fits differ in those two modes); pruned fits choose another alpha or predict differently in `'soft_gate'` (4 of 9), `'hard_gate'` (6 of 9) and `'winner'` (5 of 9). `'soft'`: 0 of 30 fits and 0 of 10 pruned fits. **Fixed in fa66e8f** (2026-12-14): equal to the old class patched to drop the list, in every mode. |
-| FERL S1 | `fit_with_pruning` does not return the tree of the alpha it reports: the backup is pruned in place, the restored dictionary holds other node objects than the tree, and `tree_rules` never decreases. | Measured (old and new code alike): alpha 0.0 reported, `tree_rules` 40, 22 leaves in the tree (splice, Gini, 40 rules). Not used by the benchmark. Open: assigned 2026-12-14. |
-| FERL learned options | `split_mode='learned'` with `prediction_mode` `'soft_gate'`, `'hard_gate'` or `'winner'` raises a `TypeError` inside the scan; with `multiway_splits=True` an `IndexError`. | Measured on four datasets, old and new code alike. Open: assigned 2026-12-14. |
-| FERL S2 | After a fit, `predict_all_leaves` reuses the membership table of the first `X` it saw for any later `X` of the same shape. | Code reading (the table is keyed on `X.shape`). Open: assigned 2026-12-14. |
+| FERL S1 | `fit_with_pruning` does not return the tree of the alpha it reports: the backup is pruned in place, the restored dictionary holds other node objects than the tree, and `tree_rules` never decreases. | Measured (old and new code alike): `tree_rules` 40 reported for a tree of 22 leaves (splice, Gini, 40 rules). Not used by the benchmark. **Fixed in 7ea29ae** (2026-12-14): equal, on 12 models in the four modes, to a reference that prunes a deep copy of the whole model for every alpha. |
+| FERL learned options | `split_mode='learned'` with `prediction_mode` `'soft_gate'`, `'hard_gate'` or `'winner'` raises a `TypeError` inside the scan; with `multiway_splits=True` an `IndexError`. | Measured on four datasets, old and new code alike; also with `consistent_cci=False`. **Fixed in 66042c5** (2026-12-14): the learned scan takes the soft-vote baseline in every mode (a choice of method, see the decisions below); `multiway_splits=True` and fewer than two bootstrap replicates raise a `ValueError`. |
+| FERL S2 | After a fit, `predict_all_leaves` reuses the membership table of the first `X` it saw for any later `X` of the same shape. | Reproduced on HEAD: a second array of the same shape gets the memberships of the first, and a fit after such a call can train on another table. **Fixed in 91f3c1f** (2026-12-14): the table is kept only during a fit, for the training array itself. |
 
 ## Decisions that are the maintainer's
 
@@ -235,6 +235,20 @@ defect changes results; they are handled as defects (section above), not as open
 | [HARN-08](speedup_audit/harness_build.md) | method change | the first configuration is charged for one-off imports and warm-up |
 | [HARN-11](speedup_audit/harness_build.md) | method change | the time a unit spends past T is the protocol's, and it is where the grid's extra wall time is |
 | [BUILD-02](speedup_audit/harness_build.md) | rounding-only | NumPy and SciPy run on Accelerate here, so BLAS products round by machine and escape the thread limit |
+
+### Choices made while repairing defects
+
+These were decided in the repair and are the maintainer's to confirm or reverse.
+
+- FERL learned splits (66042c5): with `prediction_mode` other than `'soft'`, or `consistent_cci=False`, the fit
+  used to crash. The repair scores learned splits on the soft vote in every mode, so a learned tree does not depend
+  on the prediction mode. The alternative was to refuse the combination with a `ValueError`.
+- FERL learned splits (66042c5): `learned_width='bootstrap'` with `learned_n_boot` below 2 now raises a
+  `ValueError`; it used to return the root alone.
+- Not changed: `fit_with_pruning` calls `cost_complexity_pruning(alpha)` for each measure of the pruning sequence,
+  and a link is cut only when its measure is strictly below alpha. So the root alone is never tried, and the full
+  tree is tried twice when no link has a negative measure. Trying `alpha = inf` as a last candidate would add the
+  root alone; it would change which tree is returned only where the root alone scores strictly best.
 
 ## Coverage
 
@@ -547,6 +561,9 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | IMP-02 | 1ec3d2e | As above; the firing matrix, predictions and winners of imported trees and ensembles against the rules evaluated as rules. | Whole series: report 2.2x to 12.1x for trees of 30 to 400 leaves, 1.8x to 5.0x for ensembles, 1.1x to 3.1x for the other models; evidence 1.6x to 4.6x, 1.2x to 1.9x and 1.03x to 1.4x (CPU time, efficiency cores, one run each). |
 | 2026-12-14 | (hardening of PROT-01) | 6575df9 | The 30 models again; a column-major firing, one cut out of a larger array and a list give the report of the model's own matrix. | No measurable cost (scoring in four blocks, interleaved). |
 | 2026-12-14 | (FERL node list, a defect) | fa66e8f | 30 fits (16 fixed/CCI, 5 learned, 9 Gini; both backends, sampled, multiway, coverage, up to 60,000 rows): tree, every attribute and the predictions in the four modes against the old model with its node list rebuilt; pruned fits in the four modes against the old class patched to drop the list (37 identical, 3 raise the same error). | Not a speed item: 0.92x to 1.02x. |
+| 2026-12-14 | (FERL S1, a defect) | 7ea29ae | `fit_with_pruning` against a reference from the old class: a deep copy of the whole model pruned and scored for every alpha (12 models x 4 modes, 48 equal in alpha, score, tree and predictions; 18 keep fewer leaves than the full tree); pruning called directly after predictions (24 of 24); 30 plain fits against HEAD. | Not a speed item: plain fits 0.99x to 1.08x; one deep copy of the tree per alpha tried. |
+| 2026-12-14 | (FERL learned options, a defect) | 66042c5 | 42 learned fits (7 configurations x 4 modes and 2 with `consistent_cci=False`) equal to the old soft fit; refused options and their neighbours; 30 plain fits against HEAD. | Not a speed item. |
+| 2026-12-14 | (FERL S2, a defect) | 91f3c1f, tests 1983fc9 | Leaf memberships against the old class used fresh for each call (10 models: quantile, MDLP and given partitions, learned ramps); a fit after lookups; whole-data tables built per fit counted for seven forms of X (one, before and after); 30 plain fits against HEAD; full suite 2617 passed. | Not a speed item. |
 | 2026-12-14 | FERL-07 | bd9d032 | The 30 fits, per snapshot; the implementer's 313 cases. | Fixed/CCI 1.10x to 1.30x on five fits, 1.13x on a default fit; learned 1.04x to 1.05x; Gini 0.92x to 1.06x (three rounds, minimum, efficiency cores). |
 | 2026-12-14 | FERL-27 | 4f50087 | As above. | Gini 1.42x to 3.31x on three fits; the rest unchanged. |
 | 2026-12-14 | FERL-11 | c121498 | As above. | On its own stage (preparing a scan) 4.9x to 9.0x; whole fits of 16 to 30 rules 1.03x (128 features) to 1.34x (8 to 23 features), interleaved. Second wave together: fixed/CCI 1.10x to 1.37x, Gini 1.40x to 3.51x, learned 1.05x to 1.09x. All three rounds against the original: fixed/CCI 2.0x to 9.1x (16 fits), Gini 1.3x to 7.3x (9), learned 1.3x to 2.4x (5), one run each. |
@@ -595,6 +612,11 @@ Notes on the log:
   that is what was measured; pruned fits were also affected in `'soft_gate'`, whose gate asks the tree for a node's
   children while the stale list still names the pruned ones. The oracle for pruned fits is the old class with
   `_build_tree`, `_prune_subtree` and `_restore_tree` patched to drop the list.
+- FERL defects (7ea29ae, 66042c5, 91f3c1f): the new tests fail on HEAD's `ferl.py` (86 of 185) on the defects
+  themselves. 13 of 15 mutations of the fixes failed a test; the other two (the table served for another array of
+  the training shape during a fit; a fit starting from a table the model carries) are reached by no public call
+  and got a direct test each (1983fc9). `predict_all_leaves` now computes the path memberships from the fuzzy sets
+  instead of reading the table: equal to the old class on quantile, MDLP and given partitions and learned ramps.
 - FERL-07 alone made one Gini fit slower (0.92x on 20,000 x 20); FERL-27, which rewrites that scan, follows it.
 - FERL-11 shows nothing on whole fits of wide data (1.00x to 1.03x): the scan of the candidates dominates there. It
   was kept on its stage timing and on narrow data.

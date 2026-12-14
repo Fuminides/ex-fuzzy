@@ -146,6 +146,25 @@ Fixed
   could choose another alpha. The list is now dropped wherever the tree changes, and when a model is
   unpickled. The default ``'soft'`` mode is unchanged to the bit (fits, pruned fits and predictions), and so
   are unpruned fits read in ``'soft_gate'``.
+- **``FERL.fit_with_pruning``**: the model it left was not the full tree pruned at the alpha it returned, and
+  ``tree_rules`` did not equal its number of leaves. The backup of the full tree was pruned in place by every
+  alpha tried, so the last step started from what the alphas before had left, and the tree's dictionary held
+  other node objects than the tree. The model returned is now the full tree pruned at the returned alpha, its
+  validation score is the returned one and ``tree_rules`` counts its leaves; this changes the result wherever
+  the best alpha was not the last one tried. Plain fits are unchanged to the bit.
+- **FERL learned splits in the other prediction modes**: ``split_mode='learned'`` raised a ``TypeError`` during
+  the fit when ``prediction_mode`` was ``'soft_gate'``, ``'hard_gate'`` or ``'winner'``, or when
+  ``consistent_cci=False``. Learned splits are now chosen on the soft vote in every mode (the gain in the
+  training macro F1 of the additive soft vote), and the prediction mode only decides how the finished tree is
+  read: a learned tree fitted in any mode is the tree fitted with ``prediction_mode='soft'``. With
+  ``multiway_splits=True`` (formerly an ``IndexError``), and with ``learned_width='bootstrap'`` and
+  ``learned_n_boot`` below 2 (formerly the root alone, without a word), learned splits now raise a
+  ``ValueError``. ``predict_all_leaves_matrix`` returns the predictions of the leaves in the type of the
+  labels; it failed on string labels and cut labels such as 0.5 down to 0.
+- **FERL leaf memberships of other data**: ``predict_all_leaves`` and ``predict_all_leaves_matrix`` reused the
+  membership table of the first array they saw for any later array of the same shape, and for an array changed
+  in place; a fit after such a call could train on the table of other data. The table is now kept only during
+  a fit, for the array the fit trains on.
 - **``mixture_search`` with optimised partitions**: the memo of the mixture objective was keyed on the rules
   alone, so a candidate with the same rules over other fuzzy sets received another candidate's score (64 of
   124 memo hits in a short fit, by up to 0.013 in macro F1). The key now holds the fuzzy sets the rules read.
