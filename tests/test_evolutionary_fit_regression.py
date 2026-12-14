@@ -1,6 +1,7 @@
 """Tests for the vectorized Type-1 fuzzy regression optimizer."""
 
 import builtins
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
@@ -1203,3 +1204,131 @@ class TestSufficientModeWithoutTheWinnerMatrix:
         firing = np.asfortranarray(np.array([[0.2, 0.1], [0.0, 0.9], [0.0, 0.0]]))
         prediction = problem._sufficient_prediction(firing, np.array([2.0, 5.0]), np.array([True, True]))
         np.testing.assert_array_equal(prediction, [problem.y_mean, 5.0, problem.y_mean])
+
+
+class TestGenotypeMemo:
+    """Chromosomes scored before, in earlier generations or earlier in the same population, are not scored again."""
+
+    @staticmethod
+    def _small_problem(**kwargs):
+        rng = np.random.default_rng(12)
+        X = rng.uniform(size=(60, 3))
+        y = X[:, 0] - X[:, 2] + 0.1 * rng.normal(size=60)
+        return evr.FitRuleBaseRegression(X, y, 3, 1, _partitions(X), **kwargs)
+
+    def test_repeats_are_answered_from_memory_with_the_same_bytes(self, monkeypatch):
+        problem = self._small_problem()
+        rng = np.random.default_rng(0)
+        distinct = rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(6, problem.n_var))
+        population = distinct[[0, 1, 0, 2, 2, 3, 0, 4, 5, 1]]
+        expected = {}
+        problem._evaluate(population, expected)
+
+        calls = []
+        original = evr.FitRuleBaseRegression._fitness
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_fitness",
+                            lambda self, prediction: calls.append(1) or original(self, prediction))
+        with problem._memo_scope(len(population)):
+            first, second = {}, {}
+            problem._evaluate(population, first)
+            assert len(calls) == 6                                 # one per distinct chromosome
+            problem._evaluate(population[::-1], second)
+            assert len(calls) == 6                                 # all remembered
+        assert first["F"].tobytes() == expected["F"].tobytes()
+        assert second["F"].tobytes() == expected["F"][::-1].tobytes()
+
+    def test_rounding_makes_equal_keys(self):
+        problem = self._small_problem()
+        gene = np.array([0, 1, 2, 0, 0, 1, 10, 20, 30], dtype=float)
+        nudged = gene + np.array([0.2, -0.3, 0.1, 0.0, 0.4, -0.4, 0.3, -0.2, 0.1])
+        with problem._memo_scope(2):
+            out = {}
+            problem._evaluate(np.array([gene, nudged]), out)
+            assert len(problem._memo.entries) == 1
+            assert out["F"][0, 0] == out["F"][1, 0]
+
+    def test_memory_is_bounded_and_least_recently_used(self):
+        memo = evr._GenotypeMemo(2)
+        memo.put(b"a", 1.0)
+        memo.put(b"b", 2.0)
+        assert memo.get(b"a") == 1.0
+        memo.put(b"c", 3.0)
+        assert memo.get(b"b") is None and memo.get(b"a") == 1.0 and memo.get(b"c") == 3.0
+        assert memo.get(b"missing") is None
+        memo.put(b"zero", 0.0)
+        assert memo.get(b"zero") == 0.0                            # a stored 0.0 is a hit, not a miss
+
+    @pytest.mark.parametrize("consequent_type, rule_mode", [("crisp", "additive"), ("fuzzy", "sufficient")])
+    def test_a_fit_gives_the_same_model_and_scores_less_with_the_memory(self, monkeypatch, consequent_type, rule_mode):
+        rng = np.random.default_rng(3)
+        X = rng.uniform(size=(80, 2))
+        y = X[:, 0] ** 2 + X[:, 1]
+        scored, recorded = [], []
+        original_fitness = evr.FitRuleBaseRegression._fitness
+        original_evaluate = evr.FitRuleBaseRegression._evaluate
+
+        def counting(self, prediction):
+            scored.append(1)
+            return original_fitness(self, prediction)
+
+        def recording(self, population, out, *args, **kwargs):
+            original_evaluate(self, population, out, *args, **kwargs)
+            recorded.append(np.array(out["F"]))
+
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_fitness", counting)
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_evaluate", recording)
+
+        def fit():
+            scored.clear()
+            recorded.clear()
+            model = evr.BaseFuzzyRulesRegressor(nRules=2, nAnts=1, consequent_type=consequent_type,
+                                                rule_mode=rule_mode, tolerance=0.05)
+            model.fit(X, y, n_gen=25, pop_size=16, random_state=1)
+            return model, len(scored), [f.tobytes() for f in recorded], sum(len(f) for f in recorded)
+
+        remembered = fit()
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_memo_scope", contextmanager(lambda self, size: iter([self])))
+        plain = fit()
+        assert remembered[0].best_chromosome_.tobytes() == plain[0].best_chromosome_.tobytes()
+        assert remembered[0].performance_ == plain[0].performance_
+        assert remembered[2] == plain[2]                            # every population's objective values
+        assert plain[1] == plain[3] == remembered[3] and remembered[1] < plain[1]
+
+    def test_memory_is_gone_after_a_fit_and_after_an_error(self, monkeypatch):
+        seen = []
+        original = evr.FitRuleBaseRegression._memo_scope
+
+        def watching(self, population_size):
+            seen.append(self)
+            return original(self, population_size)
+
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_memo_scope", watching)
+        X = np.random.default_rng(5).uniform(size=(40, 3))
+        y = X[:, 0]
+        model = evr.BaseFuzzyRulesRegressor(nRules=3, nAnts=2).fit(X, y, n_gen=3, pop_size=6, random_state=0)
+        assert seen[0]._memo is None
+        assert not any(isinstance(value, evr._GenotypeMemo) for value in vars(model).values())
+
+        calls = []
+        original_decode = evr.FitRuleBaseRegression._decode
+
+        def failing(self, rounded):
+            calls.append(1)
+            if len(calls) == 3:
+                raise RuntimeError("scoring failed")
+            return original_decode(self, rounded)
+
+        monkeypatch.setattr(evr.FitRuleBaseRegression, "_decode", failing)
+        with pytest.raises(RuntimeError, match="scoring failed"):
+            evr.BaseFuzzyRulesRegressor(nRules=3, nAnts=2).fit(X, y, n_gen=5, pop_size=6, random_state=0)
+        assert seen[1]._memo is None
+
+    def test_the_torch_objective_does_not_use_it(self):
+        torch = pytest.importorskip("torch")
+        problem = self._small_problem()
+        population = np.random.default_rng(7).integers(
+            problem.xl.astype(int), problem.xu.astype(int) + 1, size=(5, problem.n_var)
+        )
+        with problem._memo_scope(5):
+            problem._evaluate_torch_population(torch.as_tensor(population), device="cpu")
+            assert len(problem._memo.entries) == 0
