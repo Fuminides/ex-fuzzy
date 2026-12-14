@@ -295,6 +295,50 @@ def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, n
     return _complete_classification_index(y, pre_yhat, new_yhat, classes)
 
 
+def _distinct_value_cells(x, order, class_codes, n_classes):
+    """
+    The distinct values of ``x`` in ascending order and, for each row, its (value, class) cell
+    ``rank of its value * n_classes + class``. ``order`` is the stable sort order of ``x``. Done once per
+    (node, feature): every bootstrap replicate then counts cells instead of sorting.
+    """
+    xs = x[order]
+    first = np.empty(len(x), dtype=bool)
+    first[0] = True
+    first[1:] = xs[1:] != xs[:-1]
+    rank = np.empty(len(x), dtype=np.intp)
+    rank[order] = np.cumsum(first) - 1
+    return xs[first], rank * n_classes + class_codes
+
+
+def _bootstrap_cut(values, cell, idx, n_classes, n):
+    """
+    ``_learned_best_cut(x[idx], y_oh[idx], np.ones(n), 1.0, float(n))[1]`` for the resample ``idx`` of ``n`` rows,
+    from the counts of its (value, class) cells (:func:`_distinct_value_cells`). A resample has unit weights, so
+    every cumulative class count is an integer: exact in any order. The candidate cuts are the same boundaries
+    between present values in ascending order, and the gain formula sees the same floats, so the first maximum
+    and the midpoint are the same.
+    """
+    counts = np.bincount(cell[idx], minlength=len(values) * n_classes).reshape(len(values), n_classes)
+    present = np.flatnonzero(counts.any(axis=1))
+    if present.size < 2:
+        return None
+    present_counts = counts[present]
+    cum = np.cumsum(present_counts.astype(float), axis=0)
+    tot = cum[-1]
+    l = cum[:-1]
+    Wl = np.cumsum(present_counts.sum(axis=1).astype(float))[:-1]
+    W = float(n)
+    Wr = W - Wl
+    r = tot[None, :] - l
+    gini_l = 1.0 - ((l / Wl[:, None]) ** 2).sum(1)
+    gini_r = 1.0 - ((r / Wr[:, None]) ** 2).sum(1)
+    gain = 1.0 - (Wl / W * gini_l + Wr / W * gini_r)
+    k = int(np.argmax(gain))
+    if gain[k] <= 0.0:
+        return None
+    return 0.5 * (values[present[k]] + values[present[k + 1]])
+
+
 class _CandidateStatics:
     """
     What a (node, feature, fuzzy set) candidate of the fixed CCI scan has that does not depend on the tree's votes:
@@ -340,16 +384,18 @@ class LearnedRampSet:
         return self.membership(x)
 
 
-def _learned_best_cut(x, y_oh, w, parent, W):
+def _learned_best_cut(x, y_oh, w, parent, W, order=None):
     """
     Weighted-Gini optimal crisp threshold on one feature (the location a
     LearnedRampSet is centered on). ``y_oh`` is the (n, C) one-hot label matrix,
     ``w`` the per-sample node membership weights. Returns (gain, threshold).
+    ``order`` is the stable sort order of ``x`` when the caller has it already.
 
     Vectorized: all candidate split gains are evaluated at once from the class
     cumulative sums (no per-cut-point Python loop), then the best is taken.
     """
-    order = np.argsort(x, kind="mergesort")
+    if order is None:
+        order = np.argsort(x, kind="mergesort")
     xs = x[order]
     cum = np.cumsum(y_oh[order] * w[order, None], axis=0)      # (n, C)
     Wl_arr = np.cumsum(w[order])                              # (n,)
@@ -1309,19 +1355,27 @@ class FERL(BaseEstimator, ClassifierMixin):
             pwm = wm / Wm
             p = (ym * wm[:, None]).sum(0) / Wm
             parent = 1.0 - (p ** 2).sum()
+            # Generator.choice(n, n, p=pwm) is cdf.searchsorted(random(n), side='right') with cdf = cumsum(p)
+            # normalised by its last value: the same rows and the same generator state, with the cdf built once
+            # per node instead of once per replicate.
+            cdf = pwm.cumsum()
+            cdf /= cdf[-1]
+            class_codes = y_idx[region]
             for feature in range(len(self.fuzzy_partitions_)):
                 xf = X_sample[:, feature]
                 xfm = xm_all[:, feature]
-                gain, thr = _learned_best_cut(xfm, ym, wm, parent, Wm)
+                order = np.argsort(xfm, kind="mergesort")
+                gain, thr = _learned_best_cut(xfm, ym, wm, parent, Wm, order)
                 if thr is None:
                     continue
                 # Ramp half-width = bootstrap std of the cut location (data-driven
                 # fuzziness) or c * feature-std.
                 if self.learned_width == 'bootstrap':
                     thetas = []
+                    values, cell = _distinct_value_cells(xfm, order, class_codes, len(self.classes_))
                     for _ in range(self.learned_n_boot):
-                        idx = self._rng.choice(n_eff, n_eff, p=pwm)
-                        _g, tb = _learned_best_cut(xfm[idx], ym[idx], np.ones(n_eff), 1.0, float(n_eff))
+                        idx = cdf.searchsorted(self._rng.random(n_eff), side='right')
+                        tb = _bootstrap_cut(values, cell, idx, len(self.classes_), n_eff)
                         if tb is not None:
                             thetas.append(tb)
                     if len(thetas) < 2:

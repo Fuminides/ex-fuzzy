@@ -945,3 +945,103 @@ def test_sampled_gini_scans_are_not_kept_and_every_scan_draws(monkeypatch):
     FERL(n_partitions=3, max_rules=10, target_metric="purity", sample_for_splits=True, sample_size=150,
          random_state=0).fit(X, y)
     assert draws == scans and any(scans) and set(sizes) == {0}
+
+
+def test_one_cdf_and_a_search_draw_what_choice_with_p_draws():
+    """The bootstrap's draw: Generator.choice(n, n, p=p) is cdf.searchsorted(random(n), side='right'), the same rows and
+    the same generator state, so the cdf is built once per node."""
+    master = np.random.default_rng(1)
+    for n in (1, 2, 4, 7, 50, 1000, 20000):
+        for kind in range(4):
+            weights = master.random(n) ** (1 + kind) + (1e-6 if kind < 3 else 0.0)
+            if kind == 3:
+                weights[master.random(n) < 0.5] = 0.0                 # zero-probability rows are never drawn
+                weights[0] += 1.0
+            p = weights / weights.sum()
+            seed = int(master.integers(1 << 30))
+            a, b = np.random.default_rng(seed), np.random.default_rng(seed)
+            cdf = p.cumsum()
+            cdf /= cdf[-1]
+            drawn = cdf.searchsorted(b.random(n), side="right")
+            np.testing.assert_array_equal(a.choice(n, n, p=p), drawn)
+            assert a.bit_generator.state == b.bit_generator.state
+            assert (p[drawn] > 0).all()
+
+
+def test_bootstrap_cut_from_cell_counts_equals_sorting_the_resample():
+    rng = np.random.default_rng(2)
+    checked = none = 0
+    for n in (4, 5, 9, 60, 700):
+        for n_classes in (2, 3, 8):
+            for kind in ("continuous", "binary", "few", "ties", "nearly-constant", "signed-zero"):
+                for repeat in range(3):
+                    x = {"continuous": lambda: rng.normal(size=n),
+                         "binary": lambda: (rng.random(n) < rng.choice([0.02, 0.3, 0.5])).astype(float),
+                         "few": lambda: rng.integers(0, 6, n) * 0.1,
+                         "ties": lambda: np.round(rng.normal(size=n), 1),
+                         "nearly-constant": lambda: np.where(np.arange(n) < max(1, n // 50), 1.0, 0.0),
+                         "signed-zero": lambda: np.where(rng.random(n) < 0.5, -0.0, np.where(rng.random(n) < 0.5, 0.0, 1.0)),
+                         }[kind]()
+                    codes = rng.integers(0, n_classes, n)
+                    if repeat == 0:                                  # an informative feature
+                        codes = np.minimum(n_classes - 1, (x > np.median(x)).astype(int) + rng.integers(0, 2, n) * (n_classes > 2))
+                    one_hot = np.eye(n_classes)[codes]
+                    weights = rng.random(n) + 1e-6
+                    p = weights / weights.sum()
+                    order = np.argsort(x, kind="mergesort")
+                    values, cell = ferl_module._distinct_value_cells(x, order, codes, n_classes)
+                    for _ in range(5):
+                        idx = rng.choice(n, n, p=p)
+                        _, expected = ferl_module._learned_best_cut(x[idx], one_hot[idx], np.ones(n), 1.0, float(n))
+                        got = ferl_module._bootstrap_cut(values, cell, idx, n_classes, n)
+                        checked += 1
+                        none += expected is None
+                        assert (got is None) == (expected is None) and (expected is None or got == expected)
+    assert checked > 1000 and none > 20                        # both outcomes occur
+
+
+def test_learned_ramp_widths_equal_the_choice_and_sort_form_and_leave_the_generator_where_it_was(monkeypatch):
+    rng = np.random.default_rng(4)
+    X = np.round(rng.random((150, 4)), 2)
+    X[:, 3] = (X[:, 3] > 0.5)
+    y = np.digitize(X[:, 0] + 0.4 * X[:, 3] + 0.2 * rng.normal(size=150), [0.5, 1.0])
+    model = FERL(split_mode="learned", n_partitions=3, max_rules=1, learned_n_boot=9, random_state=0).fit(X, y)
+    existing = np.where(rng.random(150) < 0.3, 0.0, rng.random(150) + 0.05)
+    node = {**model._root, "existing_membership": existing}
+    ctx = model._build_cci_context(X, y)
+
+    recorded = []
+
+    class Recording(LearnedRampSet):
+        def __init__(self, center, h, direction, name=""):
+            super().__init__(center, h, direction, name)
+            recorded.append((center, h, direction))
+
+    monkeypatch.setattr(ferl_module, "LearnedRampSet", Recording)
+    model._rng = np.random.default_rng(3)
+    model._learned_cci_candidates(node, ctx)
+
+    # the same search written with choice and a sort per replicate
+    reference_rng = np.random.default_rng(3)
+    region = existing > 1e-6
+    n_eff = int(region.sum())
+    ym = np.eye(3)[np.searchsorted(model.classes_, y)][region]
+    wm, Xm = existing[region], X[region]
+    Wm = wm.sum()
+    parent = 1.0 - (((ym * wm[:, None]).sum(0) / Wm) ** 2).sum()
+    expected = []
+    for feature in range(4):
+        x = Xm[:, feature]
+        if ferl_module._learned_best_cut(x, ym, wm, parent, Wm)[1] is None:
+            continue
+        cuts = []
+        for _ in range(9):
+            idx = reference_rng.choice(n_eff, n_eff, p=wm / Wm)
+            cut = ferl_module._learned_best_cut(x[idx], ym[idx], np.ones(n_eff), 1.0, float(n_eff))[1]
+            if cut is not None:
+                cuts.append(cut)
+        if len(cuts) >= 2:
+            h = max(float(np.std(cuts)), 1e-3 * (float(x.max() - x.min()) + 1e-9))
+            expected += [(float(np.mean(cuts)), h, "below"), (float(np.mean(cuts)), h, "above")]
+    assert recorded == expected and len(expected) >= 4
+    assert model._rng.bit_generator.state == reference_rng.bit_generator.state
