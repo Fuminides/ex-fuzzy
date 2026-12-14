@@ -775,3 +775,141 @@ class TestConformalCalibration:
         assert Stub.calls == 2  # nothing to share without the scope
         assert conf._calibration_scores[0].tolist() == (1 - X[y == 0, 0]).tolist()
         assert sorted(conf._rule_calibration) == [0, 1, 2]
+
+
+def _slow_predict_set(conf, X, alpha):
+    """predict_set as it was: a p-value per sample and class."""
+    X = np.asarray(X)
+    nonconformity = conf._class_nonconformity(X)
+    sets = []
+    for i in range(X.shape[0]):
+        accepted = set()
+        for c in range(conf.clf.nclasses_):
+            if conf._compute_p_value(nonconformity[i, c], c) > alpha:
+                accepted.add(conf._class_label(c))
+        sets.append(accepted)
+    return sets
+
+
+@pytest.fixture(scope='module')
+def calibrated(fitted):
+    clf, X, y = fitted
+    conf = cf.ConformalFuzzyClassifier(clf)
+    conf.calibrate(X[::2], y[::2])
+    return conf, X[1::2], y[1::2]
+
+
+def _tampered(conf, how):
+    """A copy of a calibrated conformal classifier whose calibration scores have ties, a NaN, or a missing class."""
+    other = copy.copy(conf)
+    scores = {c: np.asarray(v, dtype=float).copy() for c, v in conf._calibration_scores.items()}
+    if how == 'ties':
+        scores = {c: np.round(v * 4) / 4 for c, v in scores.items()}
+    elif how == 'nan':
+        scores[0] = np.append(scores[0], np.nan)
+    elif how == 'missing class':
+        scores.pop(1)
+    elif how == 'infinite':
+        scores[0] = np.append(scores[0], [np.inf, -np.inf])
+    other._calibration_scores = scores
+    return other
+
+
+class TestConformalSets:
+    """EVAL-16: prediction sets from the p-values of every sample and class at once."""
+
+    @pytest.mark.parametrize('how', ['as calibrated', 'ties', 'nan', 'missing class', 'infinite'])
+    @pytest.mark.parametrize('n', [1, 2, 3, 5, 32, 33, 75])
+    @pytest.mark.parametrize('loop_below', [0, 3], ids=['vectorised', 'default'])
+    def test_prediction_sets_equal_the_loop(self, calibrated, monkeypatch, how, n, loop_below):
+        monkeypatch.setattr(cf, '_LOOP_BELOW_SAMPLES', loop_below)
+        conf, X, _ = calibrated
+        conf = _tampered(conf, how)
+        X = np.vstack([X, X, X])[:n]
+        for alpha in (-0.5, 0.0, 0.05, 0.1, 0.5, 0.99, 1.0, 2):
+            assert conf.predict_set(X, alpha=alpha) == _slow_predict_set(conf, X, alpha)
+
+    @pytest.mark.parametrize('threshold', [0, 10 ** 9], ids=['sorted', 'compared'])
+    def test_both_ways_of_counting_agree_with_the_loop(self, calibrated, monkeypatch, threshold):
+        monkeypatch.setattr(cf, '_SORT_ABOVE_SAMPLES', threshold)
+        monkeypatch.setattr(cf, '_COMPARISON_BLOCK', 50)  # several blocks of test scores
+        conf, X, _ = calibrated
+        conf = _tampered(conf, 'ties')
+        X = np.vstack([X] * 4)
+        matrix, absent = conf._class_p_values(conf._class_nonconformity(X), conf.clf.nclasses_, 0.1)
+        nonconformity = conf._class_nonconformity(X)
+        slow = np.array([[conf._compute_p_value(nonconformity[i, c], c) for c in range(conf.clf.nclasses_)]
+                         for i in range(len(X))])
+        assert matrix.dtype == slow.dtype and np.array_equal(matrix, slow)
+        assert not absent.any()
+
+    @pytest.mark.parametrize('at_least', [True, False])
+    @pytest.mark.parametrize('threshold', [0, 10 ** 9], ids=['sorted', 'compared'])
+    def test_the_counts_are_the_counts_of_the_comparisons(self, monkeypatch, at_least, threshold):
+        monkeypatch.setattr(cf, '_SORT_ABOVE_SAMPLES', threshold)
+        monkeypatch.setattr(cf, '_COMPARISON_BLOCK', 30)
+        rng = np.random.default_rng(1)
+        for with_nan in (False, True):
+            cal = np.round(rng.random(40), 1)  # ties
+            cal[[3, 9]] = [np.inf, -np.inf]
+            if with_nan:
+                cal[5] = np.nan
+            scores = np.concatenate([np.round(rng.random(60), 1), [np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0]])
+            compare = (lambda s: np.sum(cal >= s)) if at_least else (lambda s: np.sum(cal <= s))
+            expected = np.array([compare(s) for s in scores])
+            assert np.array_equal(cf._count_scores(cal, scores, at_least), expected)
+
+    def test_p_values_are_a_count_divided_as_before(self, calibrated):
+        # (count + 1) / (m + 1) with an integer count, so the floats are the loop's and a tie counts as at least.
+        conf, X, _ = calibrated
+        conf = _tampered(conf, 'ties')
+        nonconformity = conf._class_nonconformity(X)
+        matrix, _ = conf._class_p_values(nonconformity, conf.clf.nclasses_, 0.1)
+        for c in range(conf.clf.nclasses_):
+            m = len(conf._calibration_scores[c])
+            for i in range(len(X)):
+                assert matrix[i, c] == (np.sum(conf._calibration_scores[c] >= nonconformity[i, c]) + 1) / (m + 1)
+        assert any(s in conf._calibration_scores[0] for s in nonconformity[:, 0])  # some scores tie with a calibration score
+
+    def test_labels_are_resolved_once_per_class_and_only_for_accepted_ones(self, calibrated, monkeypatch):
+        conf, X, _ = calibrated
+        calls = []
+        original = cf.ConformalFuzzyClassifier._class_label
+        monkeypatch.setattr(cf.ConformalFuzzyClassifier, '_class_label', lambda self, c: calls.append(c) or original(self, c))
+        sets = conf.predict_set(X, alpha=0.1)
+        assert len(calls) <= conf.clf.nclasses_ and len(set(calls)) == len(calls)
+        assert set().union(*sets) == {original(conf, c) for c in calls}
+        calls.clear()
+        assert all(len(s) == 0 for s in conf.predict_set(X, alpha=1.0))  # nothing is accepted
+        assert calls == []
+
+    def test_other_ways_of_asking_keep_the_loop(self, calibrated, monkeypatch):
+        conf, X, _ = calibrated
+        # a subclass that changes the p-value is respected
+        seen = []
+
+        class Strict(cf.ConformalFuzzyClassifier):
+            def _compute_p_value(self, score, class_idx):
+                seen.append(class_idx)
+                return 0.0
+
+        strict = copy.copy(conf)
+        strict.__class__ = Strict
+        assert strict.predict_set(X, alpha=0.1) == [set() for _ in range(len(X))]
+        assert len(seen) == len(X) * conf.clf.nclasses_
+        # a vector alpha raises where the loop raises, a string too
+        for alpha in (np.array([0.1, 0.2, 0.3]), '0.1', None):
+            with pytest.raises((TypeError, ValueError)) as fast:
+                conf.predict_set(X, alpha=alpha)
+            with pytest.raises((TypeError, ValueError)) as slow:
+                _slow_predict_set(conf, X, alpha)
+            assert type(fast.value) is type(slow.value)
+        # calibration scores of another type
+        listed = copy.copy(conf)
+        listed._calibration_scores = {c: v.astype(np.float32) for c, v in conf._calibration_scores.items()}
+        assert listed.predict_set(X) == _slow_predict_set(listed, X, 0.1)
+
+    def test_not_calibrated_still_raises(self, fitted):
+        clf, X, _ = fitted
+        with pytest.raises(ValueError, match='not calibrated'):
+            cf.ConformalFuzzyClassifier(clf).predict_set(X)
