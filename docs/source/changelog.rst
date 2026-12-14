@@ -41,6 +41,17 @@ Performance
   - Every tree is identical to the bit with both criteria, with fixed, learned and Cython paths, with
     multiway splits, and with binary, multiclass and string labels. With split sampling (more than 50,000
     rows), purity fits draw fewer samples, so their seeded trees change.
+- **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
+  ties, string labels and missing values.
+
+  - Each feature is sorted once and the orders are handed down the tree, instead of every node sorting its
+    rows again.
+  - A node's bootstrap resamples come from one cumulative distribution, and all its bootstrap cuts from one
+    histogram of the draws: no resample is gathered or sorted. The random stream is unchanged.
+  - All features of a node are searched in one batch.
+  - Prediction sends a row only down the branches where it still carries weight.
+  - Measured on small and medium tasks at background priority, a default fit takes 0.24 to 0.70 of its
+    former time. Timings on idle cores are pending.
 
 [3.5.0] - 2026-11-10
 ====================

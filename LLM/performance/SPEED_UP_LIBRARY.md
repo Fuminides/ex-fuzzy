@@ -1,6 +1,6 @@
 # Library-wide speed-up catalogue
 
-**Status (2026-12-14): audit complete, implementation starting.** Every file of `ex_fuzzy/` and the equal-time
+**Status (2026-12-14): audit complete, implementation in progress (see the log at the end).** Every file of `ex_fuzzy/` and the equal-time
 benchmark harness was read in full and swept for anything that would make it faster. The result is
 189 findings in eight detail files under [speedup_audit/](speedup_audit/). This page is the map: how to read a
 finding, where speed changes results, the order of work, the defects met on the way, the decisions that are the
@@ -335,13 +335,13 @@ log), *decision* (waits for the maintainer).
 | [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | open |
 | [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | open |
 | [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | open |
-| [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | open |
-| [DEEP-02](speedup_audit/deep_mine.md) | bit-identical | measured | draw the resamples without `Generator.choice` | open |
-| [DEEP-03](speedup_audit/deep_mine.md) | bit-identical | measured | sort each feature once at the root and hand the orders down | open |
-| [DEEP-04](speedup_audit/deep_mine.md) | bit-identical | measured | search all features of a node in one batch | open |
-| [DEEP-05](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the node body passes over all n samples about ten times, and computes the class sums twice | open |
+| [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | done |
+| [DEEP-02](speedup_audit/deep_mine.md) | bit-identical | measured | draw the resamples without `Generator.choice` | done |
+| [DEEP-03](speedup_audit/deep_mine.md) | bit-identical | measured | sort each feature once at the root and hand the orders down | done |
+| [DEEP-04](speedup_audit/deep_mine.md) | bit-identical | measured | search all features of a node in one batch | done |
+| [DEEP-05](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the node body passes over all n samples about ten times, and computes the class sums twice | (a), (b) done; (c), (d) open |
 | [DEEP-06](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | compiled kernel for the cut search and the bootstrap | open |
-| [DEEP-07](speedup_audit/deep_mine.md) | bit-identical | measured | prediction sends every sample through every node | open |
+| [DEEP-07](speedup_audit/deep_mine.md) | bit-identical | measured | prediction sends every sample through every node | done |
 | [DEEP-08](speedup_audit/deep_mine.md) | bit-identical | measured | `leaf_mask` scans the node names pairwise | open |
 | [DEEP-09](speedup_audit/deep_mine.md) | bit-identical | code reading | `leaves_only` collects every node and then drops the internal ones | open |
 | [DEEP-10](speedup_audit/deep_mine.md) | method change | code reading | options that change the tree | decision |
@@ -501,14 +501,28 @@ log), *decision* (waits for the maintainer).
 4. Code that depends on NumPy's internal order (pairwise sums, `choice`) carries a test against NumPy itself.
 5. The ratio is measured old against new, interleaved, one thread. Until the fast cores are free it is recorded as
    provisional. An exact change that is not faster is dropped and the log says so.
-6. One commit per item, with a changelog line. The index and the log below are updated in the same commit.
+6. One commit per item. The changelog, the index and the log below are updated when a file's series of items has
+   landed, in one further commit.
 7. After a learner's items are in: the configuration-level identity check against the lite grid's units
    (`config_identity.py` in the benchmark's work folder), and timings on the fast cores.
 
 ## Implementation log
 
-Nothing implemented yet. The equal-time full grid of 2026-12-13 runs at commit 27242fd, before any item of this
-catalogue: its numbers do not include these speed-ups.
+The equal-time full grid of 2026-12-13 runs at commit 27242fd, before any item of this catalogue: its numbers do
+not include these speed-ups. Ratios are old time over new time for a whole fit unless stated; "efficiency cores"
+means background priority on a loaded machine, provisional until measured on idle fast cores.
 
 | Date | IDs | Commit | Identity shown on | Ratio (conditions) |
 | --- | --- | --- | --- | --- |
+| 2026-12-14 | DEEP-03, DEEP-05 (a), (b) | 3ad6368 | Trees node by node, `predict_proba`, activation matrices and the generator state on 322 cases (both criteria, `n_boot` 10/25/50, fixed width, 2 to 8 classes, ties, constant and binary columns, string labels, 4-row inputs, six real tasks) and on six larger ones (7,000 to 20,000 rows, up to 16 classes). | 0.95x to 1.09x (efficiency cores): no gain alone, kept because the next three need the orders. |
+| 2026-12-14 | DEEP-02 | e7ad559 | As above, and the draws against `Generator.choice` with the generator's next output. | 1.23x to 1.45x cumulative (efficiency cores). |
+| 2026-12-14 | DEEP-01 | c9fb087 | As above; 54 test cases against resampling one replicate at a time. | 1.99x to 2.72x cumulative (efficiency cores). |
+| 2026-12-14 | DEEP-04 | 02499b2 | As above; 27 test cases against the loop over features, with duplicate columns and forced chunks. | 2.26x to 3.40x cumulative (efficiency cores). |
+| 2026-12-14 | DEEP-07 | f0f68a7 | `predict_proba` and `node_activation_matrix` with and without masks and NaN cells. | Prediction 1.2x to 2.5x; whole series 1.4x to 4.2x on the six larger cases, 2.0x on 6,000 rows of GiveMeSomeCredit, 2.3x on heloc (efficiency cores). |
+
+Notes on the log:
+
+- DEEP-07 as written in the finding was not exact for rows with an unmasked NaN cell (`0.0 * nan` is `nan` in the old
+  code). Such rows are never dropped; a test covers it.
+- `side='right'` in DEEP-02's lookup cannot be pinned by a test: it only matters when a uniform lands exactly on a
+  cumulative probability.
