@@ -606,10 +606,6 @@ class FitRuleBaseRegression(Problem):
 
     #: 'dense' or 'sparse' (set by the constructor from its ``rule_format``).
     rule_format = "dense"
-    #: Kept for the tests that compare the two gathers: the NumPy objective always gathers the memberships of
-    #: each rule's conditions now, whatever this limit says (the dense gather of every input measured slower at
-    #: every size once the population is decoded at once), and both gave the same values.
-    condition_gather_elements = 2 ** 15
     #: Fit-local memory of scored chromosomes (``_GenotypeMemo``); None outside :meth:`_memo_scope`.
     _memo = None
 
@@ -834,12 +830,6 @@ class FitRuleBaseRegression(Problem):
         for slot in range(1, slot_rows.shape[0]):
             firing *= np.take(table, slot_rows[slot], axis=0)
         return firing.T
-
-    def _gathers_conditions(self) -> bool:
-        """What ``condition_gather_elements`` would have chosen: gathering per condition rather than per input."""
-        n_samples, n_features = self.X.shape
-        return (self.rule_format == "sparse"
-                or n_samples * self.nRules * (n_features - self.nAnts) > self.condition_gather_elements)
 
     def _decode_consequents(self, chromosome: np.ndarray) -> np.ndarray:
         """Decode consequent genes (of one chromosome, or ``(..., n_var)`` of several) into the target range."""

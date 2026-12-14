@@ -133,9 +133,15 @@ kernels in `rules.py`, read [SPEED_UP.md](performance/SPEED_UP.md) and
   `tests/test_sparse_regression_torch.py`).
 - The genetic regressor (`evolutionary_fit_regression`) has the same `rule_format`. Its
   NumPy objective decodes conditions (`_rule_conditions`; an invalid slot writes nothing
-  there, unlike the classifier's -1) and gathers them slot by slot when that saves work
-  (`condition_gather_elements`), bit for bit as the dense gather; `unique_antecedents`
-  finds repeats with a sort. Its float32 PyTorch objective keeps the dense gather and
+  there, unlike the classifier's -1) for the whole population at once and gathers them
+  slot by slot from one membership table, always (the dense gather of every input and
+  its knob `condition_gather_elements` are gone: it was slower at every size once the
+  population is decoded together); `unique_antecedents` finds repeats with a sort of one
+  integer per rule. Inside one `fit` the objective remembers the value of the chromosomes
+  it has scored (`_memo_scope`, keyed by the rounded genes). That is right only while
+  nothing but the genes changes during one `optimize`: the regressor passes no data
+  schedule today, and anything that changes the problem during a run must clear that
+  memory or run outside the scope. Its float32 PyTorch objective keeps the dense gather and
   `.prod` for dense rules, so seeded EvoX fits stay as they were on every device, and
   holds conditions only for sparse rules (equal up to float32 rounding).
 - A condition of a rule is an integer code of its variable (`fuzzyVariable.condition`): the term index
