@@ -353,10 +353,12 @@ def _firing_blocks(model: rule_import.RuleBasedClassifier, X):
         yield start, stop, np.asarray(_firing(model, X[start:stop]), dtype=float)
 
 
-def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray) -> dict:
+def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray,
+                     keep_fired: bool = False) -> dict:
     """The sums the enrichment statistics need, accumulated over blocks of samples.
 
-    ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test)."""
+    ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test); with ``keep_fired``
+    the samples x rules matrix of ``firing > 0`` is kept too (one byte per entry)."""
     n_rules = len(model.rule_base.get_rules())
     n_classes = int(model.nclasses_)
     class_indexes = _rule_class_indexes(model)
@@ -365,7 +367,7 @@ def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndar
     total, squares = np.zeros(n_rules), np.zeros(n_rules)
     covered = np.zeros(n_rules, dtype=np.int64)
     crisp = np.ones(n_rules, dtype=bool)
-    kept = []
+    kept, fired = [], []
     for start, stop, block in _firing_blocks(model, X):
         labels = y_index[start:stop]
         onehot = np.zeros((stop - start, n_classes))
@@ -374,15 +376,19 @@ def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndar
         by_class += block.T @ onehot
         total += block.sum(axis=0)
         squares += np.square(block).sum(axis=0)
-        covered += (block > 0).sum(axis=0)
+        positive = block > 0
+        covered += positive.sum(axis=0)
         crisp &= np.all((block == 0) | (block == 1), axis=0)
         if keep.any():
             kept.append(block[:, keep])
+        if keep_fired:
+            fired.append(positive)
     of_class = by_class[np.arange(n_rules), class_indexes] if n_rules else np.zeros(0)
     # A rule against its class speaks for every other label (unknown labels included).
     observed = np.where(for_class, of_class, total - of_class)
     return dict(class_indexes=class_indexes, for_class=for_class, observed=observed, total=total, squares=squares,
-                covered=covered, crisp=crisp, kept=np.concatenate(kept) if kept else None)
+                covered=covered, crisp=crisp, kept=np.concatenate(kept) if kept else None,
+                fired=np.concatenate(fired) if fired else None)
 
 
 def _enrichment_z(observed: np.ndarray, total: np.ndarray, squares: np.ndarray, n_class: np.ndarray,
@@ -521,7 +527,11 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
     # The Monte Carlo test needs the whole firing column of every fuzzy rule. When every column fits, one pass
     # keeps them all; otherwise a first pass finds the fuzzy rules and a second keeps theirs, if they fit.
     keep_all = n_samples * n_rules <= max_kept_entries
-    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all))
+    # The samples covered by a significant rule are read off the first pass's ``firing > 0``, a byte per entry, which
+    # is kept when it takes no more bytes than ``max_kept_entries`` floats; above that a last pass fires the model again.
+    keep_fired = n_samples * n_rules <= 8 * max_kept_entries
+    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all), keep_fired=keep_fired)
+    fired_matrix = sums['fired']
     fuzzy = ~sums['crisp'] & (sums['covered'] > 0)
     skipped = None
     if keep_all:
@@ -563,9 +573,12 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
     significant = tested[q_values[tested] <= alpha]
     coverage_significant = 0.0
     if len(significant):
-        fired = np.zeros(n_samples, dtype=bool)
-        for start, stop, block in _firing_blocks(model, X):
-            fired[start:stop] = (block[:, significant] > 0).any(axis=1)
+        if fired_matrix is not None:
+            fired = fired_matrix[:, significant].any(axis=1)
+        else:
+            fired = np.zeros(n_samples, dtype=bool)
+            for start, stop, block in _firing_blocks(model, X):
+                fired[start:stop] = (block[:, significant] > 0).any(axis=1)
         coverage_significant = float(fired.mean())
 
     def number(value):
