@@ -1,6 +1,7 @@
 """Deterministic edge coverage for FERL's public and legacy helper paths."""
 
 import copy
+import pickle
 
 import numpy as np
 import pandas as pd
@@ -744,3 +745,64 @@ def test_a_candidate_without_membership_takes_its_known_results():
                         # chosen while best_cci was -inf, with the known results
                         assert (aux["feature"], aux["fuzzy_set"]) == (0, 0)
                         assert aux["purity"] == np.inf and aux["child_decision"] == model.classes_[0]
+
+
+def _cci_data(n=260, seed=2):
+    rng = np.random.default_rng(seed)
+    X = rng.random((n, 5))
+    X[:, 3] = (X[:, 3] > 0.5).astype(float)                  # a binary and a one-hot pair give empty memberships
+    X[:, 4] = 1.0 - X[:, 3]
+    y = np.digitize(X[:, 0] + 0.6 * X[:, 3] + 0.25 * rng.normal(size=n), [0.5, 1.0, 1.4])
+    return X, y
+
+
+def test_kept_candidate_statics_give_every_scan_of_a_fit_what_scoring_each_candidate_gives(monkeypatch):
+    X, y = _cci_data()
+    scans = {"checked": 0, "kept": 0}
+    original = FERL._node_cci_checks
+
+    def checked(self, node, X_, y_, ctx=None):
+        result = original(self, node, X_, y_, ctx)
+        if node["depth"] < self.max_depth:
+            scans["kept"] += sum(len(entries) for entries in self._cci_static.values())
+            (cci, purity, feature, index, coverage, decision), _ = _slow_scan(self, node, ctx, X, y)
+            aux = node["aux_purity_cache"]
+            assert result == (cci, purity)
+            assert (aux["feature"], aux["fuzzy_set"]) == ((feature, index) if feature != -1 else (-1, -1))
+            if feature != -1:
+                assert aux["coverage"] == coverage and aux["child_decision"] == decision
+            scans["checked"] += 1
+        return result
+
+    monkeypatch.setattr(FERL, "_node_cci_checks", checked)
+    kept = FERL(n_partitions=3, max_rules=12, max_depth=4, min_improvement=0.0, random_state=0).fit(X, y, patience=12)
+    assert scans["checked"] > 30 and scans["kept"] > 0
+    assert not hasattr(kept, "_cci_static") and b"_cci_static" not in pickle.dumps(kept)
+
+    # The same fit with every scan starting from nothing: same tree, same probabilities.
+    def forgetting(self, node, X_, y_, ctx=None):
+        self._cci_static = {}
+        return original(self, node, X_, y_, ctx)
+
+    monkeypatch.setattr(FERL, "_node_cci_checks", forgetting)
+    fresh = FERL(n_partitions=3, max_rules=12, max_depth=4, min_improvement=0.0, random_state=0).fit(X, y, patience=12)
+    assert kept.tree_rules == fresh.tree_rules > 4
+    assert list(kept.node_dict_access) == list(fresh.node_dict_access)
+    np.testing.assert_array_equal(kept.predict_proba(X), fresh.predict_proba(X))
+
+
+def test_sampled_splits_keep_no_candidate_statics(monkeypatch):
+    X, y = _cci_data()
+    sizes = []
+    original = FERL._node_cci_checks
+
+    def spy(self, node, X_, y_, ctx=None):
+        result = original(self, node, X_, y_, ctx)
+        sizes.append(sum(len(entries) for entries in self._cci_static.values()))
+        return result
+
+    monkeypatch.setattr(FERL, "_node_cci_checks", spy)
+    FERL(n_partitions=3, max_rules=8, sample_for_splits=True, sample_size=100, random_state=0).fit(X, y)
+    assert sizes and set(sizes) == {0}
+    FERL(n_partitions=3, max_rules=8, random_state=0).fit(X, y)
+    assert sizes[-1] > 0
