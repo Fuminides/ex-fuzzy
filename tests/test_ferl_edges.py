@@ -6,6 +6,7 @@ import pickle
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.metrics import f1_score
 
 from ex_fuzzy import ferl as ferl_module
 from ex_fuzzy.ferl import FERL, LearnedRampSet
@@ -1340,3 +1341,211 @@ def test_a_fit_above_fifty_thousand_rows_samples_its_splits():
         FERL._build_cci_context = original
     assert len(seen) > 1 and set(seen) == {2000} and model.tree_rules == 4
 
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# fit_with_pruning returns the tree of the alpha it reports
+
+_PRUNE_SETTINGS = [("fixed", "purity"), ("fixed", "cci"), ("learned", "cci")]
+_PREDICTION_MODES = ["soft", "soft_gate", "hard_gate", "winner"]
+# Learned splits are scored on the soft vote, whichever mode the model predicts with (see test_learned_splits_...).
+_PRUNE_MODES = {"fixed": _PREDICTION_MODES, "learned": ["soft"]}
+
+
+def _prune_cases():
+    return [
+        pytest.param(split_mode, metric, mode, validated, id=f"{split_mode}-{metric}-{mode}-{'val' if validated else 'train'}")
+        for split_mode, metric in _PRUNE_SETTINGS
+        for mode in _PRUNE_MODES[split_mode]
+        for validated in (False, True)
+    ]
+
+
+def _prune_kwargs(split_mode, metric, mode, max_rules=12):
+    return dict(split_mode=split_mode, target_metric=metric, prediction_mode=mode, max_rules=max_rules,
+                n_partitions=3, min_improvement=-1.0, random_state=0)
+
+
+def _nodes_of_tree(root):
+    """name -> node of every node reached from ``root`` (each name once)."""
+    found = {}
+
+    def walk(node):
+        assert node["name"] not in found
+        found[node["name"]] = node
+        for child in node.get("children", {}).values():
+            walk(child)
+
+    walk(root)
+    return found
+
+
+def _nodes_of(model):
+    return _nodes_of_tree(model._root)
+
+
+def _assert_consistent_tree(model, X):
+    """``tree_rules``, the tree, ``node_dict_access`` and what prediction reads all describe one tree."""
+    found = _nodes_of(model)
+    assert model.tree_rules == sum(1 for node in found.values() if not node.get("children"))
+    assert set(model.node_dict_access) == set(found)
+    for name, node in found.items():
+        assert model.node_dict_access[name] is node
+    for node in model.node_dict_access.values():
+        for child_name, child in node.get("children", {}).items():
+            assert model.node_dict_access[child_name] is child
+    # Prediction reads the dictionary and the node list: with the dictionary rebuilt from the tree alone it is the same.
+    rebuilt = copy.deepcopy(model)
+    rebuilt.node_dict_access = _nodes_of(rebuilt)
+    rebuilt._invalidate_leaf_cache()
+    np.testing.assert_array_equal(model.predict(X), rebuilt.predict(X))
+    np.testing.assert_array_equal(model.predict_proba(X), rebuilt.predict_proba(X))
+    assert {entry["name"] for entry in model._cached_all_nodes} == set(found)
+
+
+def _tree_state(model):
+    """Everything a node says, by name, and the model's rule count."""
+    return model.tree_rules, {
+        name: (node["prediction"], node["class_probabilities"].tolist(), node["existing_membership"].tolist(),
+               sorted(node.get("children", {})))
+        for name, node in _nodes_of(model).items()
+    }
+
+
+def _pruning_data(seed=3):
+    X, y = _gini_data(260, seed)
+    X_val, y_val = _gini_data(150, seed + 50)
+    return X, y, X_val, y_val
+
+
+def _reference_pruning(model, X, y, X_val, y_val):
+    """
+    ``fit_with_pruning``'s selection with whole-model copies: the alphas of one full pruning of a copy of the fitted
+    model, each tried on another copy, the first best validation macro F1 kept.
+    """
+    sequence = copy.deepcopy(model).cost_complexity_pruning(X, y, np.inf)
+    best = None
+    for alpha in sequence:
+        candidate = copy.deepcopy(model)
+        candidate.cost_complexity_pruning(X, y, alpha)
+        score = f1_score(y_val, candidate.predict(X_val), average="macro")
+        if best is None or score > best[1]:
+            best = (alpha, score, candidate)
+    return sequence, best
+
+
+@pytest.mark.parametrize("split_mode, metric, mode, validated", _prune_cases())
+def test_fit_with_pruning_leaves_one_consistent_tree_at_the_reported_alpha(split_mode, metric, mode, validated):
+    X, y, X_val, y_val = _pruning_data()
+    model = FERL(**_prune_kwargs(split_mode, metric, mode))
+    alpha, score = model.fit_with_pruning(X, y, X_val, y_val) if validated else model.fit_with_pruning(X, y)
+    X_score, y_score = (X_val, y_val) if validated else (X, y)
+
+    _assert_consistent_tree(model, X_score)
+    assert score == f1_score(y_score, model.predict(X_score), average="macro")
+    assert model.tree_rules >= 1
+    if mode == "soft":
+        from ex_fuzzy.rule_import import import_ferl
+        np.testing.assert_allclose(import_ferl(model).predict_proba(X_score), model.predict_proba(X_score), atol=1e-9)
+    # The same model, pruned at the reported alpha from its unpruned fit.
+    unpruned = FERL(**_prune_kwargs(split_mode, metric, mode)).fit(X, y)
+    unpruned.cost_complexity_pruning(X, y, alpha)
+    assert _tree_state(model) == _tree_state(unpruned)
+
+
+@pytest.mark.parametrize("split_mode, metric, mode, validated", _prune_cases())
+def test_fit_with_pruning_equals_pruning_copies_of_the_whole_model(split_mode, metric, mode, validated):
+    X, y, X_val, y_val = _pruning_data(seed=4)
+    kwargs = _prune_kwargs(split_mode, metric, mode)
+    sequence, (best_alpha, best_score, best) = _reference_pruning(
+        FERL(**kwargs).fit(X, y), X, y, X_val if validated else X, y_val if validated else y
+    )
+    model = FERL(**kwargs)
+    alpha, score = model.fit_with_pruning(X, y, X_val, y_val) if validated else model.fit_with_pruning(X, y)
+
+    assert alpha == best_alpha and score == best_score
+    assert model.tree_rules == best.tree_rules
+    assert _tree_state(model) == _tree_state(best)
+    X_score = X_val if validated else X
+    np.testing.assert_array_equal(model.predict(X_score), best.predict(X_score))
+    np.testing.assert_array_equal(model.predict_proba(X_score), best.predict_proba(X_score))
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_fit_with_pruning_tries_the_alphas_of_one_full_pruning(split_mode, metric, monkeypatch):
+    X, y, X_val, y_val = _pruning_data()
+    kwargs = _prune_kwargs(split_mode, metric, "soft")
+    sequence = copy.deepcopy(FERL(**kwargs).fit(X, y)).cost_complexity_pruning(X, y, np.inf)
+    assert len(sequence) > 3
+
+    alphas = []
+    original = FERL.cost_complexity_pruning
+
+    def spy(self, X_, y_, alpha=None):
+        alphas.append(alpha)
+        return original(self, X_, y_, alpha)
+
+    monkeypatch.setattr(FERL, "cost_complexity_pruning", spy)
+    alpha, _ = FERL(**kwargs).fit_with_pruning(X, y, X_val, y_val)
+    # The full pruning, one pruning at each alpha of its sequence, and the last one at the best.
+    assert alphas == [np.inf, *sequence, alpha]
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_a_model_that_needs_no_pruning_is_the_unpruned_fit(split_mode, metric):
+    rng = np.random.default_rng(1)
+    X = rng.random((200, 2))
+    y = (X[:, 0] > 0.5).astype(int)
+    kwargs = dict(split_mode=split_mode, target_metric=metric, max_rules=3, n_partitions=2,
+                  min_improvement=-1.0, random_state=0)
+    plain = FERL(**kwargs).fit(X, y)
+    sequence = copy.deepcopy(plain).cost_complexity_pruning(X, y, np.inf)
+    assert min(sequence) >= 0.0 and plain.tree_rules == 3
+
+    model = FERL(**kwargs)
+    alpha, score = model.fit_with_pruning(X, y)
+    assert alpha == 0.0
+    assert score == f1_score(y, plain.predict(X), average="macro")
+    assert _tree_state(model) == _tree_state(plain)
+    _assert_consistent_tree(model, X)
+    np.testing.assert_array_equal(model.predict_proba(X), plain.predict_proba(X))
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_cost_complexity_pruning_called_directly_keeps_the_model_consistent(split_mode, metric):
+    X, y, _, _ = _pruning_data()
+    kwargs = _prune_kwargs(split_mode, metric, "soft")
+    model = FERL(**kwargs).fit(X, y)
+    full_rules = model.tree_rules
+    assert full_rules > 4
+    model.cost_complexity_pruning(X, y, np.inf)
+    assert model.tree_rules == 1
+    assert set(model.node_dict_access) == {"root"}
+    _assert_consistent_tree(model, X)
+
+    # Part of the way: the weakest links go while their measure is below alpha.
+    sequence = copy.deepcopy(FERL(**kwargs).fit(X, y)).cost_complexity_pruning(X, y, np.inf)
+    partial = FERL(**kwargs).fit(X, y)
+    partial.cost_complexity_pruning(X, y, sequence[len(sequence) // 2])
+    assert 1 < partial.tree_rules < full_rules
+    _assert_consistent_tree(partial, X)
+
+
+def test_the_tree_copy_shares_its_nodes_with_the_dictionary_and_a_restore_leaves_the_backup_alone():
+    X, y, _, _ = _pruning_data()
+    model = FERL(**_prune_kwargs("fixed", "purity", "soft")).fit(X, y)
+    before = _tree_state(model)
+    backup = model._deep_copy_tree()
+    assert backup["root"] is not model._root
+    assert _nodes_of_tree(backup["root"]).keys() == backup["node_dict"].keys()
+    for name, node in _nodes_of_tree(backup["root"]).items():
+        assert backup["node_dict"][name] is node
+
+    for _ in range(2):
+        model._restore_tree(backup)
+        _assert_consistent_tree(model, X)
+        assert _tree_state(model) == before
+        model.cost_complexity_pruning(X, y, np.inf)
+        assert model.tree_rules == 1
+        assert backup["tree_rules"] == before[0] and len(backup["node_dict"]) == len(before[1])
+        assert _nodes_of_tree(backup["root"]).keys() == backup["node_dict"].keys()
