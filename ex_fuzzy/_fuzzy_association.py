@@ -131,7 +131,7 @@ def _row_keys(terms: np.ndarray, base: int) -> np.ndarray:
 def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_conditions: int = 3,
                     min_support: float = 0.05, min_confidence: float = 0.5, min_weight: float = 0.0,
                     per_class_cap: int = None, memory_budget: int = MEMORY_BUDGET,
-                    prune: bool = None) -> dict:
+                    prune: bool = None, only_class: int = None) -> dict:
     """
     Enumerate fuzzy association rules and keep the promising ones per class.
 
@@ -152,6 +152,12 @@ def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_condit
     by floating-point round-off, which may break near-ties differently, so the
     default ``prune=None`` enumerates exhaustively up to three conditions (the
     published benchmark configuration) and prunes only deeper searches.
+
+    With ``only_class`` the returned pool holds that class's rules alone, the
+    same rows, in the same order and with the same values, as filtering the
+    full pool. The statistics still use every class (a rule's consequent is
+    its most confident class); the other classes are not stored, trimmed or
+    given a fallback.
     """
     if prune is None:
         prune = max_conditions > 3
@@ -179,6 +185,8 @@ def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_condit
         weight = 2.0 * conf - 1.0
         keep = (covered & (support >= min_support) & (conf >= min_confidence)
                 & (conf > prior[consequent]) & (weight > min_weight))
+        if only_class is not None:
+            keep &= consequent == only_class
         if not keep.any():
             return by_class
         quality = (total / n) * (conf - prior[consequent])
@@ -253,7 +261,7 @@ def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_condit
             previous = current
 
     pools = []
-    for c in range(n_classes):
+    for c in range(n_classes) if only_class is None else [only_class]:
         if stored[c] == 0:
             pools.append(best_rules_for_class(memberships, y_index, n_classes, c, min(2, max_conditions)))
             continue
