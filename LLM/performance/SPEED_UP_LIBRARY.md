@@ -424,10 +424,10 @@ log), *decision* (waits for the maintainer).
 | [UTILS-03](speedup_audit/rules_sets.md) | bit-identical | measured | `import ex_fuzzy.utils` imports scikit-learn's metrics for one helper | open |
 | [UTILS-04](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps (cold) | open (no change proposed) |
 | [UTILS-05](speedup_audit/rules_sets.md) | method change | code reading | Quantiles from a subsample of long data (changes results; listed, not proposed) | decision |
-| [PROT-01](speedup_audit/protocol.md) | bit-identical | measured | one model on one fold has its firing matrix computed 5-6 times by `rule_report` and twice by `rule_evidence` | open |
-| [PROT-02](speedup_audit/protocol.md) | bit-identical | measured | the Monte Carlo test builds an index matrix, gathers the labels through it, and copies the rules' firing columns in every chunk | open |
+| [PROT-01](speedup_audit/protocol.md) | bit-identical | measured | one model on one fold has its firing matrix computed 5-6 times by `rule_report` and twice by `rule_evidence` | done |
+| [PROT-02](speedup_audit/protocol.md) | bit-identical | measured | the Monte Carlo test builds an index matrix, gathers the labels through it, and copies the rules' firing columns in every chunk | done |
 | [PROT-03](speedup_audit/protocol.md) | method change | measured | 71% of the Monte Carlo test is `Generator.permuted` shuffling every label 1999 times; only other draws make that cheaper | decision |
-| [PROT-04](speedup_audit/protocol.md) | bit-identical | measured | `rule_evidence` fires the whole model a second time to count the samples covered by significant rules | open |
+| [PROT-04](speedup_audit/protocol.md) | bit-identical | measured | `rule_evidence` fires the whole model a second time to count the samples covered by significant rules | done |
 | [PROT-05](speedup_audit/protocol.md) | rounding-only | measured | the exact test is SciPy's `hypergeom.logsf`, a Python iteration per rule over up to `coverage` terms | decision |
 | [PROT-06](speedup_audit/protocol.md) | bit-identical | measured | support and confidence go through `evalRuleBase`, a Python iteration per rule that compares all the labels | open |
 | [PROT-07](speedup_audit/protocol.md) | bit-identical | measured | `_enrichment_sums` keeps and copies every firing column to find out that none is fuzzy, and reads each block six times | open |
@@ -435,8 +435,8 @@ log), *decision* (waits for the maintainer).
 | [PROT-09](speedup_audit/protocol.md) | bit-identical | measured | `_predictive` pays scikit-learn's validation for `log_loss` and one `roc_auc_score` per class | open |
 | [PROT-10](speedup_audit/protocol.md) | bit-identical / method change | code reading | `null_calibration` runs the full naive evidence, Monte Carlo included, for every refit on shuffled labels | open; part needs a decision |
 | [PROT-11](speedup_audit/protocol.md) | bit-identical | code reading | the stability comparison is O(n x R_a x R_b) per pair of fits over dense firing matrices kept for every fit | open |
-| [IMP-01](speedup_audit/protocol.md) | bit-identical | measured | every public method prepares the inputs and fires the rules on its own; nothing computed can be handed in | open |
-| [IMP-02](speedup_audit/protocol.md) | bit-identical | measured | an imported tree is evaluated as R independent rules into an n x R float64 matrix, where a walk gives the leaf of each sample | open |
+| [IMP-01](speedup_audit/protocol.md) | bit-identical | measured | every public method prepares the inputs and fires the rules on its own; nothing computed can be handed in | done (with PROT-01), except `surrogate_fidelity` |
+| [IMP-02](speedup_audit/protocol.md) | bit-identical | measured | an imported tree is evaluated as R independent rules into an n x R float64 matrix, where a walk gives the leaf of each sample | done |
 | [IMP-03](speedup_audit/protocol.md) | bit-identical | measured | the rule form of a fuzzy tree evaluates every shared test once per term that contains it | open |
 | [IMP-04](speedup_audit/protocol.md) | bit-identical | measured | a one-vs-rest model fires every member for each of `predict`, `predict_proba` and `rule_importance`, beside the union rule base | open |
 | [IMP-05](speedup_audit/protocol.md) | bit-identical | measured | the rule format is chosen for memory only; on wide data dense rules cost R x d Python operations in every firing, import, size count and save | open |
@@ -537,6 +537,11 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | GA-01 | 69bdc07 | Every candidate's score bit for bit (recorded chromosomes of real fits, changed copies, random ones, degenerate partitions, genes outside the bounds), and whole fits (model leaf by leaf, predictions, probabilities, search log, incumbents, generator state) on 218 cases by the implementer; by the coordinator 28 whole fits on the tip, 31 on the second snapshot and 10 on the first (up to 25,000 rows, 338 columns, 8 classes; `ds_mode` 0/1/2, unknown class, fixed partitions, Type-2, float32, 99 and 100 rows, narrow problems where the dense decoder takes over), each with the sequence of chromosomes scored and 370 to 800 rescored chromosomes. | Fits 1.16x at 338 columns (2.2x per candidate at 1,700, implementer-reported); 1.01x to 1.06x on narrow data (CPU time, efficiency cores). |
 | 2026-12-14 | GA-13 (with GA-04, GA-16, RULES-01, RULES-02) | 889585a | As above; the rule-major kernel against the gather, the dominance on both layouts, the route on each side of 100 rows, the constants following the rows. | Fits a further 1.64x to 2.68x; per candidate 1.9x (credit-g) and 2.5x (heloc), interleaved. Whole series against the original: 1.8x to 3.9x on ten tasks from 479 rows, 1.2x at 100 rows. |
 | 2026-12-14 | GA-14 | 5614599 | As above; the survivors after pruning with none, some and all rules pruned. | Per candidate 1.06x to 1.15x on fixed partitions and under 100 rows (interleaved; the snapshot before it measures 1.00x there). Not visible on whole fits, whose timings moved by 15% between snapshots that share that code. |
+| 2026-12-14 | PROT-02 | 88da2e8 | The permuted labels, the generator's state afterwards and the p-values on six Monte Carlo problems (533 to 40,533 samples, 3 to 300 rules, 2 to 8 classes); then, for the series, the report and the evidence of 30 models (trees, ensembles, one-vs-rest, FERL, DeepFERL, Mine+Search, genetic Type-1, Type-2 and mixture, imodels) on training rows, held-out rows and labels the model never saw, with small firing blocks, both branches of `max_kept_entries`, saved and loaded models. | The Monte Carlo test alone 1.04x to 1.27x. |
+| 2026-12-14 | PROT-04 | bb35fa8 | As above. | Evidence 1.07x to 1.68x cumulative. |
+| 2026-12-14 | PROT-01 (with IMP-01) | 1a44cf0 | As above; the report and the evidence with the firing handed in. | Report 1.2x to 4.3x cumulative; the evidence as before. |
+| 2026-12-14 | IMP-02 | 1ec3d2e | As above; the firing matrix, predictions and winners of imported trees and ensembles against the rules evaluated as rules. | Whole series: report 2.2x to 12.1x for trees of 30 to 400 leaves, 1.8x to 5.0x for ensembles, 1.1x to 3.1x for the other models; evidence 1.6x to 4.6x, 1.2x to 1.9x and 1.03x to 1.4x (CPU time, efficiency cores, one run each). |
+| 2026-12-14 | (hardening of PROT-01) | 6575df9 | The 30 models again; a column-major firing, one cut out of a larger array and a list give the report of the model's own matrix. | No measurable cost (scoring in four blocks, interleaved). |
 
 Notes on the log:
 
@@ -576,6 +581,15 @@ Notes on the log:
 - GA-01: the implementer reported that an interval Type-2 partition of an unused feature could raise in the old
   code and is now skipped. No chromosome was found where the two sides differ: 1,541 Type-2 chromosomes with
   degenerate partitions, on the dense and the sparse route, score or raise identically.
+- PROT-01: the shared firing reaches the matrix products as slices of one matrix, where the old code multiplied
+  blocks that had just been fired. Results were identical here (Accelerate), but a slice starts at another
+  alignment and some BLAS builds round differently for it, so each block is copied before the product; and a
+  `firing=` matrix that is column-major or cut out of a larger array did change a report in its last digits until
+  it was made row-major and contiguous on entry.
+- IMP-04 (one-vs-rest members fired once) and the `surrogate_fidelity` part of IMP-01 were not done in this round.
+- `tests/test_anytime_search.py::test_a_time_limit_stops_the_search_after_the_generation_that_crosses_it` fails at
+  background priority under load on every version (one generation fits in its 0.4 s): rerun with the harness
+  timing tests on idle cores.
 - Four timing tests of `tests/test_equal_time_benchmark.py` fail at background priority on every version of the
   code (HEAD, the snapshots and 27242fd alike): they measure wall-clock budgets of 0.05 to 0.1 s. Run that file on
   idle cores after the grid.

@@ -76,6 +76,25 @@ Performance
   - Measured in CPU time at background priority, a fit with optimised partitions takes 0.26 to 0.55 of its
     former time on ten tasks of 479 to 25,000 rows and 0.83 at 100 rows; a fit with fixed partitions takes
     0.81 to 0.93; Type-2 fits take what they took. Timings on idle cores are pending.
+- **Rule protocol** (``rule_report``, ``rule_evidence``) and imported models. Reports, evidence, p-values and
+  the random stream are identical to the bit:
+
+  - ``rule_report`` fires the rules once. It fired them five or six times (ten for a one-vs-rest model of
+    three members): for the firing matrix, the predictions, the probabilities, the support, the confidence
+    and the winning rules.
+  - ``rule_evidence`` counts the samples its significant rules cover from its first pass, instead of firing
+    the model again.
+  - The Monte Carlo test shuffles the labels themselves, and takes the firing columns of each group of rules
+    once, not once per chunk of permutations.
+  - An exact import of scikit-learn trees (a tree, a forest, bagging, boosting, AdaBoost) finds the rule a
+    sample fires by descending the source trees, instead of evaluating every leaf as a rule. Fuzzy and
+    snapped imports, loaded models and models whose rules were changed evaluate their rules as before.
+  - Both functions take ``firing=``, the matrix ``RuleBasedClassifier.firing(X)`` returns, from a caller that
+    already has it.
+  - Measured in CPU time at background priority on 30 models, one run each: a report takes 0.08 to 0.45 of
+    its former time for a tree of 30 to 400 leaves, 0.20 to 0.55 for an ensemble of trees, and 0.33 to 0.90
+    for the other models (FERL, DeepFERL, Mine+Search, genetic, imodels, one-vs-rest); the evidence takes
+    0.22 to 0.63, 0.53 to 0.81 and 0.71 to 0.97. Timings on idle cores are pending.
 - **FuzzyRulesClassifier** (mine, then select): the selected rules, their weights and the predictions are
   identical to the bit, in both rule modes.
 
