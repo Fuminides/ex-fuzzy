@@ -209,11 +209,25 @@ def _set_spec(fuzzy_set) -> tuple:
         definition = (_numbers(fuzzy_set.domain), _numbers(fuzzy_set.alpha_cuts), _numbers(fuzzy_set.unit_resolution),
                       _numbers(fuzzy_set.significant_decimals), _numbers(fuzzy_set.domain_init),
                       [(str(key), _set_spec(secondary)) for key, secondary in fuzzy_set.secondary_memberships.items()])
+    elif isinstance(fuzzy_set, fs.FS) and getattr(fuzzy_set, 'membership_parameters', None) is not None:
+        # A class of the user's own: its parameters, as the check has always read them (its class is in the spec).
+        definition = _numbers(fuzzy_set.membership_parameters)
     else:
-        raise UndescribedSetError(f'The fuzzy set {getattr(fuzzy_set, "name", fuzzy_set)!r} is of class {kind.__name__}, '
-                                  'which '
-                         'check_shared_variables cannot describe, so it cannot tell whether two fits share it.')
+        raise UndescribedSetError(f'The fuzzy set {getattr(fuzzy_set, "name", fuzzy_set)!r} is of class '
+                                  f'{kind.__name__}, which check_shared_variables cannot describe, so it cannot tell '
+                                  'whether two fits share it.')
     return kind, str(fuzzy_set.name), definition
+
+
+def _condition_sets(variable) -> dict:
+    """``{condition name: term indexes}`` of a variable's conditions beyond its single terms: ordinal and compound."""
+    term_names = variable.linguistic_variable_names()
+    sets = {}
+    if getattr(variable, 'ordinal', False):
+        sets.update((str(name), tuple(sorted(int(term) for term in terms)))
+                    for name, terms in fs._ordinal_sets(term_names).items())
+    sets.update((str(name), tuple(sorted(int(term) for term in terms))) for name, terms in getattr(variable, 'compound', ()))
+    return sets
 
 
 def check_shared_variables(rule_bases: list[rl.MasterRuleBase]) -> None:
@@ -227,18 +241,18 @@ def check_shared_variables(rule_bases: list[rl.MasterRuleBase]) -> None:
     and the same definition. A set is defined by its class and what makes it: the parameters of a Type-1 set
     (and the direction of a ramp), the category of a categorical set (Type-1 or Type-2), the factors of a product
     set, both membership functions and the lower height of an interval Type-2 set, and what the constructor
-    stores for a general Type-2 set. Numbers are compared exactly. The variables must also agree on their ordinal
-    conditions and their compound terms, which give the condition codes beyond the terms their meaning.
+    stores for a general Type-2 set (a set of another class by its ``membership_parameters``). Numbers are compared
+    exactly. Rule keys name a condition beyond the single terms (an ordinal condition such as ``at least Medium``,
+    or a compound term) by its name in each fit, so a name must cover the same terms in every fit that has it; the
+    fits may differ in which of those conditions they have (a loaded fit gets its ordinal conditions only when its
+    text uses one).
 
     Raises:
         ValueError: if some rule base differs from the first one; :class:`UndescribedSetError`, a ValueError, if
             one holds a fuzzy set of a class this check cannot describe (its message names the set and its class).
     """
     def variable_spec(var):
-        # The ordinal flag and the compound terms number the condition codes beyond the terms: fits that differ in
-        # them give one code two meanings.
-        return (str(var.name), [_set_spec(fz) for fz in var.linguistic_variables], bool(getattr(var, 'ordinal', False)),
-                [(str(name), tuple(int(term) for term in terms)) for name, terms in getattr(var, 'compound', ())])
+        return (str(var.name), [_set_spec(fz) for fz in var.linguistic_variables])
 
     # The spec of a variable object is derived once, and its comparison with the reference variable of its position
     # is made once. The reference is built apart from the others: a fit that holds the reference's own variables
@@ -262,6 +276,16 @@ def check_shared_variables(rule_bases: list[rl.MasterRuleBase]) -> None:
             same = compared[key]
         if not same:
             raise ValueError('The fits do not share linguistic variables, terms and membership parameters.')
+    meanings = {}
+    conditions = {}
+    for rb in rule_bases:
+        for position, var in enumerate(rb.antecedents):
+            if id(var) not in conditions:
+                conditions[id(var)] = (var, _condition_sets(var))  # holding var keeps its id from being reused
+            for name, terms in conditions[id(var)][1].items():
+                if meanings.setdefault((position, name), terms) != terms:
+                    raise ValueError(f'The fits do not share linguistic variables: the condition {name!r} of the variable '
+                                     f'{str(var.name)!r} covers different terms in two fits.')
 
 
 def consensus_rule_base(keys: list[tuple], template: rl.MasterRuleBase, X: np.array = None, y: np.array = None) -> rl.MasterRuleBase:
