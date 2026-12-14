@@ -50,8 +50,22 @@ Performance
     histogram of the draws: no resample is gathered or sorted. The random stream is unchanged.
   - All features of a node are searched in one batch.
   - Prediction sends a row only down the branches where it still carries weight.
-  - Measured on small and medium tasks at background priority, a default fit takes 0.24 to 0.70 of its
-    former time. Timings on idle cores are pending.
+  - Measured at background priority, a default fit takes 0.28 to 0.50 of its former time on three tasks of
+    1,500 to 6,000 rows, and fits with other depths, criteria and numbers of resamples on 7,000 to 20,000
+    rows take 0.24 to 0.70. Timings on idle cores are pending.
+- **FuzzyRulesClassifier** (mine, then select): the selected rules, their weights and the predictions are
+  identical to the bit, in both rule modes.
+
+  - The selection search scores a rule mask from its selected rules only, instead of multiplying every mask
+    by the whole samples-by-rules matrix. Problems under a few hundred samples keep the dense product, which
+    is faster there.
+  - A mask is scored once per search, and samples that fire the pool identically are scored as one.
+  - The pre-screen copies a class's positive columns once, not once per pick.
+  - Measured at background priority, the search takes 0.04 to 0.16 of its former time on four tasks of 500
+    to 8,000 rows, and a default fit 0.13 to 0.36 of its former time on six tasks of 400 to 8,000 rows
+    (0.68 to 0.73 on a wide task where mutual information dominates). Under 250 rows a fit takes about
+    what it took.
+    Timings on idle cores are pending.
 
 [3.5.0] - 2026-11-10
 ====================
