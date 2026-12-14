@@ -369,3 +369,46 @@ def test_prescreen_picks_what_a_plain_covering_loop_picks(iris_memberships):
     assert screened['terms'] == reference['terms'] and screened['features'] == reference['features']
     np.testing.assert_array_equal(screened['firing'], reference['firing'])
     np.testing.assert_array_equal(screened['weight'], reference['weight'])
+
+
+def _rows_of_class(pool, c):
+    rows = np.flatnonzero(pool['consequent'] == c)
+    return association._take(pool, rows) if rows.size else association._empty_pool()
+
+
+def _assert_same_pool(got, expected):
+    assert got['features'] == expected['features'] and got['terms'] == expected['terms']
+    for key in ('consequent', 'weight', 'confidence', 'support', 'quality'):
+        np.testing.assert_array_equal(got[key], expected[key])
+        assert got[key].dtype == expected[key].dtype
+    if expected['firing'] is None:
+        assert got['firing'] is None
+    else:
+        np.testing.assert_array_equal(got['firing'], expected['firing'])
+
+
+@pytest.mark.parametrize('prune, depth', [(False, 1), (False, 2), (False, 3), (True, 3), (True, 4)])
+@pytest.mark.parametrize('min_support, min_confidence, cap', [(0.0, 0.0, None), (0.0, 0.0, 2), (0.05, 0.5, 5),
+                                                              (0.0, 0.8, 3), (0.0, 1.01, None)])
+def test_only_class_returns_that_classs_rows_of_the_full_pool(iris_memberships, prune, depth, min_support,
+                                                              min_confidence, cap):
+    """Every class, including ones that store nothing (fallback rules) and ones with several trims."""
+    memberships, y = iris_memberships
+    kwargs = dict(max_conditions=depth, min_support=min_support, min_confidence=min_confidence,
+                  per_class_cap=cap, prune=prune)
+    full = association.mine_candidates(memberships, y, 3, **kwargs)
+
+    for c in range(3):
+        only = association.mine_candidates(memberships, y, 3, only_class=c, **kwargs)
+        _assert_same_pool(only, _rows_of_class(full, c))
+
+
+def test_only_class_when_no_rule_covers_anything_is_the_empty_pool():
+    y = np.arange(60) % 3
+    memberships = [np.zeros((3, 60)), np.zeros((2, 60))]    # not even the fallback finds a rule
+    kwargs = dict(max_conditions=2, min_support=0.0, min_confidence=0.0)
+
+    _assert_same_pool(association.mine_candidates(memberships, y, 3, **kwargs), association._empty_pool())
+    for c in range(3):
+        only = association.mine_candidates(memberships, y, 3, only_class=c, **kwargs)
+        _assert_same_pool(only, association._empty_pool())

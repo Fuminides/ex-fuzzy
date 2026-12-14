@@ -507,17 +507,19 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             local_memberships = [memberships[index] for index in local]
             # Mining depends on the features only: classes with the same features share one call.
             mined = shared.pop(local_features[c], None)
+            sole_user = mined is None and waiting[local_features[c]] == 1
             if mined is None:
-                mined = association.mine_candidates(
+                mined = association.mine_candidates(          # the other classes' rules are only needed if shared
                     local_memberships, y_index, n_classes, max_conditions=self._conditions(len(local)),
                     min_support=self.min_support, min_confidence=self.min_confidence,
-                    min_weight=self.tolerance)
+                    min_weight=self.tolerance, only_class=c if sole_user else None)
             waiting[local_features[c]] -= 1
             if waiting[local_features[c]]:
                 shared[local_features[c]] = mined
             own = np.flatnonzero(mined['consequent'] == c)
             if own.size:
-                mined = association._take(mined, own)         # a copy: the pool kept for the next class is not changed
+                if not sole_user:
+                    mined = association._take(mined, own)     # a copy: the pool kept for the next class is not changed
             else:
                 mined = association.best_rules_for_class(local_memberships, y_index, n_classes, c,
                                                          min(2, self._conditions(len(local))))

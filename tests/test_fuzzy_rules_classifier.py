@@ -1,5 +1,7 @@
 """Tests for FuzzyRulesClassifier and its fuzzy association rule engine."""
 
+import collections
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -512,11 +514,16 @@ def test_per_class_mining_is_the_union_of_one_mining_call_per_class(monkeypatch,
     model = FuzzyRulesClassifier(max_features=5, feature_selector=selector, n_gen=2, pop_size=10, random_state=0)
     calls = []
     original = association.mine_candidates
-    monkeypatch.setattr(association, 'mine_candidates', lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1])
+    monkeypatch.setattr(association, 'mine_candidates',
+                        lambda *args, **kwargs: (calls.append(kwargs.get('only_class')), original(*args, **kwargs))[1])
     model.fit(X, y)
     monkeypatch.undo()
     distinct = len({tuple(features.tolist()) for features in model.class_features_})
     assert len(calls) == distinct
+    users = collections.Counter(tuple(features.tolist()) for features in model.class_features_)
+    assert sorted(c for c in calls if c is not None) == sorted(
+        c for c, features in enumerate(model.class_features_) if users[tuple(features.tolist())] == 1)
+    assert calls.count(None) == sum(1 for count in users.values() if count > 1)   # a shared feature set is mined once, whole
     if n_classes == 2:
         assert distinct == 1                         # the two one-vs-rest labellings pick the same features
     if isinstance(selector, _RankingBySharedPair):
