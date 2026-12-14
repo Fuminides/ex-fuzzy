@@ -3527,12 +3527,11 @@ class FERL(BaseEstimator, ClassifierMixin):
             for child_name in list(node['children'].keys()):
                 self._remove_from_node_dict(node['children'][child_name])
 
+            # The subtree's leaves become one: count them before the children are dropped
+            self.tree_rules -= self._count_leaves(node) - 1
+
             # Remove children reference
             del node['children']
-
-            # Update tree rules count
-            leaves_removed = self._count_leaves(node)
-            self.tree_rules -= (leaves_removed - 1)
 
             # Recalculate prediction and probabilities for this new leaf
             membership = node['existing_membership']
@@ -3604,7 +3603,8 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         Returns:
             tuple[float, float]
-                The chosen alpha and its validation macro F1.
+                The chosen alpha and its validation macro F1. The model is left as the full tree pruned at that
+                alpha, so scoring the validation data again gives the same F1.
         """
         # First, build the full tree
         self.fit(X, y)
@@ -3644,18 +3644,18 @@ class FERL(BaseEstimator, ClassifierMixin):
         return best_alpha, best_score
 
     def _deep_copy_tree(self) -> dict:
-        """Create a deep copy of the current tree structure."""
-        import copy
-        return {
-            'root': copy.deepcopy(self._root),
-            'node_dict': copy.deepcopy(self.node_dict_access),
-            'tree_rules': self.tree_rules
-        }
+        """
+        Create a deep copy of the current tree structure.
+
+        The tree and ``node_dict_access`` are copied together, so the copy's dictionary holds the very node
+        objects of the copy's tree, as the model's own do.
+        """
+        root, node_dict = copy.deepcopy((self._root, self.node_dict_access))
+        return {'root': root, 'node_dict': node_dict, 'tree_rules': self.tree_rules}
 
     def _restore_tree(self, tree_backup: dict):
-        """Restore tree from backup."""
-        self._root = tree_backup['root']
-        self.node_dict_access = tree_backup['node_dict']
+        """Restore the tree from a backup, which is left as it was: the model gets a copy of it."""
+        self._root, self.node_dict_access = copy.deepcopy((tree_backup['root'], tree_backup['node_dict']))
         self.tree_rules = tree_backup['tree_rules']
         self._invalidate_leaf_cache()
 
