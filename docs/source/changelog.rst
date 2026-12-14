@@ -67,6 +67,20 @@ Performance
     what it took.
     Timings on idle cores are pending.
 
+Fixed
+-----
+- **Type-2 centroids**: ``centroid.consequent_centroid_r`` / ``_l`` and ``compute_centroid_t2_r`` / ``_l``
+  iterated until two estimates were equal as floats, with nothing bounding the loop. On ordinary Type-2 rule
+  bases the estimates cycled and ``RuleBaseT2.inference`` never returned, and for rule centroids that are not
+  sorted the value was not the Karnik-Mendel bound. The end points are now computed directly, by sorting the
+  centroids and evaluating every switch point. Values change where the old iteration was wrong; where it
+  converged they may move in the last bits.
+- **``mixture_search`` with optimised partitions**: the memo of the mixture objective was keyed on the rules
+  alone, so a candidate with the same rules over other fuzzy sets received another candidate's score (64 of
+  124 memo hits in a short fit, by up to 0.013 in macro F1). The key now holds the fuzzy sets the rules read.
+  Seeded fits with ``linguistic_variables`` given are unchanged to the bit; seeded fits with optimised
+  partitions change.
+
 [3.5.0] - 2026-11-10
 ====================
 
