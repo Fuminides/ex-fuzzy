@@ -17,7 +17,7 @@ import numpy as np
 from typing import Optional
 
 from . import rules
-from ._fitness import (_ClassMaskCache, _FiringCache, _LabelDomain, _as_score, _association,
+from ._fitness import (_ClassMaskCache, _ClassRows, _FiringCache, _LabelDomain, _as_score, _association,
                        _class_counts, _class_counts_encoded, _decoded_conditions, _dominance, _macro_f1,
                        _majority_class, _penalized_objective, remap_terms)
 
@@ -269,15 +269,123 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     consequents = consequents[keep]
     scores = _dominance(firing, y, consequents, mask_cache)
     association = _association(firing, scores, weights[keep], ds_mode)
-    prediction = consequents[np.argmax(association, axis=1)]
+    winners = np.argmax(association, axis=1)
+    best = np.max(association, axis=1)
+    prediction = consequents[winners]
+    prediction[best == 0.0] = _uncovered_class(y, n_classes, labels, allow_unknown)
+    return _objective(prediction, consequents, decoded.antecedents[keep], y, n_classes, labels, max_conditions,
+                      alpha, beta, pareto)
+
+
+def _uncovered_class(y: np.ndarray, n_classes: int, labels: Optional[_LabelDomain], allow_unknown: bool) -> int:
+    """The class predicted for a sample no rule fires on."""
     if allow_unknown:
-        uncovered = -1
-    else:
-        uncovered = _majority_class(y, n_classes) if labels is None else labels.majority
-    prediction[np.max(association, axis=1) == 0.0] = uncovered
+        return -1
+    return _majority_class(y, n_classes) if labels is None else labels.majority
+
+
+def _objective(prediction: np.ndarray, consequents: np.ndarray, antecedents, y: np.ndarray, n_classes: int,
+               labels: Optional[_LabelDomain], max_conditions: int, alpha: float, beta: float, pareto: bool):
+    """The penalised macro F1 of the predictions of the surviving rules."""
     counts = (_class_counts(y, prediction, n_classes) if labels is None
               else _class_counts_encoded(prediction, labels))
     covered = np.count_nonzero(np.bincount(consequents, minlength=n_classes))
-    conditions = _decoded_conditions(decoded.antecedents[keep])
+    conditions = _decoded_conditions(antecedents)
     return _as_score(_penalized_objective(_macro_f1(*counts), covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))
+
+
+def score_candidate_rule_major(decoded: _DecodedCandidate, term_row, n_samples: int, y: np.ndarray,
+                               class_rows: _ClassRows, n_classes: int, ds_mode: int, allow_unknown: bool,
+                               tolerance: float, alpha: float, beta: float,
+                               labels: Optional[_LabelDomain] = None, *, max_conditions: int,
+                               pareto: bool = False):
+    """
+    :func:`score_candidate` for a Type-1 candidate of condition rows, on a rule-major firing table.
+
+    ``term_row(feature, code)`` gives the membership row of a condition (see ``rules._rule_major_firing``), so only
+    the terms some rule reads are evaluated. The firing, the dominance, the association and the winners are
+    ``(rules, samples)`` tables and reductions that read each row as the sample-major code reads the same values,
+    so every sum, product and maximum is that of :func:`score_candidate`, bit for bit; the winner's value is read
+    where it is, instead of in a second maximum.
+    """
+    n_rules = len(decoded.consequents)
+    if n_rules == 0:
+        return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta, pareto))
+    y = np.asarray(y)
+    consequents = decoded.consequents
+    weights = decoded.weights if ds_mode == 2 else np.ones(n_rules)
+    table = rules._rule_major_firing(decoded.antecedents, term_row, n_samples)
+    scores = _dominance(table, y, consequents, rule_major=True, class_rows=class_rows)
+    if ds_mode == 1:
+        association = table
+    else:
+        association = table * (scores if ds_mode == 0 else weights)[:, None]
+    samples = np.arange(n_samples)
+    winners = np.argmax(association, axis=0)
+    best = association[winners, samples]
+    eligible = best != 0.0
+    correct = (consequents[winners] == y) & eligible
+    correct_wins = np.bincount(winners[correct], minlength=n_rules)
+    wins = np.bincount(winners[eligible], minlength=n_rules)
+    accuracy = np.divide(correct_wins, wins, out=np.zeros(n_rules), where=wins != 0)
+    # A NaN score is retained because 'NaN < tolerance' is False, as in score_candidate.
+    keep = ~(scores < tolerance) & (accuracy != 0.0)
+    if not keep.any():
+        return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta, pareto))
+    consequents = consequents[keep]
+    if not keep.all():
+        association = association[keep]
+        winners = np.argmax(association, axis=0)
+        best = association[winners, samples]
+    prediction = consequents[winners]
+    prediction[best == 0.0] = _uncovered_class(y, n_classes, labels, allow_unknown)
+    return _objective(prediction, consequents, decoded.antecedents[keep], y, n_classes, labels, max_conditions,
+                      alpha, beta, pareto)
+
+
+class _FitConstants:
+    """
+    What the rule-major evaluation of one problem reads that no chromosome changes, kept for the problem's rows:
+    the numeric columns clipped to the normalisation domain (the clip :meth:`fuzzyVariable._term_memberships`
+    applies to every decoded variable, whose domain is that of the problem), the crisp memberships of the
+    categorical variables, and the class masks and indexes of the labels.
+
+    Everything is built the first time a candidate reads it, kept read-only, and held up to ``max_bytes`` (a
+    column that does not fit is rebuilt per candidate, to the same values). It belongs to one ``X`` and one ``y``:
+    the problem makes a new one whenever it changes its rows.
+    """
+
+    __slots__ = ('X', 'y', 'minimum', 'maximum', 'categorical', 'categorical_variables', 'max_bytes', 'bytes',
+                 'columns', 'fixed', 'class_rows')
+
+    def __init__(self, X: np.ndarray, y: np.ndarray, minimum: np.ndarray, maximum: np.ndarray,
+                 categorical: Optional[np.ndarray], categorical_variables: dict,
+                 max_bytes: int = 128 * 2 ** 20) -> None:
+        self.X, self.y = X, y
+        self.minimum, self.maximum = minimum, maximum
+        self.categorical = categorical
+        self.categorical_variables = categorical_variables
+        self.max_bytes, self.bytes = max_bytes, 0
+        self.columns, self.fixed = {}, {}
+        self.class_rows = _ClassRows(y)
+
+    def term_row(self, variables: list, feature: int, code: int) -> np.ndarray:
+        """The membership row of condition ``code`` of ``feature``, on all the samples, read-only."""
+        if self.categorical is not None and self.categorical[feature]:
+            rows = self.fixed.get(feature)
+            if rows is None:
+                rows = self.categorical_variables[feature].compute_memberships(self.X[:, feature])
+                rows.flags.writeable = False
+                if self.bytes + rows.nbytes <= self.max_bytes:
+                    self.fixed[feature] = rows
+                    self.bytes += rows.nbytes
+            return rows[code]
+        column = self.columns.get(feature)
+        if column is None:
+            column = np.ascontiguousarray(np.clip(self.X[:, feature], self.minimum[feature], self.maximum[feature]))
+            column.flags.writeable = False
+            if self.bytes + column.nbytes <= self.max_bytes:
+                self.columns[feature] = column
+                self.bytes += column.nbytes
+        return variables[feature].linguistic_variables[code].membership(column)

@@ -113,6 +113,33 @@ class _ClassMaskCache:
         return mask
 
 
+class _ClassRows:
+    """
+    Fit-lifetime label constants of one problem: for each class, the mask ``y == k`` over the samples and the
+    indexes of its samples. Built lazily and kept read-only; ``y`` must not change while it is in use (a problem
+    that changes its rows makes a new one).
+    """
+
+    def __init__(self, y: np.ndarray) -> None:
+        self.y = np.asarray(y)
+        self.masks = {}
+        self.indexes = {}
+
+    def mask(self, consequent) -> np.ndarray:
+        mask = self.masks.get(consequent)
+        if mask is None:
+            mask = self.masks[consequent] = self.y == consequent
+            mask.flags.writeable = False
+        return mask
+
+    def index(self, consequent) -> np.ndarray:
+        index = self.indexes.get(consequent)
+        if index is None:
+            index = self.indexes[consequent] = np.flatnonzero(self.mask(consequent))
+            index.flags.writeable = False
+        return index
+
+
 class _FiringCache:
     """
     Bounded fit-local cache of one rule's firing column.
@@ -229,7 +256,8 @@ def _dominance_reference(firing: np.ndarray, y: np.ndarray, consequents: np.ndar
 
 
 def _dominance(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,
-               mask_cache: Optional[_ClassMaskCache] = None) -> np.ndarray:
+               mask_cache: Optional[_ClassMaskCache] = None, *, rule_major: bool = False,
+               class_rows: Optional[_ClassRows] = None) -> np.ndarray:
     """
     Grouped equivalent of :func:`_dominance_reference`.
 
@@ -238,6 +266,12 @@ def _dominance(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,
     the per-rule reference.  The T2 denominator is the one reduction whose
     reference operand is a strided ``(samples, 2)`` view; no vectorised form
     of it reproduced that summation order, so it keeps its per-rule call.
+
+    With ``rule_major`` a Type-1 ``firing`` is already the C-contiguous ``(rules, samples)`` table the reductions
+    run on, so the transposed copy is skipped. With ``class_rows`` (``y``'s constants, from
+    :class:`_ClassRows`) the masks and sample indexes of the classes are not rebuilt, and a class's firing values
+    are taken with ``np.take``: the same values, in the same order, in a contiguous array, so every row sums as
+    before. The layout is a flag, never inferred, because a square table is ambiguous.
     """
     n_rules = len(consequents)
     scores = np.empty(n_rules)
@@ -251,7 +285,7 @@ def _dominance(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,
             (np.sum(firing[:, index]) for index in range(n_rules)),
             dtype=np.float64, count=n_rules)
     else:
-        table = np.ascontiguousarray(firing.T)
+        table = firing if rule_major else np.ascontiguousarray(firing.T)
         denominator = np.sum(table, axis=1)
     consequents = np.asarray(consequents)
     # Rules arrive grouped by consequent, so each group is a contiguous run and
@@ -261,7 +295,10 @@ def _dominance(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,
         rows = slice(start, stop)
         width = stop - start
         consequent = consequents[start]
-        match = mask_cache.get(consequent) if mask_cache is not None else y == consequent
+        if class_rows is not None:
+            match = class_rows.mask(consequent)
+        else:
+            match = mask_cache.get(consequent) if mask_cache is not None else y == consequent
         if interval:
             support = (np.mean(lower[rows] * match, axis=1)
                        + np.mean(upper[rows] * match, axis=1)) / 2
@@ -272,7 +309,10 @@ def _dominance(firing: np.ndarray, y: np.ndarray, consequents: np.ndarray,
             numerator = np.sum(selected.reshape(width, -1), axis=1)
         else:
             support = np.mean(table[rows] * match, axis=1)
-            numerator = np.sum(np.ascontiguousarray(table[rows][:, match]), axis=1)
+            if class_rows is not None:
+                numerator = np.sum(np.take(table[rows], class_rows.index(consequent), axis=1), axis=1)
+            else:
+                numerator = np.sum(np.ascontiguousarray(table[rows][:, match]), axis=1)
         divisor = denominator[rows]
         confidence = np.divide(numerator, divisor, out=np.zeros(width),
                                where=divisor != 0)

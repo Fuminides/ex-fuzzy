@@ -2585,6 +2585,7 @@ class FitRuleBase(Problem):
         """Drop what was computed on the previous rows, but the cached scores if ``keep_scores``."""
         self.__dict__.pop('_label_domain_cache', None)
         self.__dict__.pop('_packed_memberships_cache', None)
+        self.__dict__.pop('_rule_major_cache', None)
         for name in ('_firing_cache',) if keep_scores else ('_fitness_cache', '_firing_cache'):
             cache = getattr(self, name, None)
             if cache is not None:
@@ -2652,15 +2653,24 @@ class FitRuleBase(Problem):
             x = np.array(list(x.values())).astype(int)
         except AttributeError:
             x = x.astype(int)
-        conditions = self._gathers_conditions()
+        rule_major = self._rule_major_route()
+        conditions = self._gathers_conditions() or rule_major
         decoded = arrfit.decode_rule_arrays(
             x, self.nRules, self.nAnts, self.X.shape[1], self.n_classes,
             term_counts, self.ds_mode, self._consequent_pointer(self.fuzzy_type),
             sparse=conditions)
+        if decoded is None and rule_major and not self._gathers_conditions():
+            # The condition rows decline genes the dense decoder scores: leave those to the dense route.
+            rule_major = conditions = False
+            decoded = arrfit.decode_rule_arrays(
+                x, self.nRules, self.nAnts, self.X.shape[1], self.n_classes,
+                term_counts, self.ds_mode, self._consequent_pointer(self.fuzzy_type), sparse=False)
         if decoded is None:
             return None
         if self._streamed_summation is not None:
             return self._streamed_array_score(x, decoded)
+        if rule_major:
+            return self._rule_major_score(x, decoded)
         packed = None
         if self.lvs is None and conditions:
             # Only the features some rule uses: their partitions and memberships, the same values.
@@ -2686,6 +2696,59 @@ class FitRuleBase(Problem):
             self.fuzzy_type == fs.FUZZY_SETS.t2, self._label_domain(),
             getattr(self, '_firing_cache', None), packed,
             max_conditions=self._max_conditions, pareto=self.pareto)
+
+    #: Rows from which the rule-major evaluation (``_rule_major_score``) is used. Both routes give the same scores
+    #: bit for bit, so the choice only moves time, and it is made on the problem's shape, never by timing. Measured
+    #: per candidate on 3 to 20 features and 10 to 60 rules: equal at 30 rows, quicker from 100 rows (1.1x to 1.5x
+    #: there, 1.5x at about 1,000 rows, 2.8x from 8,000), whatever the number of features.
+    rule_major_min_rows = 100
+
+    def _rule_major_route(self) -> bool:
+        """
+        Whether a candidate is scored by ``_rule_major_score``: Type-1 sets with optimised partitions of single
+        terms (no ordinal or compound conditions), numeric data, no streaming, and enough rows for the
+        rule-major table to beat the gather (see ``rule_major_min_rows``). Every other problem keeps the existing
+        routes.
+        """
+        if (self.lvs is not None or self.fuzzy_type != fs.FUZZY_SETS.t1 or self._streamed_summation is not None
+                or any(self.ordinal_variables) or self.compound_variables):
+            return False
+        X = self.X
+        if not isinstance(X, np.ndarray) or X.ndim != 2 or X.dtype.kind not in 'biuf':
+            return False
+        return len(X) >= self.rule_major_min_rows
+
+    def _rule_major_constants(self):
+        """The fit-constant inputs of ``_rule_major_score`` for the current rows, built on first use."""
+        constants = self.__dict__.get('_rule_major_cache')
+        if constants is None or constants.X is not self.X or constants.y is not self.y:
+            from . import _array_fitness as arrfit
+            minimum, maximum, _ = self._normalization_domain()
+            constants = arrfit._FitConstants(self.X, self.y, minimum, maximum, self.categorical_boolean_mask,
+                                             self.categorical_variables)
+            self._rule_major_cache = constants
+        return constants
+
+    def _rule_major_score(self, x: np.ndarray, decoded) -> Optional[float]:
+        """
+        ``_array_score`` for decoded condition rows on a rule-major firing table: only the partitions and the
+        terms some rule reads are built, from the clipped columns and categorical memberships kept once per
+        problem. Same scores as the gather route, bit for bit.
+        """
+        from . import _array_fitness as arrfit
+
+        if len(decoded.consequents) == 0:
+            variables = None
+        else:
+            features = decoded.antecedents.features
+            used = np.zeros(self.X.shape[1], dtype=bool)
+            used[features[features >= 0]] = True
+            variables = self._decode_antecedents(x, self.fuzzy_type, used)
+        constants = self._rule_major_constants()
+        return arrfit.score_candidate_rule_major(
+            decoded, lambda feature, code: constants.term_row(variables, feature, code), len(self.X), self.y,
+            constants.class_rows, self.n_classes, self.ds_mode, self.allow_unknown, self.tolerance, self.alpha_,
+            self.beta_, self._label_domain(), max_conditions=self._max_conditions, pareto=self.pareto)
 
     #: The array evaluation gathers each rule's conditions only (``rules._ConditionRows``), instead of a code per
     #: feature, when the rules are sparse or the features outnumber the antecedent slots of a rule (``nAnts``)
