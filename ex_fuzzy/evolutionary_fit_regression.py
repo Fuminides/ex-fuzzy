@@ -470,20 +470,28 @@ def _mamdani_defuzzify(
     Aggregate clipped consequents with max and return their centroids.
 
     ``min`` distributes over ``max``, so rules sharing an output set are first
-    collapsed to that set's strongest firing.  That keeps the aggregation
-    tensor proportional to the number of output sets rather than the number of
-    rules, which is what makes the fitness loop affordable.
+    collapsed to that set's strongest firing.  The clipped sets are then
+    folded into a running maximum, one ``(samples, universe)`` array at a time,
+    which keeps the memory proportional to the samples and the universe and
+    independent of the number of output sets and rules.
     """
     n_samples = firing.shape[0]
-    n_sets = output_curves.shape[0]
 
-    set_firing = np.zeros((n_samples, n_sets), dtype=float)
-    for set_ix in range(n_sets):
+    # Running maximum over the output sets that some rule names. A set no rule names clips its curve to
+    # min(curve, 0) = 0, which never raises a maximum of non-negative values, so it is left out; max and min
+    # are exact in any order, and ``aggregated`` is the same C-ordered (samples, universe) array as before.
+    aggregated = None
+    for set_ix in range(output_curves.shape[0]):
         members = consequent_ix == set_ix
-        if np.any(members):
-            set_firing[:, set_ix] = firing[:, members].max(axis=1)
-
-    aggregated = np.minimum(output_curves[None, :, :], set_firing[:, :, None]).max(axis=1)
+        if not np.any(members):
+            continue
+        clipped = np.minimum(output_curves[set_ix][None, :], firing[:, members].max(axis=1)[:, None])
+        if aggregated is None:
+            aggregated = clipped
+        else:
+            np.maximum(aggregated, clipped, out=aggregated)
+    if aggregated is None:
+        aggregated = np.zeros((n_samples, output_curves.shape[1]), dtype=float)
     mass = aggregated.sum(axis=1)
     prediction = np.full(n_samples, fallback, dtype=float)
     covered = mass > 1e-10

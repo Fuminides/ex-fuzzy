@@ -1093,3 +1093,47 @@ class TestPopulationDecode:
                 problem._evaluate(wrong, {})
         with pytest.raises(ValueError, match="chromosome must have shape"):
             problem._fast_predict(np.zeros((2, problem.n_var)))
+
+
+def _slow_mamdani(firing, consequent_ix, output_curves, universe, fallback):
+    """Max-min Mamdani centroids with the whole samples x sets x universe block, as the module first wrote it."""
+    set_firing = np.zeros((firing.shape[0], output_curves.shape[0]))
+    for set_ix in range(output_curves.shape[0]):
+        members = consequent_ix == set_ix
+        if members.any():
+            set_firing[:, set_ix] = firing[:, members].max(axis=1)
+    aggregated = np.minimum(output_curves[None, :, :], set_firing[:, :, None]).max(axis=1)
+    mass = aggregated.sum(axis=1)
+    prediction = np.full(firing.shape[0], fallback)
+    covered = mass > 1e-10
+    prediction[covered] = (aggregated[covered] @ universe) / mass[covered]
+    return prediction
+
+
+class TestMamdaniRunningMaximum:
+    """The aggregation by a running maximum over the output sets equals the block it replaced."""
+
+    @pytest.mark.parametrize("n_samples, n_universe", [(1, 5), (50, 1), (400, 101), (3, 2)])
+    def test_equals_the_block_formulation_bit_for_bit(self, n_samples, n_universe):
+        rng = np.random.default_rng(n_samples + n_universe)
+        universe = np.linspace(-2.0, 7.0, n_universe)
+        for trial in range(30):
+            n_rules, n_sets = int(rng.integers(1, 12)), int(rng.integers(2, 6))
+            curves = np.clip(rng.uniform(-0.3, 1.3, size=(n_sets, n_universe)), 0.0, 1.0)
+            curves[rng.random(curves.shape) < 0.3] = 0.0
+            firing = rng.uniform(size=(n_samples, n_rules))
+            firing[rng.random(firing.shape) < 0.5] = 0.0     # silent samples and silent rules
+            if trial % 5 == 0:
+                firing[:] = 0.0                              # nothing fires: every sample keeps the fallback
+            if trial % 7 == 0:
+                firing = np.asfortranarray(firing)           # the layout the objective hands over
+            consequent_ix = rng.integers(0, n_sets, size=n_rules)
+            if trial % 3 == 0:
+                consequent_ix[:] = consequent_ix[0]          # sets that no rule names
+            fast = evr._mamdani_defuzzify(firing, consequent_ix, curves, universe, 1.5)
+            assert fast.tobytes() == _slow_mamdani(firing, consequent_ix, curves, universe, 1.5).tobytes()
+
+    def test_no_rules_gives_the_fallback(self):
+        curves = np.array([[0.0, 1.0, 0.0]])
+        result = evr._mamdani_defuzzify(np.zeros((4, 0)), np.zeros(0, dtype=int), curves, np.arange(3.0), 2.5)
+        np.testing.assert_array_equal(result, np.full(4, 2.5))
