@@ -62,7 +62,12 @@ def rule_keys(mrule_base: rl.MasterRuleBase) -> list[tuple]:
         ValueError: if variable names, or term names within a variable, are not unique, since keys
             would then be ambiguous.
     """
-    names, term_names = _variable_names(mrule_base)
+    return _rule_keys(mrule_base, {})
+
+
+def _rule_keys(mrule_base: rl.MasterRuleBase, names_cache: dict) -> list[tuple]:
+    """:func:`rule_keys`, reusing the variable names already derived for the same list of variables in ``names_cache``."""
+    names, term_names = _cached_variable_names(mrule_base, names_cache)
     labels = [_plain(label) for label in mrule_base.get_consequents_names()]
     keys = set()
     for label, rule_base in zip(labels, mrule_base.rule_bases):
@@ -114,7 +119,12 @@ def pairwise_jaccard(rule_bases: list[rl.MasterRuleBase]) -> dict:
     """
     if len(rule_bases) < 2:
         raise ValueError('At least two rule bases are needed to compare rule sets.')
-    sets = [set(rule_keys(rb)) for rb in rule_bases]
+    names_cache = {}
+    return _jaccard_summary([set(_rule_keys(rb, names_cache)) for rb in rule_bases])
+
+
+def _jaccard_summary(sets: list[set]) -> dict:
+    """:func:`pairwise_jaccard` of rule bases given by their sets of keys."""
     values = np.array([_jaccard(sets[i], sets[j]) for i in range(len(sets)) for j in range(i + 1, len(sets))])
     return dict(n_pairs=len(values), mean=float(values.mean()), sd=float(values.std()),
                 min=float(values.min()), max=float(values.max()))
@@ -156,13 +166,32 @@ def check_shared_variables(rule_bases: list[rl.MasterRuleBase]) -> None:
     Raises:
         ValueError: if some rule base differs from the first one.
     """
-    def spec(mrule_base):
-        return [(str(var.name), [(str(fz.name), np.asarray(fz.membership_parameters, dtype=float).tolist())
-                                 for fz in var.linguistic_variables]) for var in mrule_base.antecedents]
+    def variable_spec(var):
+        return (str(var.name), [(str(fz.name), np.asarray(fz.membership_parameters, dtype=float).tolist())
+                                for fz in var.linguistic_variables])
 
-    reference = spec(rule_bases[0])
-    if any(spec(rb) != reference for rb in rule_bases[1:]):
-        raise ValueError('The fits do not share linguistic variables, terms and membership parameters.')
+    # The spec of a variable object is derived once, and its comparison with the reference variable of its position
+    # is made once. The reference is built apart from the others: a fit that holds the reference's own variables
+    # is compared with a fresh copy of their spec, as before (NaN parameters differ from themselves, and the
+    # floats of two builds are different objects).
+    reference = [variable_spec(var) for var in rule_bases[0].antecedents]
+    specs = {}
+    compared = {}
+    for rb in rule_bases[1:]:
+        variables = list(rb.antecedents)
+        for var in variables:
+            if id(var) not in specs:
+                specs[id(var)] = (var, variable_spec(var))  # holding var keeps its id from being reused
+        same = len(variables) == len(reference)
+        for position, var in enumerate(variables):
+            if not same:
+                break
+            key = (id(var), position)
+            if key not in compared:
+                compared[key] = specs[id(var)][1] == reference[position]
+            same = compared[key]
+        if not same:
+            raise ValueError('The fits do not share linguistic variables, terms and membership parameters.')
 
 
 def consensus_rule_base(keys: list[tuple], template: rl.MasterRuleBase, X: np.array = None, y: np.array = None) -> rl.MasterRuleBase:
@@ -243,7 +272,9 @@ def rule_set_stability_summary(rule_bases: list[rl.MasterRuleBase], pi: float = 
     if pi is not None and not 0.0 < pi <= 1.0:
         raise ValueError(f'pi must be in (0, 1], got {pi}.')
     check_shared_variables(rule_bases)
-    counts = _selection_counts(rule_bases)
+    names_cache = {}
+    keys_of_fits = [_rule_keys(rb, names_cache) for rb in rule_bases]  # derived once, for the counts and the Jaccard index
+    counts = _counts_of(keys_of_fits)
     n = len(rule_bases)
     frequencies = {key: count / n for key, count in counts.items()}
     rows = {key: dict(antecedents=key[0], consequent=key[1], count=counts[key], frequency=frequencies[key])
@@ -251,7 +282,7 @@ def rule_set_stability_summary(rule_bases: list[rl.MasterRuleBase], pi: float = 
     ordered = sorted(rows, key=lambda key: (-frequencies[key], *_key_order(key)))
     consensus = None if pi is None else [rows[key] for key in consensus_keys(frequencies, pi)]
     return dict(n_fits=n, n_empty_fits=sum(len(rb.get_rules()) == 0 for rb in rule_bases),
-                frequencies=[rows[key] for key in ordered], jaccard=pairwise_jaccard(rule_bases),
+                frequencies=[rows[key] for key in ordered], jaccard=_jaccard_summary([set(keys) for keys in keys_of_fits]),
                 pi=pi, consensus=consensus)
 
 
@@ -275,11 +306,25 @@ def _variable_names(mrule_base: rl.MasterRuleBase) -> tuple:
 def _selection_counts(rule_bases: list[rl.MasterRuleBase]) -> dict:
     if len(rule_bases) == 0:
         raise ValueError('No rule bases given.')
+    names_cache = {}
+    return _counts_of([_rule_keys(rule_base, names_cache) for rule_base in rule_bases])
+
+
+def _counts_of(keys_of_fits: list[list[tuple]]) -> dict:
     counts = {}
-    for rule_base in rule_bases:
-        for key in rule_keys(rule_base):  # distinct keys: a repeated rule counts once per fit
+    for keys in keys_of_fits:
+        for key in keys:  # distinct keys: a repeated rule counts once per fit
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _cached_variable_names(mrule_base: rl.MasterRuleBase, names_cache: dict) -> tuple:
+    """:func:`_variable_names`, derived once per list of variables (an error is raised again, never cached)."""
+    antecedents = mrule_base.antecedents
+    cached = names_cache.get(id(antecedents))
+    if cached is None:
+        cached = names_cache[id(antecedents)] = (antecedents, _variable_names(mrule_base))  # holding the list keeps its id
+    return cached[1]
 
 
 def _jaccard(a: set, b: set) -> float:

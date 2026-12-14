@@ -16,6 +16,7 @@ from ex_fuzzy import bootstrapping_test as bt
 from ex_fuzzy import eval_rules as evr
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
+from ex_fuzzy import pattern_stability as ps
 from ex_fuzzy import permutation_test as pt
 from ex_fuzzy import rules as rl
 from ex_fuzzy import utils
@@ -494,3 +495,190 @@ class TestNullRuleCache:
         cache = bt._NullRuleCache(X[keep], y[keep], lvs)
         with pytest.warns(RuntimeWarning):
             assert np.isnan(cache.quality(rule)) and np.isnan(bt.quality_metric_rule(rule, X[keep], y[keep], lvs))
+
+
+# ------------------------------------------------------------------------------------------------ pattern stability
+def _slow_check_shared_variables(rule_bases):
+    """check_shared_variables as it was: the whole spec of every fit, rebuilt for each."""
+    def spec(mrule_base):
+        return [(str(var.name), [(str(fz.name), np.asarray(fz.membership_parameters, dtype=float).tolist())
+                                 for fz in var.linguistic_variables]) for var in mrule_base.antecedents]
+
+    reference = spec(rule_bases[0])
+    if any(spec(rb) != reference for rb in rule_bases[1:]):
+        raise ValueError('The fits do not share linguistic variables, terms and membership parameters.')
+
+
+def _slow_summary(rule_bases, pi=None):
+    """rule_set_stability_summary as it was: the keys of every fit derived once for the counts, again for Jaccard."""
+    ps.check_shared_variables(rule_bases)
+    counts = {}
+    for rule_base in rule_bases:
+        for key in ps.rule_keys(rule_base):
+            counts[key] = counts.get(key, 0) + 1
+    n = len(rule_bases)
+    frequencies = {key: count / n for key, count in counts.items()}
+    rows = {key: dict(antecedents=key[0], consequent=key[1], count=counts[key], frequency=frequencies[key]) for key in counts}
+    ordered = sorted(rows, key=lambda key: (-frequencies[key], *ps._key_order(key)))
+    consensus = None if pi is None else [rows[key] for key in ps.consensus_keys(frequencies, pi)]
+    return dict(n_fits=n, n_empty_fits=sum(len(rb.get_rules()) == 0 for rb in rule_bases),
+                frequencies=[rows[key] for key in ordered], jaccard=ps.pairwise_jaccard(rule_bases), pi=pi, consensus=consensus)
+
+
+def _stability_fits(master, variant):
+    """Lists of rule bases that exercise the checks: shared variable objects, equal copies, and changes that must be seen."""
+    def trimmed(base, keep):
+        other = copy.copy(base)  # holds the same variable objects
+        other.rule_bases = [copy.copy(r) for r in base.rule_bases]
+        for r in other.rule_bases:
+            r.rules = list(r.get_rules())[:keep]
+        return other
+
+    def term(base, var, index):
+        return base.antecedents[var].linguistic_variables[index]
+
+    nan_base = copy.deepcopy(master)
+    params = np.array(term(nan_base, 1, 0).membership_parameters, dtype=float)
+    params.flat[0] = np.nan
+    term(nan_base, 1, 0).membership_parameters = params
+    renamed = copy.deepcopy(master)
+    term(renamed, 0, 0).name = 'another term'
+    moved = copy.deepcopy(master)
+    term(moved, -1, -1).membership_parameters = np.asarray(term(moved, -1, -1).membership_parameters, dtype=float) + 0.25
+    ragged = copy.deepcopy(master)
+    term(ragged, 1, 0).membership_parameters = [[1.0, 2.0], [3.0]]
+    both = copy.deepcopy(master)
+    term(both, 0, 0).name = 'another term'
+    term(both, 1, 0).membership_parameters = [[1.0, 2.0], [3.0]]
+    shorter = copy.deepcopy(master)
+    del shorter.antecedents[-1]
+    repeated = copy.copy(master)  # the first variable twice, the same objects otherwise
+    repeated.antecedents = [master.antecedents[0]] + list(master.antecedents[:1]) + list(master.antecedents[2:])
+    return {
+        'shared': [trimmed(master, 2), trimmed(master, 1), master, trimmed(master, 0)],
+        'copies': [copy.deepcopy(master) for _ in range(4)],
+        'same twice': [master, master],
+        'renamed term': [master, copy.deepcopy(master), renamed],
+        'moved parameter': [master, copy.deepcopy(master), moved],
+        'fewer variables': [master, shorter],
+        'a variable at two positions': [master, repeated],
+        'nan, shared objects': [nan_base, trimmed(nan_base, 1), trimmed(nan_base, 2)],
+        'nan, the same fit twice': [nan_base, nan_base],
+        'nan, copies': [nan_base, copy.deepcopy(nan_base)],
+        'ragged parameters in a later fit': [master, copy.deepcopy(master), ragged],
+        'ragged parameters in the reference': [ragged, master],
+        'mismatch, then ragged in another fit': [master, renamed, ragged],
+        'mismatch and ragged in the same fit': [master, both],
+    }[variant]
+
+
+STABILITY_VARIANTS = ['shared', 'copies', 'same twice', 'renamed term', 'moved parameter', 'fewer variables', 'a variable at two positions',
+                      'nan, shared objects', 'nan, the same fit twice', 'nan, copies', 'ragged parameters in a later fit',
+                      'ragged parameters in the reference', 'mismatch, then ragged in another fit',
+                      'mismatch and ragged in the same fit']
+
+
+def _raised(function, *args):
+    try:
+        return ('value', function(*args))
+    except Exception as error:  # noqa: BLE001
+        return ('error', type(error), str(error))
+
+
+class TestStabilitySummary:
+    """EVAL-15: the rule keys of a fit are derived once for the summary, the variables' spec once per variable."""
+
+    @pytest.fixture(params=[('t1', False), ('ordinal', True)], ids=['t1', 'ordinal'])
+    def shared_t1(self, request):
+        # The check reads membership_parameters, which interval and general Type-2 sets do not have.
+        return _hand_rule_base(fs.FUZZY_SETS.t1, request.param[1])
+
+    @pytest.mark.parametrize('fuzzy_type', [fs.FUZZY_SETS.t2, fs.FUZZY_SETS.gt2])
+    def test_other_fuzzy_types_fail_as_before(self, fuzzy_type):
+        master, _, _ = _hand_rule_base(fuzzy_type)
+        fits = [master, copy.deepcopy(master)]
+        assert _raised(ps.check_shared_variables, fits) == _raised(_slow_check_shared_variables, fits)
+        assert _raised(ps.check_shared_variables, fits)[0] == 'error'
+
+    @pytest.mark.parametrize('variant', STABILITY_VARIANTS)
+    def test_the_variables_check_decides_and_fails_as_before(self, shared_t1, variant):
+        master, _, _ = shared_t1
+        fits = _stability_fits(master, variant)
+        assert _raised(ps.check_shared_variables, fits) == _raised(_slow_check_shared_variables, fits)
+
+    def test_nan_parameters_are_not_equal_even_to_themselves(self, shared_t1):
+        # The shortcut "the fits hold the same variable objects, skip the check" would pass here; the check never did.
+        master, _, _ = shared_t1
+        for variant in ('nan, shared objects', 'nan, the same fit twice', 'nan, copies'):
+            with pytest.raises(ValueError, match='do not share'):
+                ps.check_shared_variables(_stability_fits(master, variant))
+
+    def test_the_summary_is_the_one_made_of_the_public_pieces(self, shared_t1):
+        master, _, _ = shared_t1
+        for variant in ('shared', 'copies', 'same twice'):
+            fits = _stability_fits(master, variant)
+            for pi in (None, 0.3, 0.5, 1.0):
+                assert ps.rule_set_stability_summary(fits, pi=pi) == _slow_summary(fits, pi)
+            summary = ps.rule_set_stability_summary(fits)
+            assert summary['jaccard'] == ps.pairwise_jaccard(fits)
+            assert {(row['antecedents'], row['consequent']): row['frequency'] for row in summary['frequencies']} \
+                == ps.selection_frequencies(fits)
+
+    @pytest.mark.parametrize('variant', ['duplicated variable names', 'duplicated term names'])
+    def test_ambiguous_names_still_fail_in_the_summary_and_the_pieces(self, shared_t1, variant):
+        master, _, _ = shared_t1
+        fits = [copy.deepcopy(master) for _ in range(3)]
+        for fit in fits:
+            if variant == 'duplicated variable names':
+                fit.antecedents[1].name = fit.antecedents[0].name
+            else:
+                fit.antecedents[0].linguistic_variables[1].name = fit.antecedents[0].linguistic_variables[0].name
+        for function in (ps.rule_set_stability_summary, ps.pairwise_jaccard, ps.selection_frequencies):
+            with pytest.raises(ValueError, match='must be unique'):
+                function(fits)
+
+    def test_the_names_are_derived_once_for_fits_that_share_their_variables(self, shared_t1, monkeypatch):
+        master, _, _ = shared_t1
+        fits = _stability_fits(master, 'shared')
+        calls = []
+        original = ps._variable_names
+        monkeypatch.setattr(ps, '_variable_names', lambda base: calls.append(base) or original(base))
+        ps.rule_set_stability_summary(fits)
+        assert len(calls) == 1  # the same list of variables in the four fits
+        calls.clear()
+        ps.rule_set_stability_summary(_stability_fits(master, 'copies'))
+        assert len(calls) == 4  # four lists of variables: one each, no longer two each
+        calls.clear()
+        ps.pairwise_jaccard(fits)
+        ps.selection_frequencies(fits)
+        assert len(calls) == 2
+
+    def test_the_rules_are_scanned_once_per_fit(self, shared_t1, monkeypatch):
+        master, _, _ = shared_t1
+        fits = _stability_fits(master, 'copies')
+        scanned = []
+        original = rl.MasterRuleBase.get_consequents_names
+        monkeypatch.setattr(rl.MasterRuleBase, 'get_consequents_names', lambda self: scanned.append(id(self)) or original(self))
+        ps.rule_set_stability_summary(fits)
+        assert sorted(scanned) == sorted(id(fit) for fit in fits)
+
+    def test_the_spec_of_a_variable_object_is_derived_once_for_the_reference_and_once_for_the_others(self, shared_t1, monkeypatch):
+        master, _, _ = shared_t1
+
+        class CountingNumpy:
+            asarray_calls = 0
+
+            def __getattr__(self, name):
+                return getattr(np, name)
+
+            def asarray(self, *args, **kwargs):
+                CountingNumpy.asarray_calls += 1
+                return np.asarray(*args, **kwargs)
+
+        terms = sum(len(var.linguistic_variables) for var in master.antecedents)
+        monkeypatch.setattr(ps, 'np', CountingNumpy())
+        ps.check_shared_variables(_stability_fits(master, 'shared'))
+        assert CountingNumpy.asarray_calls == 2 * terms  # it was 4 * terms: one spec per fit
+        CountingNumpy.asarray_calls = 0
+        ps.check_shared_variables([copy.deepcopy(master) for _ in range(4)])
+        assert CountingNumpy.asarray_calls == 4 * terms  # copies are different objects: each is derived
