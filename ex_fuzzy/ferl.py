@@ -926,12 +926,6 @@ class FERL(BaseEstimator, ClassifierMixin):
             existing_membership_sample = node['existing_membership']
 
         existing_membership = existing_membership_sample
-        father_path = node['father_path']
-        child_splits = node['child_splits']
-        # Combine paths: element-wise AND for each feature
-        actual_path = [np.logical_and(father_path[i], child_splits[i]) for i in range(len(father_path))]
-
-        n_features = len(self.fuzzy_partitions_)
         best_purity_improvement = float('-inf')
         best_feature = -1
         best_fuzzy_set = -1
@@ -948,66 +942,57 @@ class FERL(BaseEstimator, ClassifierMixin):
         # OPTIMIZATION: Use cached memberships instead of recomputing
         if sampled:
             # Compute memberships for sample
-            cached_memberships = {}
-            for feature_idx, fuzzy_var in enumerate(self.fuzzy_partitions_):
-                feature_memberships = np.zeros((len(fuzzy_var), X_sample.shape[0]))
-                for fz_idx, fuzzy_set in enumerate(fuzzy_var):
-                    feature_memberships[fz_idx] = fuzzy_set.membership(X_sample[:, feature_idx])
-                cached_memberships[feature_idx] = feature_memberships
+            cached_memberships = _membership_table(self.fuzzy_partitions_, X_sample)
         else:
             cached_memberships = self._get_cached_memberships(X_sample)
+        table = cached_memberships.table
 
-        # Every allowed fuzzy set of a feature is scored at once, with the arithmetic of compute_fuzzy_purity:
-        # the membership products, each candidate's total (a row sum in sample order) and each class's weight (a
-        # row sum over that class's samples, in sample order: a stable sort by class makes them contiguous), so
-        # every score is the same to the bit. NumPy sums a row in the order of a 1-D sum only in a C-contiguous
-        # array, hence the copies. Classes are those present in y_sample, as _weighted_gini_index.
+        # The allowed candidates (the father's path and the node's open splits) as rows of the membership table, in
+        # feature order and then fuzzy-set order.
+        flat = np.flatnonzero(np.concatenate(node['father_path']) & np.concatenate(node['child_splits']))
+
+        # The allowed candidates are scored in blocks, with the arithmetic of compute_fuzzy_purity: the membership
+        # products, each candidate's total (a row sum in sample order) and each class's weight (a row sum over that
+        # class's samples, in sample order: a stable sort by class makes them contiguous), so every score is the same
+        # to the bit. NumPy sums a row in the order of a 1-D sum only in a C-contiguous array (_row_sums checks
+        # it), hence the copies. Classes are those present in y_sample, as _weighted_gini_index.
         n = len(y_sample)
         if kept is None:
             father_purity = compute_fuzzy_purity(existing_membership, y_sample, self.coverage_threshold)
             y_codes = self._label_codes(y_sample)
-            order = np.argsort(y_codes, kind='stable')
-            present = np.unique(y_codes)
-            starts = np.searchsorted(y_codes[order], present)
-            ends = np.append(starts[1:], n)
-            scored = [None] * n_features
-        else:
-            y_codes, scored = kept
-        for feature in range(n_features):
-            allowed = np.flatnonzero(actual_path[feature])
-            if allowed.size == 0:
-                continue
-            if kept is None:
-                weighted = cached_memberships[feature][allowed] * existing_membership
-                totals = weighted.sum(axis=1)
-                by_class = np.ascontiguousarray(weighted[:, order])
-                class_weights = np.stack([np.ascontiguousarray(by_class[:, a:b]).sum(axis=1)
-                                          for a, b in zip(starts, ends)], axis=1)
-                coverage = totals / n
+            groups = _class_groups(y_codes)
+            # Indexed by table row; the entries of rows that are not allowed are never read.
+            improvement = np.empty(len(table))
+            coverage = np.empty(len(table))
+            step = max(1, _SCAN_BLOCK // n)
+            for lo in range(0, len(flat), step):
+                rows = flat[lo:lo + step]
+                weighted = table[rows]                           # a copy: the rows of the candidates
+                weighted *= existing_membership
+                totals = _row_sums(weighted)
+                class_weights = _class_sums(weighted, groups)
+                coverage[rows] = totals / n
                 with np.errstate(invalid='ignore', divide='ignore'):
-                    gini = 1.0 - np.sum((class_weights / totals[:, None]) ** 2, axis=1)
-                    purity = np.where((totals == 0) | (coverage < self.coverage_threshold), np.inf, gini)
-                    improvement = father_purity - purity
-                if scans is not None and not sampled:
-                    # Indexed by fuzzy set; the entries of sets that are not allowed are never read.
-                    kept_improvement = np.empty(len(cached_memberships[feature]))
-                    kept_coverage = np.empty(len(cached_memberships[feature]))
-                    kept_improvement[allowed], kept_coverage[allowed] = improvement, coverage
-                    scored[feature] = (kept_improvement, kept_coverage)
-            else:
-                improvement, coverage = scored[feature][0][allowed], scored[feature][1][allowed]
-            for position, fz_index in enumerate(allowed):  # the first strict maximum, in candidate order
-                if improvement[position] > best_purity_improvement:
-                    best_purity_improvement = float(improvement[position])
-                    best_feature = feature
-                    best_fuzzy_set = int(fz_index)
-                    best_coverage = float(coverage[position])
-        if kept is None and scans is not None and not sampled:
-            scans[node['name']] = (y_codes, scored)
+                    gini = 1.0 - _row_sums((class_weights / totals[:, None]) ** 2)
+                    purity = np.where((totals == 0) | (coverage[rows] < self.coverage_threshold), np.inf, gini)
+                    improvement[rows] = father_purity - purity
+            if scans is not None and not sampled:
+                scans[node['name']] = (y_codes, improvement, coverage)
+        else:
+            y_codes, improvement, coverage = kept
 
-        if best_feature != -1:
-            child_decision = self._majority_from_codes(
-                y_codes, cached_memberships[best_feature][best_fuzzy_set] * existing_membership)
+        # The first strict maximum in candidate order: an improvement that is NaN (inf - inf) or -inf is never taken.
+        if flat.size:
+            scores = improvement[flat]
+            ranked = np.where(np.isnan(scores), -np.inf, scores)
+            first = int(np.argmax(ranked))
+            if ranked[first] > -np.inf:
+                best_purity_improvement = float(scores[first])
+                best_row = flat[first]
+                best_feature = int(cached_memberships.feature[best_row])
+                best_fuzzy_set = int(cached_memberships.term[best_row])
+                best_coverage = float(coverage[best_row])
+                child_decision = self._majority_from_codes(y_codes, table[best_row] * existing_membership)
 
         if best_feature != -1:
             node['aux_purity_cache'] = {

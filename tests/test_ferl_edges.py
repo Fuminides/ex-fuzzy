@@ -1187,3 +1187,42 @@ def test_new_candidate_statics_equal_scoring_each_candidate_alone():
                         ferl_module.compute_fuzzy_purity(full, ctx["y_sample"], model.coverage_threshold)
                 else:
                     assert candidate.probabilities is None
+
+
+@pytest.mark.parametrize("block", [1, 700, 10 ** 7])
+@pytest.mark.parametrize("extra", [dict(), dict(coverage_threshold=0.08), dict(coverage_threshold=0.9)])
+def test_gini_scan_blocks_score_every_candidate_as_compute_fuzzy_purity_does(monkeypatch, block, extra):
+    """Blocks of one candidate, a few, and all of them: every kept improvement and coverage equals the per-candidate
+    functions to the bit (a NaN where father and candidate are both infinite), and so does the selection."""
+    X, y = _gini_data(n=300, seed=7)
+    kwargs = dict(n_partitions=4, max_rules=8, max_depth=4, min_improvement=-1.0, target_metric="purity",
+                  random_state=0, **extra)
+    model = FERL(**kwargs).fit(X, y, patience=8)
+    monkeypatch.setattr(ferl_module, "_SCAN_BLOCK", block)
+    memberships = model._get_cached_memberships(X)
+    model._gini_scans = {}
+    zero = {**model._root, "existing_membership": np.zeros(len(y)), "name": "zero"}
+    scanned = 0
+    for node in [zero, model._root, *model.node_dict_access.values()]:
+        if node["depth"] >= model.max_depth:
+            continue
+        improvement = model._node_purity_checks(node, X, y)
+        _, kept_improvement, kept_coverage = model._gini_scans[node["name"]]
+        father = ferl_module.compute_fuzzy_purity(node["existing_membership"], y, model.coverage_threshold)
+        best, choice = -np.inf, (-1, -1)
+        for feature, sets in enumerate(memberships.values()):
+            for index in range(len(sets)):
+                if node["father_path"][feature][index] and node["child_splits"][feature][index]:
+                    truth = sets[index] * node["existing_membership"]
+                    gain = father - ferl_module.compute_fuzzy_purity(truth, y, model.coverage_threshold)
+                    row = memberships.offsets[feature] + index
+                    assert (kept_improvement[row] == gain) or (np.isnan(gain) and np.isnan(kept_improvement[row]))
+                    assert kept_coverage[row] == ferl_module._calculate_coverage(truth, len(y))
+                    if gain > best:
+                        best, choice = gain, (feature, index)
+        assert improvement == best
+        aux = node["aux_purity_cache"]
+        assert (aux["feature"], aux["fuzzy_set"]) == choice
+        scanned += 1
+    assert scanned > 2
+    assert model._node_purity_checks(zero, X, y) == -np.inf and zero["aux_purity_cache"]["feature"] == -1
