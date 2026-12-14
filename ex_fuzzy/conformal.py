@@ -37,6 +37,41 @@ from . import evolutionary_fit as evf
 from . import rules
 
 
+#: Test samples above which the calibration scores of a class are sorted to count them; fewer are compared with every
+#: score (sorting costs more than comparing for a handful of samples).
+_SORT_ABOVE_SAMPLES = 32
+#: Elements of one block of comparisons of test scores with calibration scores.
+_COMPARISON_BLOCK = 2 ** 22
+#: Up to this many test scores, each is compared alone (building the matrix of comparisons costs more than it saves).
+_COMPARE_ONE_BY_ONE = 4
+#: Fewer test samples than this are handled by the loop over samples and classes (it is not slower for them).
+_LOOP_BELOW_SAMPLES = 3
+
+
+def _count_scores(cal_scores: np.ndarray, scores: np.ndarray, at_least: bool) -> np.ndarray:
+    """
+    For each score ``s`` of ``scores``, the number of calibration scores ``>= s`` (``at_least``) or ``<= s``.
+
+    The counts are integers, so they are the same whether made by comparing or by searching a sorted copy. The
+    sorted copy is used only for many samples and calibration scores without NaN; a NaN score is counted by no
+    comparison, and a NaN calibration score by none either, which the sorted copy would not do.
+    """
+    n_scores, n_cal = len(scores), len(cal_scores)
+    if n_scores > _SORT_ABOVE_SAMPLES and not np.isnan(cal_scores).any():
+        ordered = np.sort(cal_scores)
+        if at_least:
+            return n_cal - np.searchsorted(ordered, scores, side='left')
+        return np.where(np.isnan(scores), 0, np.searchsorted(ordered, scores, side='right'))
+    compare = np.greater_equal if at_least else np.less_equal
+    if n_scores <= _COMPARE_ONE_BY_ONE:
+        return np.array([np.count_nonzero(compare(cal_scores, s)) for s in scores], dtype=np.int64)
+    counts = np.empty(n_scores, dtype=np.int64)
+    block = max(1, _COMPARISON_BLOCK // max(n_cal, 1))
+    for start in range(0, n_scores, block):
+        counts[start:start + block] = np.count_nonzero(compare(cal_scores[None, :], scores[start:start + block, None]), axis=1)
+    return counts
+
+
 class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
     """
     Conformal prediction wrapper for fuzzy rule-based classifiers.
@@ -321,6 +356,17 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
         # Get soft scores for all classes
         nonconformity = self._class_nonconformity(X)  # (n_samples, n_classes)
 
+        p_values = self._class_p_values(nonconformity, n_classes, alpha)
+        if p_values is not None and p_values[0].shape[0] == n_samples:
+            # The p-values of every sample and class at once; the sets are built from the accepted pairs, row by row.
+            prediction_sets = [set() for _ in range(n_samples)]
+            labels = {}
+            for i, c in zip(*(index.tolist() for index in np.nonzero(p_values[0] > alpha))):
+                if c not in labels:
+                    labels[c] = self._class_label(c)
+                prediction_sets[i].add(labels[c])
+            return prediction_sets
+
         prediction_sets = []
         for i in range(n_samples):
             pred_set = set()
@@ -458,6 +504,43 @@ class ConformalFuzzyClassifier(ClassifierMixin, BaseEstimator):
         # P-value = proportion of calibration scores >= test score
         # Adding +1 to numerator and denominator for finite sample correction
         return (np.sum(cal_scores >= score) + 1) / (len(cal_scores) + 1)
+
+    def _class_p_values(self, nonconformity: np.ndarray, n_classes: int, alpha):
+        """
+        The conformal p-value of every sample for every class, as one ``(n_samples, n_classes)`` matrix, with the
+        classes that have no calibration scores (their p-value is 0.0) as a second, boolean, entry.
+
+        Each entry is the number :meth:`_compute_p_value` gives for that sample and class. Returns None when
+        that cannot be guaranteed (a subclass that changes how a p-value, a label or the scores are made, scores
+        that are not float64 arrays, an ``alpha`` that is not a plain number), and the callers then loop over the
+        samples and classes as :meth:`_compute_p_value` does.
+        """
+        if isinstance(nonconformity, np.ndarray) and len(nonconformity) < _LOOP_BELOW_SAMPLES:
+            return None
+        cls = type(self)
+        if (vars(self).keys() & {'_compute_p_value', '_class_label', '_class_nonconformity'}
+                or cls._compute_p_value is not ConformalFuzzyClassifier._compute_p_value
+                or cls._class_label is not ConformalFuzzyClassifier._class_label
+                or not isinstance(alpha, (int, float, np.integer, np.floating))):
+            return None
+        table = self._calibration_scores
+        if (not isinstance(table, dict) or not isinstance(nonconformity, np.ndarray) or nonconformity.dtype != np.float64
+                or nonconformity.ndim != 2 or nonconformity.shape[1] < n_classes):
+            return None
+
+        p_values = np.zeros((nonconformity.shape[0], n_classes))
+        absent = np.zeros(n_classes, dtype=bool)
+        for c in range(n_classes):
+            if c not in table:
+                absent[c] = True  # no calibration scores for the class: its p-value is 0.0
+                continue
+            cal_scores = table[c]
+            if not (isinstance(cal_scores, np.ndarray) and cal_scores.dtype == np.float64 and cal_scores.ndim == 1
+                    and len(cal_scores) > 0):
+                return None
+            # (#{s_i >= s} + 1) / (n + 1)
+            p_values[:, c] = (_count_scores(cal_scores, nonconformity[:, c], at_least=True) + 1) / (len(cal_scores) + 1)
+        return p_values, absent
 
     def _calibrate_rules(self, X_cal: np.ndarray, y_cal: np.ndarray):
         """Calibrate per-rule thresholds for rule-wise conformal prediction."""
