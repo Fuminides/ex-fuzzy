@@ -506,3 +506,21 @@ def test_large_nodes_with_heavily_tied_columns_match_the_plain_recursion():
     model = DeepFERL(random_state=1, max_depth=5, n_boot=10).fit(X, y)
     root, leaves, _ = _reference_fit(X, y, random_state=1, max_depth=5, n_boot=10)
     assert model.n_leaves_ == leaves and _same_tree(model.root_, root)
+
+
+@pytest.mark.parametrize("n_boot", [10, 25, 50])
+@pytest.mark.parametrize("budget", [1 << 21, 100, 1])
+def test_batched_resamples_equal_generator_choice_and_leave_the_generator_in_the_same_state(n_boot, budget):
+    """The shortcut relies on how NumPy's ``Generator.choice(..., p=...)`` works: compare it with NumPy itself."""
+    from ex_fuzzy import ferl_deep
+
+    for n_eff in (4, 5, 17, 100, 997, 3001):
+        for seed in range(3):
+            weights = np.random.default_rng(seed + 50).random(n_eff) ** 3 + 1e-6      # very unequal weights
+            pw = weights / weights.sum()
+            by_choice, batched = np.random.default_rng(seed), np.random.default_rng(seed)
+            expected = np.stack([by_choice.choice(n_eff, n_eff, p=pw) for _ in range(n_boot)])
+            got = np.concatenate(list(ferl_deep._resamples(batched, pw, n_boot, budget=budget)))
+            assert np.array_equal(got, expected)
+            assert batched.bit_generator.state == by_choice.bit_generator.state
+            assert batched.random() == by_choice.random()

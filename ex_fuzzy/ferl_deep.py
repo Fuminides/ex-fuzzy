@@ -91,6 +91,22 @@ def _feature_orders(XT):
     return orders.astype(np.int32) if XT.shape[1] < 2 ** 31 else orders
 
 
+def _resamples(rng, pw, n_boot, budget=1 << 21):
+    """
+    Blocks of the ``n_boot`` bootstrap resamples drawn with probabilities ``pw``, as rows of sample indices.
+
+    Equal to ``n_boot`` calls of ``rng.choice(len(pw), len(pw), p=pw)``, with the generator left in the same state:
+    ``choice`` draws ``len(pw)`` uniforms and looks each up in the cumulative distribution, and ``random((k, n))``
+    consumes the stream exactly as ``k`` calls of ``random(n)``. A block holds at most ``budget`` uniforms.
+    """
+    n_eff = len(pw)
+    cdf = pw.cumsum()
+    cdf /= cdf[-1]
+    block = max(1, budget // n_eff)
+    for first in range(0, n_boot, block):
+        yield cdf.searchsorted(rng.random((min(block, n_boot - first), n_eff)), side="right")
+
+
 def _ramp(x, center, h):
     """Membership of the 'below' branch: 1 at ``center - h``, 0 at ``center + h``."""
     return np.clip((center + h - x) / (2.0 * h), 0.0, 1.0)
@@ -262,11 +278,11 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         if self.width == "bootstrap":
             pw = wr / Wr
             thetas = []
-            for _ in range(self.n_boot):
-                idx = self._rng.choice(n_eff, n_eff, p=pw)
-                _g, tb = _best_cut(xr[idx], yr[idx], np.ones(n_eff), 1.0, float(n_eff), self.criterion)
-                if tb is not None:
-                    thetas.append(tb)
+            for block in _resamples(self._rng, pw, self.n_boot):
+                for idx in block:
+                    _g, tb = _best_cut(xr[idx], yr[idx], np.ones(n_eff), 1.0, float(n_eff), self.criterion)
+                    if tb is not None:
+                        thetas.append(tb)
             if len(thetas) < 2:
                 return self._leaf(w, W, cls)
             center, h = float(np.mean(thetas)), float(np.std(thetas))
