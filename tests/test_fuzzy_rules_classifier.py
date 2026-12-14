@@ -466,3 +466,67 @@ def test_a_callable_selector_is_called_once_per_class_and_never_reused():
     for c in range(2):
         scores = np.cos(np.arange(X.shape[1]) * (1 + 4 * (y == c)[0]))
         np.testing.assert_array_equal(model.class_features_[c], np.sort(np.argsort(-scores, kind='stable')[:4]))
+
+
+def _pool_per_class_one_call_each(model, memberships, y_index, n_classes):
+    """The pool of `_mine_per_class`, written as one `mine_candidates` call per class (no sharing)."""
+    position = {feature: index for index, feature in enumerate(model.selected_features_)}
+    pools = []
+    for c in range(n_classes):
+        local = [position[feature] for feature in model.class_features_[c]]
+        local_memberships = [memberships[index] for index in local]
+        mined = association.mine_candidates(
+            local_memberships, y_index, n_classes, max_conditions=model._conditions(len(local)),
+            min_support=model.min_support, min_confidence=model.min_confidence, min_weight=model.tolerance)
+        own = np.flatnonzero(mined['consequent'] == c)
+        if own.size:
+            mined = association._take(mined, own)
+        else:
+            mined = association.best_rules_for_class(local_memberships, y_index, n_classes, c,
+                                                     min(2, model._conditions(len(local))))
+        mined['features'] = [tuple(local[f] for f in features) for features in mined['features']]
+        pools.append(mined)
+    return association._merge(pools)
+
+
+class _RankingBySharedPair:
+    """Feature scores that rank the columns alike for the first two classes and the other way for the third."""
+
+    def __init__(self):
+        self.calls = 0
+        self.scores = None
+
+    def __call__(self, X, y):
+        self.calls += 1
+        if self.scores is None:
+            centred = X - X.mean(0)
+            self.scores = np.abs(centred.T @ (y - y.mean())) / (np.sqrt((centred ** 2).sum(0)) + 1e-12)
+        return -self.scores if self.calls == 3 else self.scores
+
+
+@pytest.mark.parametrize('n_classes, selector', [(2, 'mutual_info'), (3, 'mutual_info'), (3, _RankingBySharedPair),
+                                                 (5, 'mutual_info')])
+def test_per_class_mining_is_the_union_of_one_mining_call_per_class(monkeypatch, n_classes, selector):
+    X, y = _mixed_task(n_classes=n_classes, n_columns=14)
+    selector = selector() if callable(selector) else selector
+    model = FuzzyRulesClassifier(max_features=5, feature_selector=selector, n_gen=2, pop_size=10, random_state=0)
+    calls = []
+    original = association.mine_candidates
+    monkeypatch.setattr(association, 'mine_candidates', lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1])
+    model.fit(X, y)
+    monkeypatch.undo()
+    distinct = len({tuple(features.tolist()) for features in model.class_features_})
+    assert len(calls) == distinct
+    if n_classes == 2:
+        assert distinct == 1                         # the two one-vs-rest labellings pick the same features
+    if isinstance(selector, _RankingBySharedPair):
+        assert distinct == 2                         # two classes share a feature set, the third has its own
+
+    memberships = association.membership_matrices(model.linguistic_variables_, X[:, model.selected_features_])
+    y_index = np.unique(y, return_inverse=True)[1]
+    got = model._mine_per_class(memberships, y_index, n_classes)
+    expected = _pool_per_class_one_call_each(model, memberships, y_index, n_classes)
+
+    assert got['features'] == expected['features'] and got['terms'] == expected['terms']
+    for key in ('consequent', 'weight', 'confidence', 'support', 'quality', 'firing'):
+        np.testing.assert_array_equal(got[key], expected[key])
