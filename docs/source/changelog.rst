@@ -109,6 +109,29 @@ Performance
     0.95 to 0.97 times on 3,000 rows with 60 rules and 5 output sets. Timings on idle cores are pending.
   - The class attribute ``condition_gather_elements`` and the method ``_gathers_conditions`` of the regression
     problem are removed: the objective has one gather.
+- **Evaluation and statistics** (``eval_rules``, ``permutation_test``, ``bootstrapping_test``,
+  ``pattern_stability``, ``conformal``, ``persistence``, ``vis_rules``, ``eval_tools``). Every result, the
+  attributes left on the rules and the draws of the random generators are identical to the bit:
+
+  - Bootstrap intervals of rule support and confidence fire the rules once and resample the firing: 3.4 to
+    6.7 times quicker.
+  - The label permutation tests predict the original data once (2.1 to 3.6 times quicker; the rule-wise test
+    4.4 to 10.2), and the column permutation tests permute memberships, not the data (1.5 to 2.2).
+  - Random rules draw their antecedents in one call, and a null distribution computes each condition's
+    membership once: ``generate_null_distribution`` is 5 to 9.8 times quicker.
+  - ``rule_set_stability_summary`` derives the keys of each fit once: 1.3 to 1.4 times quicker with 2 fits,
+    2.2 to 2.4 with 30.
+  - Conformal prediction: ``calibrate`` fires the rule base once (1.4 to 1.6 times quicker); ``predict_set``
+    counts the calibration scores for all the samples at once (3 times quicker with 67 rows, 10 to 25 from
+    500 rows on); ``predict_set_with_rules`` builds its explanations for the rules that fire (3 to 13 times
+    quicker from 67 rows on).
+  - ``load_fuzzy_rules`` is 1.2 to 1.5 times quicker on printed models of 300 and 1,776 variables (a sparse
+    load where every rule has a modifier clause takes what it took), ``matrix_rule_base_form`` 16 to 117
+    times, ``filter_useless_columns`` 3 to 9 times from 11 columns on, and the report of ``eval_fuzzy_model``
+    1.2 to 1.3 times.
+  - Measured in CPU time at background priority on tasks of 133 to 3,000 rows; timings on idle cores are
+    pending. Calls that took under a millisecond (one or two samples, two fits, four columns, a handful of
+    loaded rules) take about what they took.
 - **Rule protocol** (``rule_report``, ``rule_evidence``) and imported models. Reports, evidence, p-values and
   the random stream are identical to the bit:
 
@@ -151,6 +174,9 @@ Performance
 
 Fixed
 -----
+- **Bootstrap statistics of a DataFrame**: ``evalRuleBase.bootstrap_support_rules`` and
+  ``bootstrap_confidence_rules``, and the confidence intervals built on them, raised ``KeyError`` when ``X``
+  was a DataFrame, because the rows drawn indexed the frame itself. They give the statistics of its values.
 - **Type-2 centroids**: ``centroid.consequent_centroid_r`` / ``_l`` and ``compute_centroid_t2_r`` / ``_l``
   iterated until two estimates were equal as floats, with nothing bounding the loop. On ordinary Type-2 rule
   bases the estimates cycled and ``RuleBaseT2.inference`` never returned, and for rule centroids that are not
