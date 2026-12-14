@@ -886,7 +886,9 @@ class FERL(BaseEstimator, ClassifierMixin):
         if self.backend == "cython":
             # Resolve at fit time: constructing/cloning an estimator needs no
             # compiler or extension, and the default backend stays dependency-free.
-            self._load_native_kernels()
+            kernels = self._load_native_kernels()
+        else:
+            kernels = None
 
         if self.fuzzy_partitions is None:
             if self.partition == "mdlp":
@@ -922,11 +924,15 @@ class FERL(BaseEstimator, ClassifierMixin):
         # fit fails half way.
         self._membership_cache = {}
         self._membership_source = X
+        # The compiled module is held for this fit only (it is not part of the model's state: a native model pickles).
+        if kernels is not None:
+            self._native_kernels = kernels
         try:
             self._build_tree(X, y, bad_cuts_limit=patience, index=self.target_metric)
         finally:
             self._membership_cache = {}
             self._membership_source = None
+            self.__dict__.pop('_native_kernels', None)
         return self
 
 
@@ -1293,12 +1299,11 @@ class FERL(BaseEstimator, ClassifierMixin):
     def _candidate_vote_codes(self, base_votes, membership, probabilities):
         """Class codes (positions in ``classes_``) of one simulated candidate's soft-vote predictions."""
         if self.backend == "cython":
-            kernels = self._load_native_kernels()
-            return kernels.added_vote_argmax(
-                np.ascontiguousarray(base_votes, dtype=np.float64),
-                np.ascontiguousarray(membership, dtype=np.float64),
-                np.ascontiguousarray(probabilities, dtype=np.float64),
-            )
+            # Inside a fit the module was resolved by fit. The arrays are contiguous float64 by construction (rows of
+            # the zero-initialised vote matrix, products of float64 vectors, a row of the class probabilities), and the
+            # kernel refuses anything else.
+            kernels = getattr(self, '_native_kernels', None) or self._load_native_kernels()
+            return kernels.added_vote_argmax(base_votes, membership, probabilities)
         votes = base_votes + membership[:, None] * probabilities[None, :]
         return np.argmax(votes, axis=1)
 
