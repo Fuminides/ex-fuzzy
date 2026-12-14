@@ -86,6 +86,31 @@ def _condition_code(variables: list, index: int, value_names: list, text: str, c
     return value_names.index(text)  # unknown value: the ValueError of a missing term
 
 
+def _recode_compound(old_variable, new_variable, index: int, rule_lists: list, current) -> None:
+    """
+    Gives the compound conditions already read for a variable the codes they have in the variable that replaced it.
+
+    A variable without ordinal conditions numbers its conditions as its terms, then its compound terms; with them,
+    as its terms, the ``at least`` and ``at most`` conditions, then its compound terms. The codes read before the
+    variable was replaced (``rule_lists``: the rules read so far, those of the rule bases already built too;
+    ``current``: the conditions of the rule being read, a list or a ``{feature: code}`` dict) would otherwise keep
+    the old numbering and could equal an ``at least`` code. The terms keep their codes.
+    """
+    old_size = old_variable.n_conditions() - len(old_variable.compound)  # the first compound code
+    new_size = new_variable.n_conditions() - len(new_variable.compound)
+    if old_size == new_size:
+        return
+    for rules_read in rule_lists:
+        for rule in rules_read:
+            if rule[index] >= old_size:
+                rule[index] = rule[index] - old_size + new_size
+    if isinstance(current, dict):
+        if current.get(index, -1) >= old_size:
+            current[index] = current[index] - old_size + new_size
+    elif current[index] >= old_size:
+        current[index] = current[index] - old_size + new_size
+
+
 def _compound_lines(fuzzy_variable) -> str:
     """The ``Compound;name;indexes`` lines of a variable's named compound terms (empty without any)."""
     return ''.join(f'{_COMPOUND_PREFIX}{name};' + ','.join(str(ix) for ix in indexes) + '\n'
@@ -263,8 +288,14 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
                 if antecedent_name not in variable_index:
                     raise ValueError(f'{antecedent_name!r} is not in list')
                 antecedent_index = variable_index[antecedent_name]
+                variable_read = fuzzy_variables[antecedent_index]
                 antecedent_value_index = _condition_code(
                     fuzzy_variables, antecedent_index, value_names[antecedent_name], antecedent_value, compound_names)
+                if fuzzy_variables[antecedent_index] is not variable_read:
+                    # The variable was replaced by a copy with ordinal conditions, which moves its compound codes.
+                    built = [] if mrule_base is None else [rule_base.rules for rule_base in mrule_base.rule_bases]
+                    _recode_compound(variable_read, fuzzy_variables[antecedent_index], antecedent_index,
+                                     built + [reconstructed_rules], init_rule_antecedents)
 
                 init_rule_antecedents[antecedent_index] = antecedent_value_index
                 if modifier_word is not None:
