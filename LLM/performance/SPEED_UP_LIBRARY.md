@@ -390,20 +390,20 @@ log), *decision* (waits for the maintainer).
 | [GA-17](speedup_audit/ga_classifier.md) | method change | measured | pymoo's import and set-up are charged to the first fit's time budget (cross-reference to HARN-08) | decision |
 | [GA-10](speedup_audit/ga_classifier.md) | bit-identical | code reading | `ExploreRuleBases` rebuilds fit-constant structures and firing columns for every candidate | open |
 | [GA-20](speedup_audit/ga_classifier.md) | method change | grid record, code reading | The growing-data schedule is tied to `n_gen`, so it cannot be used by an anytime run | decision |
-| [REG-01](speedup_audit/regression.md) | bit-identical | measured | gather the firing columns with `take` on a (terms, samples) table | open |
-| [REG-02](speedup_audit/regression.md) | bit-identical | measured | keep firing columns between candidates and gather each distinct rule once per population (B04, C01) | open |
-| [REG-03](speedup_audit/regression.md) | bit-identical | measured | decode the whole population at once (C01, first half) | open |
-| [REG-04](speedup_audit/regression.md) | bit-identical | measured | Mamdani aggregation with a running maximum instead of a samples x sets x universe block | open |
-| [REG-05](speedup_audit/regression.md) | bit-identical | measured | sufficient mode without the samples x rules winner matrix | open |
-| [REG-06](speedup_audit/regression.md) | bit-identical | measured | memoise repeated genotypes, across and within populations (B02, B03) | open |
+| [REG-01](speedup_audit/regression.md) | bit-identical | measured | gather the firing columns with `take` on a (terms, samples) table | done |
+| [REG-02](speedup_audit/regression.md) | bit-identical | measured | keep firing columns between candidates and gather each distinct rule once per population (B04, C01) | exact, not faster: dropped |
+| [REG-03](speedup_audit/regression.md) | bit-identical | measured | decode the whole population at once (C01, first half) | done |
+| [REG-04](speedup_audit/regression.md) | bit-identical | measured | Mamdani aggregation with a running maximum instead of a samples x sets x universe block | done |
+| [REG-05](speedup_audit/regression.md) | bit-identical | measured | sufficient mode without the samples x rules winner matrix | done |
+| [REG-06](speedup_audit/regression.md) | bit-identical | measured | memoise repeated genotypes, across and within populations (B02, B03) | done |
 | [REG-07](speedup_audit/regression.md) | bit-identical / rounding-only | measured | the `firing[covered]` copy before the product | open; part needs a decision |
-| [REG-08](speedup_audit/regression.md) | bit-identical | measured | clip the quotient before the masked assignment | open |
-| [REG-09](speedup_audit/regression.md) | bit-identical | measured | repeated-rule detection for `unique_antecedents` from row keys | open |
+| [REG-08](speedup_audit/regression.md) | bit-identical | measured | clip the quotient before the masked assignment | exact, not faster: dropped |
+| [REG-09](speedup_audit/regression.md) | bit-identical | measured | repeated-rule detection for `unique_antecedents` from row keys | done |
 | [REG-10](speedup_audit/regression.md) | bit-identical | measured, code reading | `predict` validates X three times and walks the rules in Python | open |
 | [REG-11](speedup_audit/regression.md) | bit-identical | code reading | the PyTorch objective does work it does not use (code reading only) | open |
 | [REG-12](speedup_audit/regression.md) | bit-identical | code reading | independent candidates on threads | open |
-| [REG-13](speedup_audit/regression.md) | bit-identical | measured | Mamdani output curves: one Python call per output set per candidate | open |
-| [REG-14](speedup_audit/regression.md) | bit-identical | code reading | candidates without an active rule (A09) | open |
+| [REG-13](speedup_audit/regression.md) | bit-identical | measured | Mamdani output curves: one Python call per output set per candidate | exact, not faster: dropped |
+| [REG-14](speedup_audit/regression.md) | bit-identical | code reading | candidates without an active rule (A09) | exact, not faster: dropped |
 | [REG-15](speedup_audit/regression.md) | bit-identical / rounding-only | code reading | memory per candidate and a streamed objective (C03) | open; part needs a decision |
 | [REG-16](speedup_audit/regression.md) | rounding-only / method change | code reading | numerics-changing options (listed, not recommended as exact) | decision |
 | [REG-17](speedup_audit/regression.md) | bit-identical | measured | `sklearn.metrics` is imported for one call in `score`, and again through `utils` | open |
@@ -561,6 +561,12 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | IMP-02 | 1ec3d2e | As above; the firing matrix, predictions and winners of imported trees and ensembles against the rules evaluated as rules. | Whole series: report 2.2x to 12.1x for trees of 30 to 400 leaves, 1.8x to 5.0x for ensembles, 1.1x to 3.1x for the other models; evidence 1.6x to 4.6x, 1.2x to 1.9x and 1.03x to 1.4x (CPU time, efficiency cores, one run each). |
 | 2026-12-14 | (hardening of PROT-01) | 6575df9 | The 30 models again; a column-major firing, one cut out of a larger array and a list give the report of the model's own matrix. | No measurable cost (scoring in four blocks, interleaved). |
 | 2026-12-14 | (FERL node list, a defect) | fa66e8f | 30 fits (16 fixed/CCI, 5 learned, 9 Gini; both backends, sampled, multiway, coverage, up to 60,000 rows): tree, every attribute and the predictions in the four modes against the old model with its node list rebuilt; pruned fits in the four modes against the old class patched to drop the list (37 identical, 3 raise the same error). | Not a speed item: 0.92x to 1.02x. |
+| 2026-12-14 | REG-01 | d140df7 | 55 whole fits of `BaseFuzzyRulesRegressor` per snapshot against 27242fd: every population the optimiser asked about and its objective values, every attribute of the fitted model, predictions on training and held-out rows, single chromosomes predicted alone (crisp and fuzzy, both rule modes, tolerance, ordinal, unique antecedents, sparse and dense rules, given partitions, 1 to 60 rules, 60 to 20,000 rows, 1 to 2,000 features; ten small problems that took the dense gather with 9 to 40 rules). The PyTorch objective on 22 problems x 3 chunkings, final state. | Whole fits against the commit before: crisp 1.06x to 2.50x, fuzzy 0.98x to 1.10x. |
+| 2026-12-14 | REG-03 | f53fd30 | As above. | Whole fits 1.03x to 1.46x. |
+| 2026-12-14 | REG-04 | ce34626 | As above. | The objective alone, fuzzy: 1.23x to 1.41x on four shapes, 1.03x at 200 x 8, 0.97x at 3,000 x 8 with 60 rules and 5 output sets (0.95x on the whole fit there). |
+| 2026-12-14 | REG-05 | 1aa4377 | As above. | Crisp sufficient fits 1.24x (800 x 10) and 1.52x (20,000 x 8). |
+| 2026-12-14 | REG-06 | db5eeb8 | As above. | Whole fits 1.02x to 1.17x; the objective alone 1.01x to 1.28x. Through this commit, whole fits 1.14x to 3.26x against the start of the wave. |
+| 2026-12-14 | REG-09 | d8912bf, tests c47ae5e, knob removed 442c4c4 | As above; 11 of the fits with `unique_antecedents`, two of them on wide data where the row comparison runs for every population. | The objective alone with `unique_antecedents`: 1.01x (10,000 x 8) to 1.54x (200 x 8). |
 | 2026-12-14 | (FERL S1, a defect) | 7ea29ae | `fit_with_pruning` against a reference from the old class: a deep copy of the whole model pruned and scored for every alpha (12 models x 4 modes, 48 equal in alpha, score, tree and predictions; 18 keep fewer leaves than the full tree); pruning called directly after predictions (24 of 24); 30 plain fits against HEAD. | Not a speed item: plain fits 0.99x to 1.08x; one deep copy of the tree per alpha tried. |
 | 2026-12-14 | (FERL learned options, a defect) | 66042c5 | 42 learned fits (7 configurations x 4 modes and 2 with `consistent_cci=False`) equal to the old soft fit; refused options and their neighbours; 30 plain fits against HEAD. | Not a speed item. |
 | 2026-12-14 | (FERL S2, a defect) | 91f3c1f, tests 1983fc9 | Leaf memberships against the old class used fresh for each call (10 models: quantile, MDLP and given partitions, learned ramps); a fit after lookups; whole-data tables built per fit counted for seven forms of X (one, before and after); 30 plain fits against HEAD; full suite 2617 passed. | Not a speed item. |
@@ -612,6 +618,16 @@ Notes on the log:
   that is what was measured; pruned fits were also affected in `'soft_gate'`, whose gate asks the tree for a node's
   children while the stale list still names the pruned ones. The oracle for pruned fits is the old class with
   `_build_tree`, `_prune_subtree` and `_restore_tree` patched to drop the list.
+- Regression wave: REG-02 (0.86x to 1.42x over six shapes, slower on three), REG-08 (0.97x to 1.04x) and REG-13 (0.98x
+  to 1.01x) were measured by the implementer and not kept. REG-14 was delivered and dropped here: 1.01x to 1.02x on
+  ordinary shapes, 1.06x to 1.11x only for one rule of one antecedent.
+- Regression wave: the firing matrix stays in the memory order the old gathers gave it (a transposed view of a rules
+  x samples buffer). A row-major copy changes the last bits of a row sum from eight rules on, which is why the old
+  dense gather of small problems was checked apart, with 9 to 40 rules.
+- Regression wave: 18 of 20 mutations failed a test. The other two (the clip taking the consequents of inactive
+  rules; integer keys left to wrap) each need a constructed case and got one (c47ae5e).
+- REG-06: the memory of scored chromosomes is right only while nothing but the genes changes during one `optimize`.
+  The regressor passes no data schedule; `LLM/DEVELOPMENT.md` records the rule.
 - FERL defects (7ea29ae, 66042c5, 91f3c1f): the new tests fail on HEAD's `ferl.py` (86 of 185) on the defects
   themselves. 13 of 15 mutations of the fixes failed a test; the other two (the table served for another array of
   the training shape during a fit; a fit starting from a table the model carries) are reached by no public call
