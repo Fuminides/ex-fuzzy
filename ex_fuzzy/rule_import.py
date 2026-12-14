@@ -255,6 +255,71 @@ class _Firing:
         self.members = []
 
 
+def _leaf_nodes(tree_) -> list:
+    """The leaf nodes of a scikit-learn tree, in the order of :func:`_tree_leaves` (left to right)."""
+    left, right = tree_.children_left.tolist(), tree_.children_right.tolist()
+    leaves, stack = [], [0]
+    while stack:
+        node = stack.pop()
+        if left[node] == right[node]:
+            leaves.append(node)
+        else:
+            stack.append(right[node])
+            stack.append(left[node])
+    return leaves
+
+
+class _LeafRouter:
+    """
+    Which rules an exact import of scikit-learn trees fires, found by descending the source trees.
+
+    The leaves of a tree partition the input space and each is a rule of the import, so the leaf a sample reaches
+    is the rule it fires (one per tree; the rules of an ensemble that two trees share are one rule). The firing of
+    the rules is then 0 or 1 at that rule and 0 elsewhere, which is what the rules' interval conditions compute: a
+    tree sends a sample left when ``x <= threshold`` on the float32 input, exactly the ``low < x <= high`` of the
+    leaf's intervals on the float64 value of that float32, except that an interval does not contain ``-inf`` where
+    ``low`` is ``-inf`` (see :meth:`RuleBasedClassifier._leaf_hits`).
+
+    ``parts`` holds, per tree, ``(tree_, columns, leaf_rules)``: the tree, the columns of the input it was fitted
+    on (None for all), and the rule of each leaf in the order of :func:`_tree_leaves` (-1 for a leaf that is no rule).
+    """
+
+    def __init__(self, parts: list, rules: list):
+        self.parts = parts
+        self.rules = tuple(rules)
+        self._rule_of_node = None
+
+    def holds(self, rules: list) -> bool:
+        """Whether ``rules`` are the very rules of the import (nobody pruned or replaced them since)."""
+        return len(rules) == len(self.rules) and all(a is b for a, b in zip(rules, self.rules))
+
+    def hits(self, prepared: np.ndarray) -> list:
+        """Per tree, the rule of the leaf each sample reaches (-1 where the leaf is no rule)."""
+        if self._rule_of_node is None:
+            self._rule_of_node = []
+            for tree_, _, leaf_rules in self.parts:
+                table = np.full(tree_.node_count, -1, dtype=np.int64)
+                table[_leaf_nodes(tree_)] = leaf_rules
+                self._rule_of_node.append(table)
+        out, shared = [], None
+        for (tree_, columns, _), table in zip(self.parts, self._rule_of_node):
+            if columns is None:
+                shared = np.ascontiguousarray(prepared, dtype=np.float32) if shared is None else shared
+                inputs = shared
+            else:
+                inputs = np.ascontiguousarray(prepared[:, columns], dtype=np.float32)
+            out.append(table[tree_.apply(inputs)])
+        return out
+
+    def matrix(self, hits: list) -> np.ndarray:
+        """The firing matrix: 1.0 where a sample reaches a rule's leaf, in some tree."""
+        firing = np.zeros((len(hits[0]), len(self.rules)))
+        for rules in hits:
+            rows = np.flatnonzero(rules >= 0)
+            firing[rows, rules[rows]] = 1.0
+        return firing
+
+
 class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
     """
     A fitted classifier that is nothing but a native rule base: the common form of every rule model.
@@ -268,6 +333,9 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         nclasses_: number of classes.
         fidelity_: set by a snapped import or a surrogate fit; how closely it follows its source.
     """
+
+    #: Set by an exact import of scikit-learn trees (:class:`_LeafRouter`); not part of the saved form.
+    _leaf_router = None
 
     def __init__(self, rule_base: rl.MasterRuleBase, classes=None, rule_distributions=None, input_dtype=None,
                  mixture: rule_mixture.RuleMixture = None, link: str = 'softmax'):
@@ -329,7 +397,7 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
     def firing(self, X) -> np.ndarray:
         """Firing strength of every rule on every sample, ``(n_samples, n_rules)``, in the order of
         ``rule_base.get_rules()``."""
-        return rule_mixture.rule_firing(self.rule_base, self._inputs(X))
+        return self._firing_matrix(self._inputs(X))
 
 
     def _priors(self) -> np.ndarray:
@@ -349,8 +417,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         X = self._inputs(X)
         rows = rl.FIRING_BLOCK_BYTES // (8 * max(len(self.rule_base.get_rules()), 1))
         if rows >= X.shape[0]:
-            return self.mixture.scores(rule_mixture.rule_firing(self.rule_base, X))
-        return np.concatenate([self.mixture.scores(rule_mixture.rule_firing(self.rule_base, X[start:stop]))
+            return self.mixture.scores(self._firing_matrix(X))
+        return np.concatenate([self.mixture.scores(self._firing_matrix(X[start:stop]))
                                for start, stop in rl._block_bounds(X.shape[0], rows)])
 
 
@@ -358,7 +426,7 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         """What each rule adds to each class score of an additive model, ``(n_samples, n_rules, n_classes)``."""
         if self.mixture is None:
             raise ValueError('Only an additive model (one with a mixture) has rule contributions.')
-        return self.mixture.contributions(rule_mixture.rule_firing(self.rule_base, self._inputs(X)))
+        return self.mixture.contributions(self._firing_matrix(self._inputs(X)))
 
 
     def predict(self, X) -> np.ndarray:
@@ -367,7 +435,11 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         0 takes the most probable class of the priors)."""
         if self.mixture is not None:
             return self._labels_from_scores(self.decision_scores(X))
-        return self.classes_[self.rule_base.winning_rule_predict(self._inputs(X))]
+        prepared = self._inputs(X)
+        winners = self._routed_winners(prepared)
+        if winners is not None:
+            return self.classes_[self.rule_base._winning_consequents(winners, False)]
+        return self.classes_[self.rule_base.winning_rule_predict(prepared)]
 
 
     def predict_proba(self, X) -> np.ndarray:
@@ -384,7 +456,9 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         if len(self.rule_base.get_rules()) == 0:
             return np.tile(self._priors(), (X.shape[0], 1))
         if self.rule_distributions is not None:
-            winners, _ = self.rule_base._winning_rules(X)
+            winners = self._routed_winners(X)
+            if winners is None:
+                winners, _ = self.rule_base._winning_rules(X)
             table = np.vstack([np.asarray(self.rule_distributions, dtype=float), self._priors()])
             return table[winners]
 
@@ -423,13 +497,58 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         if not self.rule_base.get_rules():
             empty = np.zeros((n_samples, 0))
             return _Firing(prepared, empty, empty)
+        hits = self._leaf_hits(prepared)
         if firing is not None and self.rule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
-            return _Firing(prepared, firing, firing)
-        raw = self.rule_base.compute_firing_strengths(prepared)
-        matrix = np.asarray(raw, dtype=float)
-        if matrix.ndim > 2:  # as rule_mixture.rule_firing: interval strengths are averaged
-            matrix = matrix.reshape(matrix.shape[0], matrix.shape[1], -1).mean(axis=2)
-        return _Firing(prepared, raw, matrix)
+            fired = _Firing(prepared, firing, firing)
+        elif hits is not None:
+            matrix = self._leaf_router.matrix(hits)
+            fired = _Firing(prepared, matrix, matrix)
+        else:
+            raw = self.rule_base.compute_firing_strengths(prepared)
+            matrix = np.asarray(raw, dtype=float)
+            if matrix.ndim > 2:  # as rule_mixture.rule_firing: interval strengths are averaged
+                matrix = matrix.reshape(matrix.shape[0], matrix.shape[1], -1).mean(axis=2)
+            fired = _Firing(prepared, raw, matrix)
+        if hits is not None and self._routes_winners():
+            fired.derived['winners'] = hits[0]
+        return fired
+
+
+    def _leaf_hits(self, prepared: np.ndarray):
+        """The rule each sample reaches in each source tree, or None when the rules must be evaluated: the model
+        did not come from an exact import of trees, or its rules, inference or inputs are no longer the import's."""
+        router = getattr(self, '_leaf_router', None)
+        if (router is None or prepared.shape[0] == 0 or not router.holds(self.rule_base.get_rules())
+                or self.input_dtype is None or np.dtype(self.input_dtype) != np.float32
+                or self.rule_base.fuzzy_type() != fs.FUZZY_SETS.t1
+                # An interval (-inf, high] does not contain -inf, the walk of a tree does: that sample fires nothing.
+                or prepared.min() == -np.inf):
+            return None
+        return router.hits(prepared)
+
+
+    def _routes_winners(self) -> bool:
+        """Whether the rule a sample reaches in the one source tree is its winning rule: the rules are the leaves of a
+        single tree (so they never overlap) and a firing rule wins whatever its weight (``ds_mode`` 1)."""
+        router = getattr(self, '_leaf_router', None)
+        return (router is not None and len(router.parts) == 1 and self.mixture is None
+                and self.rule_base.ds_mode == 1)
+
+
+    def _routed_winners(self, prepared: np.ndarray):
+        """The winning rule of each sample from the source tree, or None where the rules must be evaluated."""
+        if not self._routes_winners():
+            return None
+        hits = self._leaf_hits(prepared)
+        return None if hits is None else hits[0]
+
+
+    def _firing_matrix(self, prepared: np.ndarray) -> np.ndarray:
+        """``rule_mixture.rule_firing`` of the rule base on prepared inputs (see :meth:`_leaf_hits`)."""
+        hits = self._leaf_hits(prepared)
+        if hits is None:
+            return rule_mixture.rule_firing(self.rule_base, prepared)
+        return self._leaf_router.matrix(hits)
 
 
     def _scores_from(self, firing: np.ndarray) -> np.ndarray:
@@ -541,7 +660,7 @@ def _relabeled(model: RuleBasedClassifier, classes) -> RuleBasedClassifier:
     """``model`` (sharing its rules) with other labels for its classes."""
     out = RuleBasedClassifier(model.rule_base, classes=np.asarray(classes), rule_distributions=model.rule_distributions,
                               input_dtype=model.input_dtype, mixture=model.mixture, link=model.link)
-    for name in ('source_', 'fidelity_', 'dropped_linear_terms_'):
+    for name in ('source_', 'fidelity_', 'dropped_linear_terms_', '_leaf_router'):
         if hasattr(model, name):
             setattr(out, name, getattr(model, name))
     return out
@@ -828,8 +947,13 @@ def _import_leaves(tree_, classes, X, y, feature_names, class_names, partitions,
         master, order = rule_base_from_intervals(
             list(zip(conditions, consequents)), n_features, n_classes, feature_names=feature_names,
             class_names=class_names, class_priors=_distributions(root_values)[0])
-        return RuleBasedClassifier(master, classes=classes, rule_distributions=distributions[order],
-                                   input_dtype=np.float32)
+        model = RuleBasedClassifier(master, classes=classes, rule_distributions=distributions[order],
+                                    input_dtype=np.float32)
+        leaf_rules = np.full(len(conditions), -1, dtype=np.int64)
+        leaf_rules[order] = np.arange(len(order))
+        if len(order) and (leaf_rules >= 0).all():  # every leaf is a rule of its own
+            model._router_parts = [(tree_, None, leaf_rules)]
+        return model
 
     if X is None:
         raise ValueError('A snapped import needs reference data X: it decides which linguistic condition '
@@ -901,6 +1025,15 @@ def _with_rule_format(model: RuleBasedClassifier, rule_format: str) -> RuleBased
     a small model and sparse for a large one."""
     if rule_format != 'auto':
         model.rule_base.set_rule_format(rule_format)
+    return _with_router(model)
+
+
+def _with_router(model: RuleBasedClassifier) -> RuleBasedClassifier:
+    """``model``, an exact import of trees, with the router that finds its rules by descending them. Called once its
+    rules are final: the router is only used while they are the very rules it was made for."""
+    parts = model.__dict__.pop('_router_parts', None)
+    if parts is not None:
+        model._leaf_router = _LeafRouter(parts, model.rule_base.get_rules())
     return model
 
 
@@ -936,9 +1069,17 @@ def additive_rule_classifier(weighted_rules: list, intercept, n_features: int, c
         (their weights add up) and a rule without conditions goes into the bias, so the model can have
         fewer rules than were given. Each rule is filed under the class of its largest weight.
     """
+    return _additive_with_origin(weighted_rules, intercept, n_features, classes, link, feature_names, input_dtype,
+                                 rule_format)[0]
+
+
+def _additive_with_origin(weighted_rules: list, intercept, n_features: int, classes, link: str, feature_names: list,
+                          input_dtype, rule_format: str) -> tuple:
+    """:func:`additive_rule_classifier`, and for each rule given the rule of the model it became (-1: the bias),
+    which the router of an import of trees needs (-2: a rule that was dropped as a duplicate)."""
     intercept = np.array(intercept, dtype=float)
     n_classes = len(intercept)
-    merged = {}
+    merged, position_of, positions = {}, {}, []  # positions: the merged rule each given rule went into, -1 for the bias
     for conditions, weights in weighted_rules:
         weights = np.asarray(weights, dtype=float)
         if weights.shape != (n_classes,):
@@ -947,8 +1088,10 @@ def additive_rule_classifier(weighted_rules: list, intercept, n_features: int, c
                       if not (np.isinf(low) and np.isinf(high))}
         if not conditions:
             intercept = intercept + weights
+            positions.append(-1)
             continue
         key = tuple(sorted(conditions.items()))
+        positions.append(position_of.setdefault(key, len(position_of)))
         merged[key] = merged[key] + weights if key in merged else weights
     interval_rules = [(dict(key), int(np.argmax(weights))) for key, weights in merged.items()]
     class_names = None if classes is None else [value.item() if hasattr(value, 'item') else value
@@ -956,8 +1099,13 @@ def additive_rule_classifier(weighted_rules: list, intercept, n_features: int, c
     master, order = rule_base_from_intervals(interval_rules, n_features, n_classes, feature_names=feature_names,
                                              class_names=class_names, rule_format=rule_format)
     coef = np.array(list(merged.values()), dtype=float).reshape(len(merged), n_classes)[order]
-    return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
-                               mixture=_given_mixture(coef, intercept, master))
+    model = RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
+                                mixture=_given_mixture(coef, intercept, master))
+    rule_of_position = np.full(len(merged), -1, dtype=np.int64)
+    rule_of_position[order] = np.arange(len(order))
+    positions = np.array(positions, dtype=np.int64)
+    rule_of = rule_of_position[np.maximum(positions, 0)]
+    return model, np.where(positions < 0, -1, np.where(rule_of < 0, -2, rule_of))  # -2: a rule dropped as a duplicate
 
 
 #: Sets a rule-form variable holds as they are: they have no domain, so the variable does not clip its inputs.
@@ -1338,9 +1486,10 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
     if feature_names is None and hasattr(model, 'feature_names_in_'):
         feature_names = list(model.feature_names_in_)
 
-    weighted = []
+    weighted, grown = [], []  # grown: ``(tree_, columns)`` of each tree whose leaves were added to ``weighted``, in order
     if hasattr(model, 'estimator_weights_'):
         weighted, intercept = adaboost_rules(model, _tree_regions)
+        grown = [(estimator.tree_, None) for estimator in model.estimators_]
         link = 'softmax'
     elif hasattr(model, 'learning_rate') and isinstance(trees, np.ndarray):
         # Boosting: estimators_[stage, k] adds learning_rate * leaf value to the raw score of class k.
@@ -1351,6 +1500,7 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
         for stage in trees:
             for column, tree in zip(columns, stage):
                 conditions, leaf_values, _ = _tree_leaves_raw(tree.tree_)
+                grown.append((tree.tree_, None))
                 for rule_conditions, value in zip(conditions, leaf_values):
                     weights = np.zeros(n_classes)
                     weights[column] = model.learning_rate * value
@@ -1369,6 +1519,7 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
         for position, tree in enumerate(trees):
             features = None if subsets is None else np.asarray(subsets[position])
             weighted += _bagged_shares(tree, features, n_classes, len(trees))
+            grown.append((tree.tree_, features))
         intercept, link = np.zeros(n_classes), 'identity'
     else:
         raise TypeError(f'{type(model).__name__} is not a supported ensemble.')
@@ -1376,8 +1527,22 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
     if partitions is not None:
         return _with_rule_format(_snapped_ensemble([conditions for conditions, _ in weighted], classes, partitions,
                                                    X, model, mixture_C, non_negative), rule_format)
-    return additive_rule_classifier(weighted, intercept, n_features, classes=classes, link=link,
-                                    feature_names=feature_names, input_dtype=np.float32, rule_format=rule_format)
+    imported, rule_of_given = _additive_with_origin(weighted, intercept, n_features, classes, link, feature_names,
+                                                    np.float32, rule_format)
+    imported._router_parts = _ensemble_router_parts(grown, rule_of_given)
+    return _with_router(imported)
+
+
+def _ensemble_router_parts(grown: list, rule_of_given: np.ndarray):
+    """``(tree_, columns, leaf_rules)`` of each tree of an exact ensemble import (see :class:`_LeafRouter`), or None
+    when the leaves of the trees are not the rules given, in order."""
+    if sum(tree_.n_leaves for tree_, _ in grown) != len(rule_of_given) or (rule_of_given < -1).any():
+        return None
+    parts, start = [], 0
+    for tree_, columns in grown:
+        parts.append((tree_, columns, rule_of_given[start:start + tree_.n_leaves]))
+        start += tree_.n_leaves
+    return parts
 
 
 def _probe_inputs(n_features: int) -> np.ndarray:

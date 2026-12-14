@@ -2,6 +2,8 @@
 Tests for ex_fuzzy.rule_import: exact and snapped imports of crisp rule models as native rule bases,
 the probability surrogate, and the evaluation tools on imported rule bases.
 """
+import copy
+
 import numpy as np
 import pytest
 from sklearn.datasets import load_iris, load_wine
@@ -401,3 +403,105 @@ def test_a_model_without_rules_still_answers_the_protocol(wine):
     assert fired.matrix.shape == (len(X), 0)
     assert np.array_equal(model._predict_of(fired), model.predict(X))
     assert np.array_equal(model._proba_of(fired), model.predict_proba(X))
+
+
+def _tie_probes(X, trees):
+    """Rows on both sides of the float32 value of every threshold, and infinities."""
+    rng = np.random.default_rng(0)
+    rows = [X, X + rng.normal(scale=X.std(axis=0) * 0.3, size=X.shape)]
+    for tree_ in trees:
+        for feature, threshold in zip(tree_.feature[tree_.feature >= 0], tree_.threshold[tree_.feature >= 0]):
+            edge = np.float32(threshold)
+            for value in (edge, np.nextafter(edge, np.float32(np.inf)), np.nextafter(edge, np.float32(-np.inf)),
+                          np.nextafter(threshold, np.inf), np.nextafter(threshold, -np.inf)):
+                row = X[rng.integers(0, len(X))].copy()
+                row[feature] = value
+                rows.append(row[None, :])
+    extremes = X[:5].copy()
+    extremes[0, :], extremes[1, 0], extremes[2, :], extremes[3, 1] = np.inf, -np.inf, -np.inf, 1e300
+    return np.vstack(rows + [extremes])
+
+
+def _routed_models(X, y):
+    from sklearn.ensemble import BaggingClassifier
+    binary = (X > np.median(X, axis=0)).astype(float)[:, :4]  # few distinct values: boosting repeats its stumps
+    return dict(
+        tree=(ri.import_tree(DecisionTreeClassifier(random_state=0).fit(X, y)), X),
+        shallow_tree=(ri.import_tree(DecisionTreeClassifier(max_depth=1, random_state=0).fit(X, y)), X),
+        best_first_tree=(ri.import_tree(DecisionTreeClassifier(max_leaf_nodes=7, random_state=0).fit(X, y)), X),
+        sparse_tree=(ri.import_tree(DecisionTreeClassifier(max_leaf_nodes=7, random_state=0).fit(X, y),
+                                    rule_format='sparse'), X),
+        forest=(ri.import_ensemble(RandomForestClassifier(n_estimators=5, max_depth=3, random_state=0).fit(X, y)), X),
+        bagging=(ri.import_ensemble(BaggingClassifier(DecisionTreeClassifier(max_depth=3), n_estimators=4,
+                                                      max_features=0.5, random_state=0).fit(X, y)), X),
+        boosting=(ri.import_ensemble(GradientBoostingClassifier(n_estimators=5, max_depth=2, random_state=0).fit(X, y)), X),
+        repeated_stumps=(ri.import_ensemble(GradientBoostingClassifier(n_estimators=12, max_depth=1, random_state=0)
+                                            .fit(binary, y)), binary),
+    )
+
+
+@pytest.mark.filterwarnings('ignore:overflow encountered in cast')
+def test_exact_imports_find_their_rules_by_descending_the_trees(wine):
+    X, y = wine
+    for name, (model, data) in _routed_models(X, y).items():
+        router = model._leaf_router
+        assert router is not None, name
+        probes = _tie_probes(data, [tree_ for tree_, _, _ in router.parts])
+        prepared = model.prepare_inputs(probes)
+        slow = rule_mixture.rule_firing(model.rule_base, prepared)  # the rules' own kernel
+        assert np.array_equal(model.firing(probes), slow), name
+        finite = np.isfinite(prepared).all(axis=1)  # a sample at -inf fires nothing as an interval; see next test
+        assert np.array_equal(router.matrix(router.hits(prepared[finite])), slow[finite]), name
+
+        routed = (model.predict(probes), model.predict_proba(probes))
+        unrouted = copy.copy(model)
+        unrouted._leaf_router = None
+        assert np.array_equal(routed[0], unrouted.predict(probes)) and np.array_equal(routed[1], unrouted.predict_proba(probes))
+        if model.mixture is not None:
+            assert np.array_equal(model.decision_scores(probes), unrouted.decision_scores(probes)), name
+        else:
+            rows = probes[finite]
+            slow_winners = unrouted._winners_of(unrouted._fire(rows))
+            assert np.array_equal(model._routed_winners(model.prepare_inputs(rows)), slow_winners), name
+            assert np.array_equal(model._winners_of(model._fire(rows)), slow_winners), name
+    # A copy keeps working through the trees (the router refers to the copy's own rules), as does a surrogate.
+    import pickle
+    tree_model = _routed_models(X, y)['tree'][0]
+    for clone in (copy.deepcopy(tree_model), pickle.loads(pickle.dumps(tree_model))):
+        assert clone._leaf_hits(clone.prepare_inputs(X)) is not None
+        assert np.array_equal(clone.predict_proba(X), tree_model.predict_proba(X))
+    surrogate = ri.fit_surrogate(RandomForestClassifier(n_estimators=5, max_depth=3, random_state=0).fit(X, y), X,
+                                 max_leaf_nodes=6, random_state=0)
+    assert surrogate._leaf_router is not None
+    unrouted = copy.copy(surrogate)
+    unrouted._leaf_router = None
+    assert np.array_equal(surrogate.predict_proba(X), unrouted.predict_proba(X))
+    repeated = _routed_models(X, y)['repeated_stumps'][0]
+    assert sum(tree_.n_leaves for tree_, _, _ in repeated._leaf_router.parts) > len(repeated.rule_base.get_rules())
+
+
+@pytest.mark.filterwarnings('ignore:overflow encountered in cast')
+def test_the_router_steps_aside_where_the_rules_and_the_tree_disagree(wine):
+    X, y = wine
+    tree = DecisionTreeClassifier(max_leaf_nodes=7, random_state=0).fit(X, y)
+    model = ri.import_tree(tree)
+    probes = np.vstack([X[:5], X[:1]])
+    probes[5, :] = -np.inf  # the tree sends it all the way left; no interval contains it
+    assert model._leaf_hits(model.prepare_inputs(probes)) is None
+    assert model.firing(probes)[5].sum() == 0 and np.array_equal(model.predict(probes[:5]), tree.predict(X[:5]))
+    assert model.predict(probes)[5] == model.classes_[np.argmax(model._priors())]
+
+    assert model._leaf_hits(model.prepare_inputs(X)) is not None
+    # Pruning, replacing or reweighting the rules, or loading the saved text: the rules decide.
+    pruned = ri.import_tree(tree)
+    pruned.rule_base.rule_bases[0].rules.pop()
+    assert pruned._leaf_hits(pruned.prepare_inputs(X)) is None
+    assert np.array_equal(pruned.firing(X), rule_mixture.rule_firing(pruned.rule_base, pruned.prepare_inputs(X)))
+    swapped = ri.import_tree(tree)
+    swapped.rule_base.set_rule_format('sparse')
+    assert swapped._leaf_hits(swapped.prepare_inputs(X)) is None
+    weighted = ri.import_tree(tree)
+    weighted.rule_base.ds_mode = 0
+    assert not weighted._routes_winners()
+    assert ri.load_rule_classifier(ri.save_rule_classifier(model))._leaf_router is None
+    assert ri.import_tree(tree, X=X, y=y, partitions=utils.construct_partitions(X, fs.FUZZY_SETS.t1))._leaf_router is None
