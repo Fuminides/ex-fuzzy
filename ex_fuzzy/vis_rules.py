@@ -205,9 +205,17 @@ def filter_useless_columns(df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         Filtered dataframe.
     """
-    for column in df.columns:
-        if (df[column] == -1).all():
-            df.drop(column, axis=1, inplace=True)
+    if df.columns.has_duplicates or isinstance(df.columns, pd.MultiIndex):
+        # A repeated label selects several columns at once: the column-by-column loop (and what it does with that).
+        for column in df.columns:
+            if (df[column] == -1).all():
+                df.drop(column, axis=1, inplace=True)
+
+        return df
+
+    useless = [column for column in df.columns if (df[column] == -1).all()]
+    if useless:
+        df.drop(columns=useless, inplace=True)  # one drop: each one rebuilds the frame
 
     return df
 
