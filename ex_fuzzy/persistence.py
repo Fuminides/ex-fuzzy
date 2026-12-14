@@ -233,8 +233,7 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
                 init_rule_antecedents = {}
             else:
                 modifiers = np.ones((len(fuzzy_variables),))
-                init_rule_antecedents = np.zeros(
-                    (len(fuzzy_variables),)) - 1  # -1 is dont care
+                init_rule_antecedents = [-1] * len(fuzzy_variables)  # -1 is dont care
 
             for antecedent in _AND_SPLIT.split(antecedents):
                 antecedent = _IF_PREFIX.sub('', antecedent.strip())
