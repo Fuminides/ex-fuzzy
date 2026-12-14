@@ -18,6 +18,7 @@ from ex_fuzzy import eval_rules as evr
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import pattern_stability as ps
+from ex_fuzzy import persistence as pers
 from ex_fuzzy import permutation_test as pt
 from ex_fuzzy import rules as rl
 from ex_fuzzy import utils
@@ -1050,3 +1051,78 @@ class TestConformalRuleExplanations:
             fast = conf.predict_set_with_rules(X, alpha=alpha)
             assert _deep_same(fast, _slow_predict_set_with_rules(conf, X, alpha))
             assert any(len({c['firing_strength'] for c in r['rule_contributions']}) < len(r['rule_contributions']) for r in fast)
+
+
+# ------------------------------------------------------------------------------------------------ persistence
+def _printed(master):
+    return master.print_rules(return_rules=True)
+
+
+def _without_empty_rule(text):
+    """A rule without conditions prints as ``IF  WITH ...``, which the loader rejects."""
+    return ''.join(line + '\n' for line in text.splitlines() if not line.startswith('IF  WITH'))
+
+
+MODIFIER_VALUES = {name: value for value, name in rl.modifiers_names.items() if name.strip()}
+
+
+class TestLoadedRuleCodes:
+    """EVAL-19: dense rules are loaded from a list of ints, with no round trip through float arrays."""
+
+    @pytest.fixture(params=['t1', 'ordinal'])
+    def printed(self, request):
+        master, X, y = _hand_rule_base(fs.FUZZY_SETS.t1, ordinal=request.param == 'ordinal')
+        return master, _without_empty_rule(_printed(master)), X
+
+    @pytest.mark.parametrize('rule_format', ['dense', 'sparse', 'auto'])
+    def test_the_round_trip_gives_the_rules_back(self, printed, rule_format):
+        master, text, X = printed
+        loaded = pers.load_fuzzy_rules(text, master.antecedents, rule_format=rule_format)
+        original = [r for r in master.get_rules() if any(code != -1 for code in r.antecedents)]
+        assert len(loaded.get_rules()) == len(original)
+        for rule, expected in zip(loaded.get_rules(), original):
+            assert list(rule.antecedents) == list(expected.antecedents)
+            assert all(type(code) is int for code in rule.antecedents)
+            assert rule.score == expected.score and rule.accuracy == expected.accuracy
+        assert np.array_equal(loaded.winning_rule_predict(X), master.winning_rule_predict(X))
+
+    def test_the_dense_rules_get_a_list_of_ints_not_a_float_array(self, printed, monkeypatch):
+        master, text, _ = printed
+        seen = []
+        original = rl.RuleSimple.__init__
+
+        def spy(self, antecedents, consequent=0, modifiers=None):
+            seen.append(antecedents)
+            original(self, antecedents, consequent, modifiers)
+
+        monkeypatch.setattr(rl.RuleSimple, '__init__', spy)
+        pers.load_fuzzy_rules(text, master.antecedents, rule_format='dense')
+        assert seen and all(type(a) is list and all(type(code) is int for code in a) for a in seen)
+
+    def test_the_modifiers_of_dense_rules_are_still_an_array_of_ones(self, printed):
+        # The loaded rules keep their all-ones modifiers (they take part in the identity of a rule): not part of this item.
+        master, text, _ = printed
+        dense = pers.load_fuzzy_rules(text, master.antecedents, rule_format='dense')
+        sparse = pers.load_fuzzy_rules(text, master.antecedents, rule_format='sparse')
+        for rule in dense.get_rules():
+            assert rule.modifiers.dtype == np.float64 and np.array_equal(rule.modifiers, np.ones(len(master.antecedents)))
+        assert all(rule.modifiers is None for rule in sparse.get_rules())
+
+    def test_wide_rule_bases(self):
+        rng = np.random.default_rng(3)
+        X = rng.normal(size=(40, 300))
+        partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+        lines = ['Rules for consequent: 0', '----------------']
+        expected = []
+        for _ in range(6):
+            chosen = sorted(int(f) for f in rng.choice(300, 4, replace=False))
+            codes = [int(rng.integers(0, 3)) for _ in chosen]
+            expected.append(dict(zip(chosen, codes)))
+            lines.append('IF ' + ' AND '.join(f'{partitions[f].name} IS {partitions[f][c].name}' for f, c in zip(chosen, codes))
+                         + ' WITH DS 0.5')
+        text = '\n'.join(lines) + '\n'
+        for rule_format in ('dense', 'sparse'):
+            loaded = pers.load_fuzzy_rules(text, partitions, rule_format=rule_format)
+            for rule, conditions in zip(loaded.get_rules(), expected):
+                dense = list(rule.antecedents)
+                assert len(dense) == 300 and {f: c for f, c in enumerate(dense) if c != -1} == conditions
