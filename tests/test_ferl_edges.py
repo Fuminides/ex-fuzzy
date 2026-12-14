@@ -639,3 +639,27 @@ def test_coverage_bound_is_computed_only_for_a_positive_threshold(monkeypatch):
     assert calls == []  # with threshold 0, no coverage can stop the loop
     FERL(n_partitions=3, max_rules=10, target_metric="purity", coverage_threshold=0.01, random_state=0).fit(X, y)
     assert len(calls) == 1  # a bound below the threshold stops the loop after the first split
+
+
+def test_growing_a_tree_never_predicts_the_training_set(monkeypatch):
+    """The split search reads no whole-tree prediction of X; the Gini path only extracts the node list."""
+    X, y = _gini_data(n=300, seed=4)
+    calls = []
+    for name in ("_predict_all_nodes", "predict_with_path"):
+        original = getattr(FERL, name)
+
+        def spy(self, *args, _original=original, _name=name, **kwargs):
+            calls.append(_name)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(FERL, name, spy)
+    gini = FERL(n_partitions=3, max_rules=30, min_improvement=0.02, target_metric="purity", random_state=0)
+    gini.fit(X, y, patience=2)
+    assert calls == []
+    # A fit that stops by patience keeps the node list of its last iteration, whose root still carries the
+    # placeholder prediction: the gated and winner prediction modes read the root from it.
+    assert gini.tree_rules < 30
+    assert [node["prediction"] for node in gini._cached_all_nodes if node["path_length"] == 0] == [-1]
+    FERL(n_partitions=3, max_rules=4, target_metric="purity", random_state=0).fit(X, y)
+    FERL(n_partitions=3, max_rules=4, random_state=0).fit(X, y)
+    assert "_predict_all_nodes" not in calls
