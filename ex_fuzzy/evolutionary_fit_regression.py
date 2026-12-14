@@ -627,13 +627,15 @@ class FitRuleBaseRegression(Problem):
         self._precompute()
 
     def _precompute(self) -> None:
-        """Precompute the dense membership tensor shared by all chromosomes."""
+        """Precompute the membership table shared by all chromosomes."""
         n_samples, n_features = self.X.shape
         max_terms = int(np.max(self.n_lv))
         self._dont_care = max_terms
 
-        membership = np.zeros((n_samples, n_features, max_terms + 1), dtype=float)
-        membership[:, :, self._dont_care] = 1.0
+        # One row per (feature, term code), one column per sample: gathering a rule's condition is a row copy.
+        # The don't-care column of the feature sits at term code ``max_terms``; padding rows stay zero, as unused.
+        stride = max_terms + 1
+        table = np.zeros((n_features * stride, n_samples), dtype=float)
         for feature, variable in enumerate(self.lvs):
             values = np.asarray(variable.compute_memberships(self.X[:, feature]), dtype=float)
             expected_shape = (self.n_lv[feature], n_samples)
@@ -644,8 +646,10 @@ class FitRuleBaseRegression(Problem):
                 )
             if not np.all(np.isfinite(values)):
                 raise ValueError(f"Memberships for feature {feature} contain non-finite values.")
-            membership[:, feature, : self.n_lv[feature]] = values.T
-        self._membership_array = membership
+            table[feature * stride : feature * stride + self.n_lv[feature]] = values
+            table[feature * stride + self._dont_care] = 1.0
+        self._membership_table = table
+        self._table_stride = stride
         self._feature_gather_index = np.broadcast_to(
             np.arange(n_features)[None, :], (self.nRules, n_features)
         )
@@ -658,6 +662,12 @@ class FitRuleBaseRegression(Problem):
             else np.linspace(self.y_min, self.y_max, self.n_universe_points)
         )
         self._torch_tensor_cache = {}
+
+    @property
+    def _membership_array(self) -> np.ndarray:
+        """The memberships as ``(samples, features, terms + 1)``: a view of the table, nothing is copied."""
+        n_samples = self._membership_table.shape[1]
+        return self._membership_table.T.reshape(n_samples, -1, self._table_stride)
 
     def _rule_term_matrix(self, chromosome: np.ndarray) -> np.ndarray:
         """Decode antecedent genes into a rule-by-feature term matrix."""
@@ -728,10 +738,21 @@ class FitRuleBaseRegression(Problem):
         present = conditions.features >= 0
         features = np.where(present, conditions.features, 0)
         codes = np.where(present, conditions.codes, self._dont_care)
-        firing = self._membership_array[:, features[:, 0], codes[:, 0]]
-        for slot in range(1, features.shape[1]):
-            firing *= self._membership_array[:, features[:, slot], codes[:, slot]]
-        return firing
+        return self._gather_firing(features * self._table_stride + codes)
+
+    def _gather_firing(self, rows: np.ndarray) -> np.ndarray:
+        """
+        Product of the table rows ``rows[:, slot]`` over the slots, as the transpose of a ``(rules, samples)`` buffer.
+
+        Same multiplications in the same slot order as multiplying the memberships of the samples one column at a
+        time, and the result is a transposed view of a C-ordered buffer (samples x rules, F-ordered): the row
+        sums and products downstream add and multiply the rule columns in the order they always did.
+        """
+        table = self._membership_table
+        firing = np.take(table, rows[:, 0], axis=0)
+        for slot in range(1, rows.shape[1]):
+            firing *= np.take(table, rows[:, slot], axis=0)
+        return firing.T
 
     def _gathers_conditions(self) -> bool:
         """Whether the NumPy objective gathers memberships per condition (see ``condition_gather_elements``)."""
@@ -930,7 +951,7 @@ class FitRuleBaseRegression(Problem):
         if cached is None:
             cached = {
                 "membership": torch.as_tensor(
-                    self._membership_array, dtype=torch.float32, device=device
+                    np.ascontiguousarray(self._membership_array), dtype=torch.float32, device=device
                 ),
                 "target": torch.as_tensor(
                     self.y, dtype=torch.float32, device=device
