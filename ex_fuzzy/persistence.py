@@ -18,6 +18,7 @@ import numpy as np
 import re
 
 modifier_string_pattern = r'\(MOD\s+(\w+)\)'
+_MOD_CLAUSE = re.compile(r'\(MOD\s+([^)]+)\)')
 # Rule text keywords are matched as whole words, so variable and linguistic
 # label names may contain them (DISTANCE, WITHIN, ...).
 _WITH_SPLIT = re.compile(r'\sWITH\s')
@@ -46,7 +47,7 @@ from . import fuzzy_sets as fs
 from . import rules
 
 
-def _condition_code(variables: list, index: int, value_names: list, text: str) -> int:
+def _condition_code(variables: list, index: int, value_names: list, text: str, compound_names: dict = None) -> int:
     """
     Code of the condition ``text`` (``<term>``, ``at least <term>``, ``at most <term>`` or the name of a compound
     term of the variable) of variable ``index``.
@@ -54,10 +55,24 @@ def _condition_code(variables: list, index: int, value_names: list, text: str) -
     A variable without ordinal conditions is replaced in ``variables`` by a copy that has them when an
     ``at least`` / ``at most`` condition is read, so the rules of a printed model load without its variable
     file saying so.
+
+    ``compound_names`` is the load's own cache of the names of the compound terms of each variable (by index), so a
+    variable's list is read once; the entry of a variable that is replaced is dropped.
     """
     if text in value_names:
         return value_names.index(text)
-    if text in [name for name, _ in variables[index].compound]:
+    if compound_names is None:
+        names = [name for name, _ in variables[index].compound]
+    elif index in compound_names:
+        names = compound_names[index]
+    else:
+        names = [name for name, _ in variables[index].compound]
+        try:
+            names = frozenset(names)
+        except TypeError:  # names that cannot be hashed are searched in the list
+            pass
+        compound_names[index] = names
+    if text in names:
         return variables[index].condition_code('any_of', text)
     for prefix, operator in _ORDINAL_PREFIX:
         if text.startswith(prefix) and text[len(prefix):].strip() in value_names:
@@ -65,6 +80,8 @@ def _condition_code(variables: list, index: int, value_names: list, text: str) -
             if not variable.ordinal:
                 variable = fs.enable_ordinal_conditions([variable])[0]
                 variables[index] = variable
+                if compound_names is not None:
+                    compound_names.pop(index, None)
             return variable.condition_code(operator, value_names.index(text[len(prefix):].strip()))
     return value_names.index(text)  # unknown value: the ValueError of a missing term
 
@@ -89,8 +106,7 @@ def _extract_mod_word(text):
         >>> _extract_mod_word("variable IS value (MOD very)")
         'very'
     """
-    pattern = r'\(MOD\s+([^)]+)\)'
-    match = re.search(pattern, text)
+    match = _MOD_CLAUSE.search(text)
     if match:
         return match.group(1)
     return None
@@ -110,9 +126,7 @@ def _remove_mod_completely(text):
         >>> _remove_mod_completely("variable IS value (MOD very)")
         'variable IS value '
     """
-    pattern = r'\(MOD\s+([^)]+)\)'
-    replacement = ''
-    return re.sub(pattern, replacement, text)
+    return _MOD_CLAUSE.sub('', text)
 
 
 def remove_parentheses(text):
@@ -218,6 +232,7 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
     ds_mode = 0
     reconstructed_rules = []
     mrule_base = None
+    compound_names = {}
     for line in lines:
         if line.startswith('IF'):
             # Is a rule. The WITH clause and each of its statistics are optional, and a
@@ -237,8 +252,10 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
 
             for antecedent in _AND_SPLIT.split(antecedents):
                 antecedent = _IF_PREFIX.sub('', antecedent.strip())
-                modifier_word = _extract_mod_word(antecedent)
-                antecedent = _remove_mod_completely(antecedent)
+                has_modifier = '(MOD' in antecedent  # the pattern needs this text: most conditions have no clause
+                modifier_word = _extract_mod_word(antecedent) if has_modifier else None
+                if has_modifier:
+                    antecedent = _remove_mod_completely(antecedent)
 
                 antecedent_name, antecedent_value = _IS_SPLIT.split(antecedent, maxsplit=1)
                 antecedent_name = antecedent_name.strip()
@@ -247,7 +264,7 @@ def load_fuzzy_rules(rules_printed: str, fuzzy_variables: list, rule_format: str
                     raise ValueError(f'{antecedent_name!r} is not in list')
                 antecedent_index = variable_index[antecedent_name]
                 antecedent_value_index = _condition_code(
-                    fuzzy_variables, antecedent_index, value_names[antecedent_name], antecedent_value)
+                    fuzzy_variables, antecedent_index, value_names[antecedent_name], antecedent_value, compound_names)
 
                 init_rule_antecedents[antecedent_index] = antecedent_value_index
                 if modifier_word is not None:
