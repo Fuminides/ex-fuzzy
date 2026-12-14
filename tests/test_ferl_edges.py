@@ -1826,3 +1826,223 @@ def test_during_a_fit_the_membership_table_is_served_for_the_training_array_alon
     finally:
         model._membership_cache = {}
         model._membership_source = None
+
+
+# --------------------------------------------------------------------------------------------------------- prediction
+# One walk of the tree per prediction (FERL-15): a path's product is its parent's product times one membership, the
+# memberships of a (feature, fuzzy set) are computed once per call, and without an observed mask nothing is filled in.
+
+_MODES = ("soft", "soft_gate", "hard_gate", "winner")
+
+
+def _prediction_models():
+    X, y = _cci_data(n=300, seed=7)
+    models = []
+    for kwargs in (dict(split_mode="fixed", target_metric="purity", max_rules=14, min_improvement=0.0),
+                   dict(split_mode="fixed", target_metric="cci", max_rules=12, multiway_splits=True),
+                   dict(split_mode="learned", max_rules=10)):
+        models.append(FERL(n_partitions=3, max_depth=5, random_state=0, **kwargs).fit(X, y, patience=14))
+    return models
+
+
+def _held_out(n=140, seed=3):
+    """Ties, values outside the training range and a mask with unobserved features."""
+    rng = np.random.default_rng(seed)
+    rows = np.round(rng.random((n, 5)) * 1.6 - 0.3, 1)
+    mask = rng.random(rows.shape) < 0.75
+    return rows, mask
+
+
+def _same_bits(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
+def _every_prediction(model, rows, mask):
+    """What the prediction methods return for ``rows``, in every mode, with no mask, a mask and an all-true mask."""
+    out = {}
+    for mode in _MODES:
+        model.prediction_mode = mode
+        for tag, observed in (("none", None), ("mask", mask), ("true", np.ones_like(rows, dtype=bool))):
+            out[mode, tag, "predict"] = model.predict(rows, observed)
+            out[mode, tag, "proba"] = model.predict_proba(rows, observed)
+            for part, value in zip(("class", "strength", "path"), model.predict_with_path(rows, observed)):
+                out[mode, tag, "with_path", part] = value
+            out[mode, tag, "firing"] = model.firing_strength(rows, observed)
+    model.prediction_mode = "soft"
+    for tag, observed in (("none", None), ("mask", mask), ("true", np.ones_like(rows, dtype=bool))):
+        for floor in (0.0, 0.05):
+            matrix, consequents, names = model.node_activation_matrix(rows, observed, membership_floor=floor)
+            out["activation", tag, floor] = matrix
+            out["consequents", tag, floor] = consequents
+        memberships, predictions = model.predict_all_leaves(rows, observed)
+        for name, membership in memberships.items():
+            out["leaf", tag, name] = membership
+        matrix, _, _ = model.predict_all_leaves_matrix(rows, observed)
+        out["leaf matrix", tag] = matrix
+        for rule in ("dempster", "incremental"):
+            for part, value in zip("pbpi", model.predict_ds(rows, observed, rule=rule, reliability_k=3.0)):
+                out["ds", tag, rule, part] = value
+        out["credal", tag] = model.predict_credal(rows, observed)[0]
+    return out
+
+
+def _path_loop(self, features, terms):
+    """What each path's membership was before the walk: a vector of ones times the membership of every step, in order."""
+    out = np.ones(self._X.shape[0])
+    for feature, term in zip(features, terms):
+        step = self._partitions[feature][term].membership(self._X[:, feature])
+        if self._observed is not None:
+            step = np.where(self._observed[:, feature], step,
+                            1.0 / len(self._partitions[feature]) if self._unobserved is None else self._unobserved)
+        if self._floor > 0.0:
+            step = np.maximum(step, self._floor)
+        out *= step
+    return out
+
+
+def test_walking_the_tree_once_predicts_what_multiplying_every_path_step_predicts(monkeypatch):
+    rows, mask = _held_out()
+    for model in _prediction_models():
+        walked = _every_prediction(model, rows, mask)
+        monkeypatch.setattr(ferl_module._PathProducts, "product", _path_loop)
+        looped = _every_prediction(model, rows, mask)
+        monkeypatch.undo()
+        assert walked.keys() == looped.keys()
+        for key in walked:
+            assert _same_bits(walked[key], looped[key]), key
+        for mode in _MODES:                                               # an all-true mask is no mask
+            for part in ("predict", "proba"):
+                assert _same_bits(walked[mode, "true", part], walked[mode, "none", part])
+
+
+class _CountSets:
+    """Counts the membership evaluations of every fuzzy-set class of a model while it is active."""
+
+    def __init__(self, monkeypatch, model):
+        self.calls = []
+        for cls in {type(fuzzy_set) for variable in model.fuzzy_partitions_ for fuzzy_set in variable}:
+            original = cls.membership
+
+            def counted(fuzzy_set, x, _original=original):
+                self.calls.append(1)
+                return _original(fuzzy_set, x)
+
+            monkeypatch.setattr(cls, "membership", counted)
+
+
+def test_a_prediction_evaluates_each_fuzzy_set_of_the_tree_once(monkeypatch):
+    rows, mask = _held_out()
+    for model in _prediction_models():
+        steps = {(f, s) for node in model._extract_all_nodes() for f, s in zip(node["path_features"], node["path_fuzzy_sets"])}
+        assert sum(node["path_length"] for node in model._extract_all_nodes()) > len(steps)   # paths share steps
+        counter = _CountSets(monkeypatch, model)
+        calls = [lambda: model.predict_proba(rows), lambda: model.predict_proba(rows, mask), lambda: model.predict(rows),
+                 lambda: model.firing_strength(rows), lambda: model.node_activation_matrix(rows, mask),
+                 lambda: model.node_activation_matrix(rows, membership_floor=0.1), lambda: model.predict_all_leaves(rows),
+                 lambda: model.predict_all_leaves_matrix(rows, mask), lambda: model.predict_ds(rows, rule="mixture"),
+                 lambda: model.predict_with_path(rows, mask)]
+        for mode in _MODES:
+            model.prediction_mode = mode
+            for call in calls:
+                counter.calls.clear()
+                call()
+                assert len(counter.calls) == len(steps), (mode, len(counter.calls), len(steps))
+        monkeypatch.undo()
+
+
+class _Raw:
+    """A fuzzy set that returns a prepared vector."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def membership(self, x):
+        return self.values
+
+
+def test_path_products_use_the_memberships_themselves_without_a_mask_and_fill_in_the_unobserved_with_one():
+    rng = np.random.default_rng(0)
+    X = rng.random((50, 3))
+    sets = [[_Raw(rng.random(50)) for _ in range(count)] for count in (2, 3, 4)]
+    for f, variable in enumerate(sets):
+        for s, fuzzy_set in enumerate(variable):
+            fuzzy_set.values = rng.random(50) * (rng.random(50) < 0.7)
+    mask = rng.random(X.shape) < 0.6
+
+    plain = ferl_module._PathProducts(sets, X)
+    assert plain.step(2, 3) is sets[2][3].values                              # no np.where, no copy
+    assert plain.step(2, 3) is plain.step(2, 3)
+    shared = {}
+    ferl_module._PathProducts(sets, X, raw=shared).step(1, 2)
+    assert shared[1, 2] is sets[1][2].values                                  # the caller's dictionary is filled
+
+    for observed, unobserved, floor in ((mask, None, 0.0), (mask, 1.0, 0.0), (mask, None, 0.2), (None, None, 0.2)):
+        products = ferl_module._PathProducts(sets, X, observed, unobserved=unobserved, floor=floor)
+        paths = [[], [(0, 1)], [(0, 1), (1, 2)], [(0, 1), (1, 2), (2, 3)], [(1, 2), (0, 1)], [(2, 0), (2, 1)],
+                 [(0, 1), (1, 2), (2, 3), (2, 3)], [(0, 0), (1, 1)]]
+        for path in paths + paths[::-1]:                                      # parents seen before and after their children
+            loop = _path_loop(products, [f for f, _ in path], [s for _, s in path])
+            assert _same_bits(products.product([f for f, _ in path], [s for _, s in path]), loop), path
+    # a path whose parent was never asked for is built from the steps
+    fresh = ferl_module._PathProducts(sets, X, mask)
+    assert _same_bits(fresh.product([2, 0, 1], [1, 1, 0]), _path_loop(fresh, [2, 0, 1], [1, 1, 0]))
+    assert fresh.product([2, 0], [1, 1]) is fresh.product([2, 0], [1, 1])
+
+
+def test_nothing_computed_from_the_callers_rows_outlives_a_prediction():
+    import gc
+    import weakref
+    rows, mask = _held_out()
+    for model in _prediction_models():
+        before = {name: id(value) for name, value in vars(model).items()}
+        probe = rows.copy()
+        reference = weakref.ref(probe)
+        model.predict(probe), model.predict_proba(probe, mask), model.predict_with_path(probe, mask)
+        model.firing_strength(probe), model.node_activation_matrix(probe, mask), model.predict_all_leaves(probe, mask)
+        model.predict_all_leaves_matrix(probe), model.predict_ds(probe, mask, rule="incremental")
+        model.predict_credal(probe), model.predict_set(probe), model.predict_dirichlet(probe, mask)
+        for mode in _MODES[1:]:
+            model.prediction_mode = mode
+            model.predict_proba(probe, mask), model.predict(probe)
+        model.prediction_mode = "soft"
+        del probe
+        gc.collect()
+        assert reference() is None
+        after = {name: id(value) for name, value in vars(model).items()}
+        assert {name for name in after if name not in before} <= {"_cached_all_nodes", "_last_incremental_diag"}
+        assert all(before[name] == after[name] for name in before)
+
+
+def test_prediction_walks_a_node_list_that_misses_the_parents_of_its_nodes(monkeypatch):
+    """The node list drives the walk: a hand-built or stale list still gives each node its own path's product."""
+    rows, mask = _held_out()
+    model = _prediction_models()[0]
+    deep = [node for node in model._extract_all_nodes() if node["path_length"] >= 2]
+    assert deep
+    model._cached_all_nodes = deep[::-1] + deep[:1]                           # no parents, reversed, one repeated
+    walked = _every_prediction(model, rows, mask)
+    monkeypatch.setattr(ferl_module._PathProducts, "product", _path_loop)
+    looped = _every_prediction(model, rows, mask)
+    for key in walked:
+        assert _same_bits(walked[key], looped[key]), key
+
+
+@pytest.mark.parametrize("split_mode", ["fixed", "learned"])
+def test_a_root_only_tree_predicts_through_the_walk_as_through_the_path_loop(monkeypatch, split_mode):
+    X, y = _cci_data(n=120, seed=1)
+    model = FERL(max_rules=1, split_mode=split_mode, random_state=0).fit(X, y)
+    rows, mask = _held_out(30)
+    assert model.tree_rules == 1 and list(model.node_dict_access) == ["root"]
+    matrix, consequents, names = model.node_activation_matrix(rows, mask)
+    assert matrix.shape == (30, 0) and consequents.shape == (0, len(model.classes_)) and names == []
+    memberships, predictions = model.predict_all_leaves(rows, mask)
+    assert list(memberships) == ["root"] and np.array_equal(memberships["root"], np.ones(30))
+    walked = _every_prediction(model, rows, mask)
+    monkeypatch.setattr(ferl_module._PathProducts, "product", _path_loop)
+    looped = _every_prediction(model, rows, mask)
+    for key in walked:
+        assert _same_bits(walked[key], looped[key]), key
+    for mode in _MODES:
+        model.prediction_mode = mode
+        np.testing.assert_allclose(model.predict_proba(rows, mask).sum(axis=1), 1.0)
