@@ -2046,3 +2046,78 @@ def test_a_root_only_tree_predicts_through_the_walk_as_through_the_path_loop(mon
     for mode in _MODES:
         model.prediction_mode = mode
         np.testing.assert_allclose(model.predict_proba(rows, mask).sum(axis=1), 1.0)
+
+
+# --------------------------------------------------------------------------------------------------------- native kernels
+# The compiled kernel is resolved once per fit, and the arrays it is handed are contiguous float64 by construction (FERL-24).
+
+class _RecordingKernels:
+    """The compiled module seen through: what each call was handed, and then the module's own answer."""
+
+    def __init__(self, kernels):
+        self.kernels, self.calls = kernels, []
+
+    def added_vote_argmax(self, votes, membership, probabilities):
+        self.calls.append([(a.dtype, a.ndim, a.flags.c_contiguous) for a in (votes, membership, probabilities)])
+        return self.kernels.added_vote_argmax(votes, membership, probabilities)
+
+
+_NATIVE_FITS = [dict(), dict(sample_for_splits=True, sample_size=100), dict(coverage_weight=0.4), dict(consistent_cci=False),
+                dict(split_mode="learned"), dict(split_mode="learned", sample_for_splits=True, sample_size=100),
+                dict(multiway_splits=True)]
+
+
+@pytest.mark.parametrize("extra", _NATIVE_FITS)
+def test_the_kernel_module_is_resolved_once_per_fit_and_gets_contiguous_float64_arrays(monkeypatch, extra):
+    kernels = pytest.importorskip("ex_fuzzy._ferl_kernels")
+    X, y = _cci_data(n=300, seed=5)
+    recorder, loads = _RecordingKernels(kernels), []
+    monkeypatch.setattr(FERL, "_load_native_kernels", staticmethod(lambda: (loads.append(1), recorder)[1]))
+    native = FERL(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=1, backend="cython", **extra).fit(X, y, patience=8)
+    monkeypatch.undo()
+    assert len(loads) == 1                                                    # not once per candidate
+    if extra.get("consistent_cci", True):                                      # the legacy scoring has no vote kernel
+        assert len(recorder.calls) > 20
+    for call in recorder.calls:
+        assert [(dtype, c) for dtype, _, c in call] == [(np.dtype(float), True)] * 3
+        assert [ndim for _, ndim, _ in call] == [2, 1, 1]
+    python = FERL(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=1, **extra).fit(X, y, patience=8)
+    assert _tree_state(native) == _tree_state(python) and _learned_sets(native) == _learned_sets(python)
+    np.testing.assert_array_equal(native.predict_proba(X), python.predict_proba(X))
+
+
+def test_the_kernel_module_is_held_for_the_fit_only_so_that_a_native_model_pickles_and_changes_backend():
+    pytest.importorskip("ex_fuzzy._ferl_kernels")
+    X, y = _cci_data(n=200, seed=6)
+    model = FERL(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=0, backend="cython").fit(X, y, patience=8)
+    assert not any("kernel" in name or "native" in name for name in vars(model))
+    proba = model.predict_proba(X)
+    back = pickle.loads(pickle.dumps(model))
+    assert back.backend == "cython"
+    np.testing.assert_array_equal(back.predict_proba(X), proba)
+    model.backend = "python"                                                  # prediction does not depend on it
+    np.testing.assert_array_equal(model.predict_proba(X), proba)
+    refit = FERL(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=0).fit(X, y, patience=8)
+    assert _tree_state(refit) == _tree_state(model)
+    # outside a fit the module is resolved at the call, with the same answer as NumPy
+    model.backend = "cython"
+    votes, membership = np.random.default_rng(3).random((50, 3)), np.random.default_rng(4).random(50)
+    probabilities = np.array([0.2, 0.5, 0.3])
+    np.testing.assert_array_equal(model._candidate_vote_codes(votes, membership, probabilities),
+                                  np.argmax(votes + membership[:, None] * probabilities[None, :], axis=1))
+
+
+def test_a_native_fit_that_fails_leaves_no_kernel_module_on_the_model(monkeypatch):
+    pytest.importorskip("ex_fuzzy._ferl_kernels")
+    X, y = _cci_data(n=200, seed=6)
+
+    def failing(self, node, X_, y_):
+        assert hasattr(self, "_native_kernels")                               # held during the fit
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(FERL, "_split_node", failing)
+    model = FERL(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=0, backend="cython")
+    with pytest.raises(RuntimeError, match="stop"):
+        model.fit(X, y, patience=8)
+    assert not hasattr(model, "_native_kernels")
+    pickle.dumps(model)
