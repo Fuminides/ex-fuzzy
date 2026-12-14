@@ -1109,3 +1109,81 @@ def test_learned_ramp_widths_equal_the_choice_and_sort_form_and_leave_the_genera
             expected += [(float(np.mean(cuts)), h, "below"), (float(np.mean(cuts)), h, "above")]
     assert recorded == expected and len(expected) >= 4
     assert model._rng.bit_generator.state == reference_rng.bit_generator.state
+
+
+def _random_weights(rng, rows, n):
+    """Membership-like rows: dense, sparse (many exact zeros), a row of zeros and one of a single non-zero value."""
+    weights = rng.random((rows, n)) * (rng.random((rows, n)) < rng.random((rows, 1)))
+    weights[0] = 0.0
+    if rows > 1:
+        weights[1] = 0.0
+        weights[1, rng.integers(n)] = rng.random()
+    return weights
+
+
+def test_batched_row_and_class_sums_equal_summing_each_vector_alone():
+    """The batched scans rely on NumPy summing every row of a C-contiguous array like the row alone (one pairwise
+    tree), also above 8,192 values, where NumPy up to 2.2 buffers rows; the module checks it once at import."""
+    rng = np.random.default_rng(0)
+    for n in (1, 2, 7, 8, 9, 100, 4097, 8192, 8193, 20001):
+        for rows in (1, 2, 5, 33):
+            block = _random_weights(rng, rows, n)
+            expected = np.array([row.sum() for row in block])
+            np.testing.assert_array_equal(ferl_module._row_sums(block), expected)
+            for n_classes in (2, 3, 8, 9):
+                codes = rng.integers(n_classes, size=n)
+                groups = ferl_module._class_groups(codes)
+                sums = ferl_module._class_sums(block, groups)
+                assert sums.shape == (rows, len(np.unique(codes))) and sums.flags.c_contiguous
+                for r in range(rows):
+                    reference = [block[r][codes == c].sum() for c in np.unique(codes)]
+                    np.testing.assert_array_equal(sums[r], reference)
+    assert ferl_module._ROWS_SUM_LIKE_1D == ferl_module._rows_sum_like_1d()
+
+
+@pytest.mark.parametrize("labels", ["int", "string"])
+@pytest.mark.parametrize("threshold", [0.0, 0.05, 0.6])
+def test_class_distribution_and_purity_from_class_sums_equal_the_per_candidate_functions(labels, threshold):
+    rng = np.random.default_rng(1)
+    for n, n_classes in ((9, 2), (60, 3), (500, 8), (9000, 4), (20001, 3)):
+        names = np.array([f"class-{k}" for k in range(n_classes)]) if labels == "string" else np.arange(n_classes) * 3
+        y = names[rng.integers(n_classes, size=n)]
+        model = FERL(n_partitions=2)
+        model.classes_ = np.unique(np.append(y, names))       # a class that is not in y (a sample may miss one)
+        codes = model._label_codes(y)
+        groups = ferl_module._class_groups(codes)
+        block = _random_weights(rng, 6, n)
+        sums = ferl_module._class_sums(block, groups)
+        distributions = ferl_module._class_probabilities_from_sums(sums, groups[1], len(model.classes_))
+        for r, weights in enumerate(block):
+            np.testing.assert_array_equal(distributions[r], model._class_probabilities(y, weights))
+            assert ferl_module._purity_from_sums(sums[r], np.sum(weights), n, threshold) == \
+                ferl_module.compute_fuzzy_purity(weights, y, threshold)
+
+
+def test_new_candidate_statics_equal_scoring_each_candidate_alone():
+    X, y = _cci_data(n=240, seed=3)
+    y = np.array(["a", "b", "c", "d"])[y]
+    for kwargs in (dict(), dict(coverage_threshold=0.2), dict(consistent_cci=False), dict(sample_for_splits=True, sample_size=90)):
+        model = FERL(n_partitions=3, max_rules=5, random_state=0, **kwargs).fit(X, y)
+        ctx = model._build_cci_context(X, y)
+        table = ctx["cached_memberships"]
+        assert table.table.flags.c_contiguous
+        assert all(table[f].base is table.table for f in table) and table.table.shape[0] == sum(map(len, model.fuzzy_partitions_))
+        for node in list(model.node_dict_access.values())[:3]:
+            existing = node["existing_membership"] if ctx["sample_indices"] is None else \
+                node["existing_membership"][ctx["sample_indices"]]
+            flat = np.arange(len(table.table))
+            keys = list(zip(table.feature.tolist(), table.term.tolist()))
+            statics = {}
+            model._new_candidate_statics(ctx, existing, flat, keys, statics)
+            assert list(statics) == keys
+            for (feature, term), candidate in statics.items():
+                full = table[feature][term] * existing
+                assert candidate.total == np.sum(full) and candidate.coverage == np.sum(full) / len(full)
+                if ctx["consistent"] and candidate.total != 0 and candidate.coverage >= model.coverage_threshold:
+                    np.testing.assert_array_equal(candidate.probabilities, model._class_probabilities(ctx["y_sample"], full))
+                    assert ferl_module._purity_from_sums(candidate.class_sums, candidate.total, len(full), model.coverage_threshold) == \
+                        ferl_module.compute_fuzzy_purity(full, ctx["y_sample"], model.coverage_threshold)
+                else:
+                    assert candidate.probabilities is None
