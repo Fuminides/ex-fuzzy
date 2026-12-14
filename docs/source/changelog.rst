@@ -194,9 +194,10 @@ Fixed
   ``rule_set_stability_summary`` and the symbolic level of the stability protocol) took categorical sets,
   whose parameters read as NaN, as different from themselves, so fits on the same partitions of a task with
   categorical variables never shared their variables; it raised ``AttributeError`` for interval and general
-  Type-2 sets. A set is now compared by its class and what defines it, and variables also by their ordinal
-  conditions and compound terms, which give the condition codes their meaning. A set of a class the check
-  cannot describe raises ``UndescribedSetError`` (a ``ValueError``) naming it.
+  Type-2 sets. A set is now compared by its class and what defines it (a set of a class of one's own by its
+  ``membership_parameters``), and an ordinal condition or compound term must cover the same terms in every
+  fit that has it, since rules are compared by its name. A set the check cannot describe raises
+  ``UndescribedSetError`` (a ``ValueError``) naming it.
 - **Random rules of the bootstrap tests**: ``bootstrapping_test.generate_random_rules`` read the first
   variable's number of terms for every variable, so ``generate_null_distribution`` and
   ``p_bootstrapping_rules_validation`` raised ``IndexError`` when a later variable had fewer terms, and drew
