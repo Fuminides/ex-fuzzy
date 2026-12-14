@@ -406,6 +406,28 @@ def antecedent_text(rule: rl.RuleSimple, antecedents: list) -> str:
     return rl.antecedent_text(rule, antecedents)
 
 
+def _update_with_numbers(digest, values) -> None:
+    """Feeds the digest with the exact value of the parameters of a fuzzy set (``None`` and non-numeric by repr)."""
+    if values is None:
+        digest.update(b'-')
+        return
+    try:
+        digest.update(np.ascontiguousarray(values, dtype=float).tobytes())
+    except (TypeError, ValueError):
+        digest.update(repr(values).encode())
+    digest.update(b';')
+
+
+def _update_with_variable(digest, feature: int, variable) -> None:
+    """Feeds the digest with the fuzzy sets of ``variable``: what its terms are, not how the search named it."""
+    digest.update(repr((int(feature), type(variable).__name__, getattr(variable, 'ordinal', False),
+                        getattr(variable, 'compound', ()))).encode())
+    for term in variable.linguistic_variables:
+        digest.update(type(term).__name__.encode())
+        for name in ('membership_parameters', 'secondMF_lower', 'secondMF_upper', 'lower_height', 'domain'):
+            _update_with_numbers(digest, getattr(term, name, None))
+
+
 class MixtureObjective:
     """
     Genetic objective of ``mixture_search``: a candidate is scored as the mixture fitted on it.
@@ -418,7 +440,8 @@ class MixtureObjective:
     with ``pruning='winning_rule'`` as a winning-rule model is finalised (dominance scores, winning-rule
     accuracies, ``purge_rules(tolerance)``), which deletes every rule that never wins a training sample
     correctly, also one that only suppresses some classes in the mixture. Scores are memoised per decoded rule
-    base for the fit (the population repeats many candidates), up to ``capacity`` of them.
+    base for the fit (the population repeats many candidates), up to ``capacity`` of them: the key is the rules
+    and everything else of the candidate that the score depends on (see ``_memo_key``), so a hit is the same model.
     """
 
     def __init__(self, C: float, non_negative: bool, max_conditions: int, capacity: int = 20000,
@@ -432,14 +455,41 @@ class MixtureObjective:
         self.cache = {}
         self.fits = 0
 
+    def _memo_key(self, rule_base, tolerance, alpha, beta) -> bytes:
+        """
+        What makes two candidates the same model for the score, as a short digest.
+
+        The rules (antecedent codes, consequent, modifiers) are not enough: with optimised partitions the same
+        codes over other fuzzy sets are another model, so the key also holds the fuzzy sets of every variable some
+        rule reads (their parameters, and the ordinal and compound conditions of the variable). The rule weights
+        enter when the winning-rule route uses them (``ds_mode`` 'optimized'), and the penalty arguments and
+        ``allow_unknown`` because the score is a function of them. The samples and labels are those of the fit.
+        A short digest keeps the memo small (a rule base of 60 rules is kilobytes).
+        """
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(repr(rule_keys(rule_base)).encode())
+        digest.update(repr((tolerance, alpha, beta, bool(rule_base.allow_unknown))).encode())
+        if self.pruning != 'mixture' and rule_base.ds_mode == 2:
+            digest.update(repr([getattr(rule, 'weight', None) for rule in rule_base.get_rules()]).encode())
+        read = {}
+        for class_base in rule_base.get_rulebases():
+            antecedents = class_base.antecedents
+            used = rl._used_feature_mask(class_base.get_rules(), len(antecedents))
+            if id(antecedents) in read:
+                used |= read[id(antecedents)][1]
+            read[id(antecedents)] = (antecedents, used)
+        for antecedents, used in read.values():
+            for feature in np.flatnonzero(used):
+                _update_with_variable(digest, feature, antecedents[feature])
+        return digest.digest()
+
     def score(self, rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None) -> float:
         """The objective of ``rule_base`` (which is pruned in place) on the training samples ``X``, ``y``."""
         from . import eval_rules
         from . import fuzzy_sets as fs
         from ._fitness import score_rulebase
 
-        # A short digest of the decoded rules keeps the memo small (a rule base of 60 rules is kilobytes).
-        key = hashlib.blake2b(repr(rule_keys(rule_base)).encode(), digest_size=16).digest()
+        key = self._memo_key(rule_base, tolerance, alpha, beta)
         if key in self.cache:
             return self.cache[key]
         n_classes = len(rule_base.get_rulebases())
