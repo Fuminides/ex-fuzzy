@@ -932,10 +932,12 @@ def _symbolic(models: list, pi: Optional[float]) -> tuple:
     rule_bases = [model.rule_base for model in models]
     try:
         pattern_stability.check_shared_variables(rule_bases)
+    except pattern_stability.UndescribedSetError as error:
+        return None, str(error)
     except ValueError:
-        return None, ('The fits do not share linguistic variables (same names, terms and membership '
-                      'parameters), so their rules cannot be compared by name. Exact imports have their own '
-                      'thresholds in every fit: snap them onto shared partitions to get this level.')
+        return None, ('The fits do not share linguistic variables (same names, terms, fuzzy sets and conditions), '
+                      'so their rules cannot be compared by name. Exact imports have their own thresholds in every '
+                      'fit: snap them onto shared partitions to get this level.')
     try:
         return pattern_stability.rule_set_stability_summary(rule_bases, pi=pi), None
     except ValueError as error:
