@@ -437,6 +437,69 @@ def _membership_table(partitions, X: np.ndarray) -> _MembershipTable:
     return _MembershipTable(table, offsets)
 
 
+class _PathProducts:
+    """
+    The memberships of the rows of ``X`` along tree paths, for one prediction call.
+
+    The membership vector of a (feature, fuzzy set) is evaluated once, and the product along a path is the product of
+    its parent path (the path without its last step) times that one membership: the products are formed in the order
+    of the path, ``((1 * m1) * m2) * m3``, as multiplying the steps one after the other into a vector of ones does, so
+    every vector is the same to the bit. Without an ``observed_mask`` the steps are the memberships themselves
+    (``np.where`` with an all-true mask returns them); with one, an unobserved feature contributes ``unobserved``
+    (``None``: one over the number of terms of the feature), and ``floor`` > 0 raises each step to it.
+
+    ``raw`` may be a dict ``{(feature, fuzzy set): memberships of X}`` that the caller shares between calls on the
+    same ``X``. Everything else lives and dies with the instance, which is kept only in local variables: nothing
+    computed from the caller's array outlives the call.
+    """
+
+    def __init__(self, partitions, X, observed_mask=None, unobserved=None, floor=0.0, raw=None):
+        self._partitions = partitions
+        self._X = X
+        self._observed = observed_mask
+        self._unobserved = unobserved
+        self._floor = floor
+        self._raw = {} if raw is None else raw
+        self._steps = {}
+        self._products = {(): np.ones(X.shape[0])}
+
+    def step(self, feature, term):
+        """The memberships of the rows in one fuzzy set, with the unobserved rows filled in and the floor applied."""
+        key = (feature, term)
+        step = self._steps.get(key)
+        if step is None:
+            step = self._raw.get(key)
+            if step is None:
+                step = self._partitions[feature][term].membership(self._X[:, feature])
+                self._raw[key] = step
+            if self._observed is not None:
+                fill = 1.0 / len(self._partitions[feature]) if self._unobserved is None else self._unobserved
+                step = np.where(self._observed[:, feature], step, fill)
+            if self._floor > 0.0:
+                step = np.maximum(step, self._floor)
+            self._steps[key] = step
+        return step
+
+    def product(self, features, terms):
+        """The path membership of the rows of the path ``zip(features, terms)``; the result is not to be modified."""
+        path = tuple(zip(features, terms))
+        depth = len(path)
+        while path[:depth] not in self._products:
+            depth -= 1
+        current = self._products[path[:depth]]
+        for k in range(depth, len(path)):
+            step = self.step(*path[k])
+            # An ordinary vector of the rows' shape multiplies into a new array; anything else is multiplied into a
+            # copy in place, as a membership was multiplied into the running product.
+            if getattr(step, 'shape', None) == current.shape:
+                current = current * step
+            else:
+                current = current.copy()
+                current *= step
+            self._products[path[:k + 1]] = current
+        return current
+
+
 class _CandidateStatics:
     """
     What a (node, feature, fuzzy set) candidate of the fixed CCI scan has that does not depend on the tree's votes:
@@ -1129,10 +1192,9 @@ class FERL(BaseEstimator, ClassifierMixin):
             skeleton_yhat = None
         else:
             skeleton_yhat = self.predict(X_sample)
-            ones_mask = np.ones_like(X_sample, dtype=bool)
             if consistent:
                 base_votes, base_total = self._predict_proba_all_nodes(
-                    X_sample, ones_mask, return_votes=True)
+                    X_sample, None, return_votes=True)
             else:
                 base_votes = None
                 base_total = None
@@ -1142,7 +1204,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         if getattr(self, 'coverage_weight', 0.0) > 0.0:
             if base_total is None:
                 _, base_total = self._predict_proba_all_nodes(
-                    X_sample, ones_mask, return_votes=True)
+                    X_sample, None, return_votes=True)
             uncovered_mask = base_total <= 1e-8
         else:
             uncovered_mask = None
@@ -2255,9 +2317,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         """
         X = self._as_array(X)
 
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
-
         # Legacy hard winner-take-all over a single node.
         if getattr(self, 'prediction_mode', 'soft') == 'winner':
             prediction, _, _ = self._predict_all_nodes(X, observed_mask)
@@ -2287,9 +2346,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         """
         X = self._as_array(X)
 
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
-
         # Use fuzzy membership evaluation across all nodes with full output
         predictions, memberships, paths = self._predict_all_nodes(X, observed_mask)
         return predictions, memberships, paths
@@ -2318,9 +2374,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         """
         X = self._as_array(X)
 
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
-
         return self._predict_proba_all_nodes(X, observed_mask)
 
     def to_rule_classifier(self, feature_names: list = None):
@@ -2348,8 +2401,6 @@ class FERL(BaseEstimator, ClassifierMixin):
                 Per-sample total firing strength, shape (n_samples,).
         """
         X = self._as_array(X)
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
         _, total_memberships = self._predict_proba_all_nodes(X, observed_mask, return_votes=True)
         return total_memberships
 
@@ -2371,8 +2422,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         firing and fall back to the prior.
         """
         X = self._as_array(X)
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
         if not hasattr(self, '_cached_all_nodes'):
             self._cached_all_nodes = self._extract_all_nodes()
         nodes = [nd for nd in self._cached_all_nodes if nd['path_length'] > 0]
@@ -2381,15 +2430,9 @@ class FERL(BaseEstimator, ClassifierMixin):
         M = np.zeros((N, K))
         consequents = np.zeros((K, C))
         names = []
+        products = _PathProducts(self.fuzzy_partitions_, X, observed_mask, floor=membership_floor)
         for k, nd in enumerate(nodes):
-            pm = np.ones(N)
-            for f, fz in zip(nd['path_features'], nd['path_fuzzy_sets']):
-                fmem = self.fuzzy_partitions_[f][fz].membership(X[:, f])
-                fmem = np.where(observed_mask[:, f], fmem, 1.0 / len(self.fuzzy_partitions_[f]))
-                if membership_floor > 0.0:
-                    fmem = np.maximum(fmem, membership_floor)
-                pm *= fmem
-            M[:, k] = pm
+            M[:, k] = products.product(nd['path_features'], nd['path_fuzzy_sets'])
             cp = self.node_dict_access[nd['name']].get('class_probabilities')
             consequents[k] = cp if cp is not None and len(cp) == C else np.ones(C) / C
             names.append(nd['name'])
@@ -2638,9 +2681,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         """
         X = self._as_array(X)
 
-        if observed_mask is None:
-            observed_mask = np.ones_like(X, dtype=bool)
-
         # Get all leaf nodes
         leaf_nodes = self._get_all_leaf_nodes()
 
@@ -2649,9 +2689,9 @@ class FERL(BaseEstimator, ClassifierMixin):
         predictions_dict = {}
 
         # Calculate membership to each leaf for each sample; the leaves share the first steps of their paths
-        step_memberships = {}
+        products = _PathProducts(self.fuzzy_partitions_, X, observed_mask)
         for leaf_name, leaf_node in leaf_nodes.items():
-            memberships = self._calculate_membership_to_leaf(X, leaf_node, observed_mask, step_memberships)
+            memberships = self._leaf_membership(products, leaf_node)
             memberships_dict[leaf_name] = memberships
             predictions_dict[leaf_name] = leaf_node['prediction']
 
@@ -2960,7 +3000,7 @@ class FERL(BaseEstimator, ClassifierMixin):
             X (np.array):
                 Input data array with shape (n_samples, n_features).
             observed_mask (np.array):
-                Boolean mask indicating which features are observed for each sample.
+                Boolean mask indicating which features are observed for each sample (``None``: all of them).
             epsilon (float, default=1e-6):
                 Threshold below which child membership is considered zero.
 
@@ -2982,19 +3022,15 @@ class FERL(BaseEstimator, ClassifierMixin):
         # First pass: collect all node memberships
         node_memberships = {}
 
+        # An unobserved feature counts 1.0 here.
+        products = _PathProducts(self.fuzzy_partitions_, X, observed_mask, unobserved=1.0)
         for node in self._cached_all_nodes:
             # Compute path membership for all samples
             if node['path_length'] == 0:
                 # Root node
                 path_membership = np.ones(n_samples)
             else:
-                path_membership = np.ones(n_samples)
-                # Multiply membership along the path
-                for feature_idx, fuzzy_set_idx in zip(node['path_features'], node['path_fuzzy_sets']):
-                    fuzzy_set = self.fuzzy_partitions_[feature_idx][fuzzy_set_idx]
-                    feature_membership = fuzzy_set.membership(X[:, feature_idx])
-                    feature_membership = np.where(observed_mask[:, feature_idx], feature_membership, 1.0)
-                    path_membership *= feature_membership
+                path_membership = products.product(node['path_features'], node['path_fuzzy_sets'])
 
             node_memberships[node['name']] = {
                 'membership': path_membership,
@@ -3122,7 +3158,7 @@ class FERL(BaseEstimator, ClassifierMixin):
                 Input data array with shape (n_samples, n_features).
             observed_mask (np.array):
                 Boolean mask indicating which features are observed (True) vs unobserved (False).
-                Shape should be (n_samples, n_features).
+                Shape should be (n_samples, n_features). ``None``: every feature is observed.
             epsilon (float, default=1e-6):
                 Threshold below which child membership is considered zero.
 
@@ -3144,28 +3180,15 @@ class FERL(BaseEstimator, ClassifierMixin):
         # First pass: collect all node memberships
         node_memberships = {}
 
+        # An unobserved feature counts 1 / (its number of terms): maximum uncertainty.
+        products = _PathProducts(self.fuzzy_partitions_, X, observed_mask)
         for node in self._cached_all_nodes:
             # Compute path membership for all samples
             if node['path_length'] == 0:
                 # Root node has membership 1.0 for all samples
                 path_membership = np.ones(n_samples)
             else:
-                path_membership = np.ones(n_samples)
-                # Multiply membership along the path
-                for feature_idx, fuzzy_set_idx in zip(node['path_features'], node['path_fuzzy_sets']):
-                    # Check if feature is observed for each sample
-                    feature_observed = observed_mask[:, feature_idx]
-
-                    fuzzy_set = self.fuzzy_partitions_[feature_idx][fuzzy_set_idx]
-                    feature_membership = fuzzy_set.membership(X[:, feature_idx])
-
-                    # For unobserved features, use uniform membership (0.5 for binary, 1.0/n_partitions for multi)
-                    # This represents maximum uncertainty
-                    n_partitions = len(self.fuzzy_partitions_[feature_idx])
-                    uniform_membership = 1.0 / n_partitions
-                    feature_membership = np.where(feature_observed, feature_membership, uniform_membership)
-
-                    path_membership *= feature_membership
+                path_membership = products.product(node['path_features'], node['path_fuzzy_sets'])
 
             node_memberships[node['name']] = {
                 'membership': path_membership,
@@ -3289,7 +3312,7 @@ class FERL(BaseEstimator, ClassifierMixin):
                 The target leaf node.
             observed_mask (np.array):
                 Boolean mask indicating which features are observed (True) vs unobserved (False).
-                Shape should be (n_samples, n_features).
+                Shape should be (n_samples, n_features). ``None``: every feature is observed.
             step_memberships (dict, optional):
                 ``{(feature, fuzzy set): memberships of X}`` that the caller shares between the leaves of one ``X``
                 (it is filled here). Never keep it for another ``X``.
@@ -3298,36 +3321,14 @@ class FERL(BaseEstimator, ClassifierMixin):
             np.array
                 Membership values for each sample to this leaf node.
         """
-        # Get the path from root to leaf
-        path_to_leaf = self._get_path_to_leaf(leaf_node)
+        products = _PathProducts(self.fuzzy_partitions_, X, observed_mask, raw=step_memberships)
+        return self._leaf_membership(products, leaf_node)
 
-        # Start with full membership at root
-        membership = np.ones(X.shape[0])
-
-        # Apply each step in the path
-        for step in path_to_leaf:
-            if step['type'] == 'split':
-                feature_idx = step['feature']
-                fuzzy_set_idx = step['fuzzy_set']
-
-                # Check if feature is observed for each sample
-                feature_observed = observed_mask[:, feature_idx]
-
-                step_membership = None if step_memberships is None else step_memberships.get((feature_idx, fuzzy_set_idx))
-                if step_membership is None:
-                    fuzzy_set = self.fuzzy_partitions_[feature_idx][fuzzy_set_idx]
-                    step_membership = fuzzy_set.membership(X[:, feature_idx])
-                    if step_memberships is not None:
-                        step_memberships[(feature_idx, fuzzy_set_idx)] = step_membership
-
-                # For unobserved features, use uniform membership
-                n_partitions = len(self.fuzzy_partitions_[feature_idx])
-                uniform_membership = 1.0 / n_partitions
-                step_membership = np.where(feature_observed, step_membership, uniform_membership)
-
-                membership = membership * step_membership
-
-        return membership
+    def _leaf_membership(self, products: _PathProducts, leaf_node: dict) -> np.array:
+        """The path membership of a leaf (``products``: the call's :class:`_PathProducts`), from the splits of its name."""
+        steps = [(step['feature'], step['fuzzy_set']) for step in self._get_path_to_leaf(leaf_node)
+                 if step['type'] == 'split']
+        return products.product([feature for feature, _ in steps], [fuzzy_set for _, fuzzy_set in steps])
 
     def _get_path_to_leaf(self, leaf_node: dict) -> list:
         """
