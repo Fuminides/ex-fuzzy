@@ -326,13 +326,13 @@ log), *decision* (waits for the maintainer).
 | [FERL-22](speedup_audit/ferl.md) | rounding-only | code reading | numerics-changing options (listed, not proposed as exact) | decision |
 | [FERL-23](speedup_audit/ferl.md) | bit-identical | code reading | MDLP repeats per feature what depends only on y, and per level what a prefix sum gives | open |
 | [FERL-24](speedup_audit/ferl.md) | bit-identical | measured | the kernel covers one of five per-candidate steps and is resolved again for every candidate | open |
-| [MINE-01](speedup_audit/deep_mine.md) | bit-identical | measured | score an individual from its selected rules only, in rule-major layout (both rule modes) | open |
-| [MINE-02](speedup_audit/deep_mine.md) | bit-identical | measured | remember the fitness of every mask already scored | open |
-| [MINE-03](speedup_audit/deep_mine.md) | bit-identical | measured | score each distinct association row once, with counts | open |
+| [MINE-01](speedup_audit/deep_mine.md) | bit-identical | measured | score an individual from its selected rules only, in rule-major layout (both rule modes) | done |
+| [MINE-02](speedup_audit/deep_mine.md) | bit-identical | measured | remember the fitness of every mask already scored | done |
+| [MINE-03](speedup_audit/deep_mine.md) | bit-identical | measured | score each distinct association row once, with counts | done |
 | [MINE-04](speedup_audit/deep_mine.md) | bit-identical / rounding-only | measured, code reading | compiled kernel for the population score over the non-zero firing | open; part needs a decision |
 | [MINE-05](speedup_audit/deep_mine.md) | rounding-only | measured | class scores by one matrix product per class | decision |
 | [MINE-06](speedup_audit/deep_mine.md) | bit-identical | measured | mining re-runs identical work per class when features are capped | open |
-| [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | open |
+| [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | done |
 | [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | open |
 | [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | open |
 | [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | done |
@@ -519,6 +519,11 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | DEEP-01 | c9fb087 | As above; 54 test cases against resampling one replicate at a time. | 1.99x to 2.72x cumulative (efficiency cores). |
 | 2026-12-14 | DEEP-04 | 02499b2 | As above; 27 test cases against the loop over features, with duplicate columns and forced chunks. | 2.26x to 3.40x cumulative (efficiency cores). |
 | 2026-12-14 | DEEP-07 | f0f68a7 | `predict_proba` and `node_activation_matrix` with and without masks and NaN cells. | Prediction 1.2x to 2.5x; whole series 1.4x to 4.2x on the six larger cases, 2.0x on 6,000 rows of GiveMeSomeCredit, 2.3x on heloc (efficiency cores). |
+| 2026-12-14 | MINE-07 | de78580 | Pools field by field on five tasks; then, for the series: the selected mask, the generator state and every scored population on 532 cases (pools of real tasks and synthetic ones, run lengths 1 to 200, negative weights, repeated samples), 54 whole fits by the implementer, and by the coordinator 14 larger fits (5,000 to 8,000 rows of SDSS17, customer_satisfaction and APSFailure, splice, MIC, anneal, heloc, both modes) and 48 fits of 60 to 905 rows. | Pre-screen step 1.7x to 2.1x (efficiency cores); nothing for the search. |
+| 2026-12-14 | MINE-01 | 1b5066d | As above; the additive order against `np.add.reduceat` for run lengths 1 to 300. | Search 3.4x to 5.8x on heloc, splice, 8,000 rows of SDSS17 and credit-g (efficiency cores). |
+| 2026-12-14 | MINE-02 | afa58cf | As above; a test checks that no mask is scored twice. | Search a further 1.3x to 3.3x on the same tasks; 0.93x (within noise) on credit-g, additive. |
+| 2026-12-14 | MINE-03 | 5a60dd2 | As above; grouping against a byte comparison of the columns. | Search a further 1.2x to 2.7x on heloc, SDSS17 and credit-g; none on splice (79% distinct samples). |
+| 2026-12-14 | MINE-01 (size rule) | 4f780e5 | Both routes forced on each side of the limit, with the route asserted. | Whole series, default fit: 2.8x to 7.8x on six tasks of 400 to 8,000 rows (2.5x to 9.0x with other settings), 1.4x to 1.5x on 5,000 rows of APSFailure (mutual information dominates), 0.8x to 1.5x (noise around 1) under 250 rows (efficiency cores). |
 
 Notes on the log:
 
@@ -526,3 +531,13 @@ Notes on the log:
   code). Such rows are never dropped; a test covers it.
 - `side='right'` in DEEP-02's lookup cannot be pinned by a test: it only matters when a uniform lands exactly on a
   cumulative probability.
+- MINE-01 as first implemented was slower than the dense product under about 150 samples (0.50x at 60 rows). The
+  per-mask route pays a fixed number of NumPy calls per mask; `DENSE_SCORING_SAMPLES` keeps the dense product below
+  a measured crossover (225 samples additive, 125 sufficient). A shape rule cannot see how many samples are
+  distinct: on 150 to 200 rows of anneal, additive, the dense route is 21-46% slower than the per-mask one would be.
+- MINE-01, sufficient mode: the old maximum also took the 0 of every unselected rule. The new one runs over the
+  selected rules only, which differs only when a class score is not positive, and such a score never decides a
+  prediction (a positive score beats it; with none positive the default class is taken).
+- MINE-01, additive mode, reproduces the order of NumPy's pairwise sum (2.5.5 here). The code is deterministic on
+  its own; only its equality with the dense route, which two tests pin, depends on NumPy keeping that order.
+- A pool with a non-finite weight, or not float64, takes the dense route: `0 * nan` is `nan` there.
