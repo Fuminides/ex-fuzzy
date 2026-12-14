@@ -352,20 +352,20 @@ log), *decision* (waits for the maintainer).
 | [MINE-12](speedup_audit/deep_mine.md) | bit-identical | measured | the tree structure is recovered from the node names by quadratic string scans | open |
 | [MINE-13](speedup_audit/deep_mine.md) | bit-identical | measured | the `(N, K, C)` array is built for every rule and is the memory ceiling | open |
 | [MINE-14](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | `hybrid` recomputes the cautious mass of shared ancestors for every leaf | open |
-| [GA-01](speedup_audit/ga_classifier.md) | bit-identical | measured | The partitions of every feature are decoded for each candidate, although only the used ones are read | open |
+| [GA-01](speedup_audit/ga_classifier.md) | bit-identical | measured | The partitions of every feature are decoded for each candidate, although only the used ones are read | done |
 | [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | open |
 | [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | open |
-| [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | open |
+| [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | done (with GA-13) |
 | [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | open |
 | [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | open |
 | [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | open |
 | [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | open |
 | [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | open |
 | [GA-09](speedup_audit/ga_classifier.md) | bit-identical | measured | Each decoded term is built twice as a Python object (raw, then normalised) | open |
-| [GA-13](speedup_audit/ga_classifier.md) | bit-identical | measured | Score the candidate on a rule-major table built by left-to-right products of membership rows | open |
-| [GA-14](speedup_audit/ga_classifier.md) | bit-identical | measured | The second dominance and association pass after pruning recomputes what the first pass holds (Type-1) | open |
+| [GA-13](speedup_audit/ga_classifier.md) | bit-identical | measured | Score the candidate on a rule-major table built by left-to-right products of membership rows | done |
+| [GA-14](speedup_audit/ga_classifier.md) | bit-identical | measured | The second dominance and association pass after pruning recomputes what the first pass holds (Type-1) | done |
 | [GA-15](speedup_audit/ga_classifier.md) | bit-identical | measured | `_decode_condition_rows` overhead on small data | open |
-| [GA-16](speedup_audit/ga_classifier.md) | bit-identical | measured | `_dominance` copies the firing table three times per pass; class masks are rebuilt per candidate | open |
+| [GA-16](speedup_audit/ga_classifier.md) | bit-identical | measured | `_dominance` copies the firing table three times per pass; class masks are rebuilt per candidate | done (with GA-13) |
 | [GA-11](speedup_audit/ga_classifier.md) | bit-identical | measured | The Type-2 denominator's per-rule strided sums have an exact vectorised form | open |
 | [GA-18](speedup_audit/ga_classifier.md) | bit-identical | code reading | Duplicate-rule detection in `_decode_population` is quadratic in the rules | open |
 | [GA-19](speedup_audit/ga_classifier.md) | method change | measured | Between a quarter and two thirds of each generation's offspring are exact copies of scored genotypes | decision |
@@ -401,8 +401,8 @@ log), *decision* (waits for the maintainer).
 | [REG-27](speedup_audit/regression.md) | bit-identical | measured | every step converts the connections and builds a `pd.Series` that the loops discard | open |
 | [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `study_attractors_FCM` simulates the initial states one at a time | open; part needs a decision |
 | [REG-29](speedup_audit/regression.md) | bit-identical | measured | pandas is imported for one optional `pd.Series` | open |
-| [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | open |
-| [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | open |
+| [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | done (with GA-13) |
+| [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | done (with GA-13) |
 | [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | open |
 | [RULES-04](speedup_audit/rules_sets.md) | bit-identical | measured | Finalization fuzzifies every feature although the rules use a few | open |
 | [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | open |
@@ -534,6 +534,9 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | MINE-06 (a) | 5f948de | As above; the pool kept for the next class is not changed by the first. | Default fits a further 1.04x to 1.17x on two-class tasks; 1.83x to 2.00x with 16 features per class and 4 conditions. |
 | 2026-12-14 | MINE-06 (b) | fec67a3 | As above; `only_class` against filtering the full pool on 518 cases, and by the coordinator on the mining calls of five fits. | Mining stage 2.05x (MIC, 8 classes), 1.87x (anneal, 5), 1.06x to 1.18x (3 classes); under the noise on a whole fit. |
 | 2026-12-14 | MINE-06 (c) | not committed | Exact (snapshot `15-MINE-06c`). | 1.00x to 1.04x on six fits: dropped. |
+| 2026-12-14 | GA-01 | 69bdc07 | Every candidate's score bit for bit (recorded chromosomes of real fits, changed copies, random ones, degenerate partitions, genes outside the bounds), and whole fits (model leaf by leaf, predictions, probabilities, search log, incumbents, generator state) on 218 cases by the implementer; by the coordinator 28 whole fits on the tip, 31 on the second snapshot and 10 on the first (up to 25,000 rows, 338 columns, 8 classes; `ds_mode` 0/1/2, unknown class, fixed partitions, Type-2, float32, 99 and 100 rows, narrow problems where the dense decoder takes over), each with the sequence of chromosomes scored and 370 to 800 rescored chromosomes. | Fits 1.16x at 338 columns (2.2x per candidate at 1,700, implementer-reported); 1.01x to 1.06x on narrow data (CPU time, efficiency cores). |
+| 2026-12-14 | GA-13 (with GA-04, GA-16, RULES-01, RULES-02) | 889585a | As above; the rule-major kernel against the gather, the dominance on both layouts, the route on each side of 100 rows, the constants following the rows. | Fits a further 1.64x to 2.68x; per candidate 1.9x (credit-g) and 2.5x (heloc), interleaved. Whole series against the original: 1.8x to 3.9x on ten tasks from 479 rows, 1.2x at 100 rows. |
+| 2026-12-14 | GA-14 | 5614599 | As above; the survivors after pruning with none, some and all rules pruned. | Per candidate 1.06x to 1.15x on fixed partitions and under 100 rows (interleaved; the snapshot before it measures 1.00x there). Not visible on whole fits, whose timings moved by 15% between snapshots that share that code. |
 
 Notes on the log:
 
@@ -566,3 +569,13 @@ Notes on the log:
 - The per-snapshot timings of a whole Mine+Search fit move by 10 to 30% between rounds on the shared efficiency
   cores (a three-class task showed 1.33x for an item that only touches two-class tasks). MINE-06 (b) was judged
   on its own stage, replaying the mining calls of real fits, not on whole fits.
+- GA-13: the finding measured the rule-major route slower at 748 x 4 (0.86x). It did not reproduce: the route is
+  quicker from 100 rows on 3 to 20 features (`rule_major_min_rows`), and equal below.
+- GA-13: no test failed when the clip of the columns to the normalisation domain was removed; the clip only matters
+  for rows outside the domain the problem first saw (growing data). A test for it was added (48dc1f2).
+- GA-01: the implementer reported that an interval Type-2 partition of an unused feature could raise in the old
+  code and is now skipped. No chromosome was found where the two sides differ: 1,541 Type-2 chromosomes with
+  degenerate partitions, on the dense and the sparse route, score or raise identically.
+- Four timing tests of `tests/test_equal_time_benchmark.py` fail at background priority on every version of the
+  code (HEAD, the snapshots and 27242fd alike): they measure wall-clock budgets of 0.05 to 0.1 s. Run that file on
+  idle cores after the grid.
