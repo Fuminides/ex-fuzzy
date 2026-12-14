@@ -238,6 +238,23 @@ def rule_base_from_intervals(interval_rules: list, n_features: int, n_classes: i
     return master, order
 
 
+class _Firing:
+    """
+    One model's firing strengths on one set of samples, and what is derived from them, each computed once.
+
+    ``prepared`` is the input as the rule base sees it (None when the caller gave the firing), ``raw`` what
+    ``rule_base.compute_firing_strengths`` returns (samples x rules; samples x rules x 2 for interval Type-2 rules)
+    and ``matrix`` the firing matrix of ``RuleBasedClassifier.firing``: ``raw`` with interval strengths averaged.
+    ``derived`` holds the association degrees, the winning rules and the additive scores once asked for, and
+    ``members`` the same for each member of a one-vs-rest model.
+    """
+
+    def __init__(self, prepared, raw, matrix):
+        self.prepared, self.raw, self.matrix = prepared, raw, matrix
+        self.derived = {}
+        self.members = []
+
+
 class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
     """
     A fitted classifier that is nothing but a native rule base: the common form of every rule model.
@@ -349,11 +366,7 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         an additive model, of the largest class score (with ``link='normalize'``, a sample whose scores are all
         0 takes the most probable class of the priors)."""
         if self.mixture is not None:
-            scores = self.decision_scores(X)
-            prediction = np.argmax(scores, axis=1)
-            if self.link == 'normalize':
-                prediction[scores.max(axis=1) <= 0] = int(np.argmax(self._priors()))
-            return self.classes_[prediction]
+            return self._labels_from_scores(self.decision_scores(X))
         return self.classes_[self.rule_base.winning_rule_predict(self._inputs(X))]
 
 
@@ -366,15 +379,7 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         :mod:`ex_fuzzy._proba`), or are divided by their sum when it has none.
         """
         if self.mixture is not None:
-            scores = self.decision_scores(X)
-            if self.link == 'identity':
-                # Sums of hundreds of shares can overshoot [0, 1] by a rounding error, which is not a probability.
-                return np.clip(scores, 0.0, 1.0)
-            if self.link == 'normalize':
-                return _proba.belief_probabilities(scores, self._priors(),
-                                                   getattr(self.rule_base, 'proba_weights', None))
-            exponentials = np.exp(scores - scores.max(axis=1, keepdims=True))
-            return exponentials / exponentials.sum(axis=1, keepdims=True)
+            return self._proba_from_scores(self.decision_scores(X))
         X = self._inputs(X)
         if len(self.rule_base.get_rules()) == 0:
             return np.tile(self._priors(), (X.shape[0], 1))
@@ -400,6 +405,110 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
             raise ValueError('No single rule decides a prediction of an additive model; use contributions(X).')
         prediction, winners, association, confidence = self.rule_base.explainable_predict(self._inputs(X))
         return rl.ExplainedPrediction(self.classes_[prediction], winners, association, confidence)
+
+
+    # The methods below are the entry points of the evaluation protocol (``rule_protocol.rule_report``): the same
+    # results as ``predict``, ``predict_proba`` and ``explainable_predict``, derived from one ``_Firing`` instead
+    # of firing the rules in each of them.
+
+    def _fire(self, X, firing=None) -> _Firing:
+        """``X`` prepared and fired once. ``firing``, if given, must be ``self.firing(X)``; it is used as it is for
+        a Type-1 model, and an interval Type-2 one fires itself (its winners need the unaveraged strengths)."""
+        return self._firing_of(self._inputs(X), firing)
+
+
+    def _firing_of(self, prepared: np.ndarray, firing=None) -> _Firing:
+        """The firing of the rule base on inputs that are already prepared (see :meth:`_fire`)."""
+        n_samples = prepared.shape[0]
+        if not self.rule_base.get_rules():
+            empty = np.zeros((n_samples, 0))
+            return _Firing(prepared, empty, empty)
+        if firing is not None and self.rule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
+            return _Firing(prepared, firing, firing)
+        raw = self.rule_base.compute_firing_strengths(prepared)
+        matrix = np.asarray(raw, dtype=float)
+        if matrix.ndim > 2:  # as rule_mixture.rule_firing: interval strengths are averaged
+            matrix = matrix.reshape(matrix.shape[0], matrix.shape[1], -1).mean(axis=2)
+        return _Firing(prepared, raw, matrix)
+
+
+    def _scores_from(self, firing: np.ndarray) -> np.ndarray:
+        """``decision_scores`` of a firing matrix, over the same blocks of samples (so BLAS receives the same shapes)."""
+        rows = rl.FIRING_BLOCK_BYTES // (8 * max(len(self.rule_base.get_rules()), 1))
+        if rows >= firing.shape[0]:
+            return self.mixture.scores(firing)
+        return np.concatenate([self.mixture.scores(firing[start:stop])
+                               for start, stop in rl._block_bounds(firing.shape[0], rows)])
+
+
+    def _labels_from_scores(self, scores: np.ndarray) -> np.ndarray:
+        prediction = np.argmax(scores, axis=1)
+        if self.link == 'normalize':
+            prediction[scores.max(axis=1) <= 0] = int(np.argmax(self._priors()))
+        return self.classes_[prediction]
+
+
+    def _proba_from_scores(self, scores: np.ndarray) -> np.ndarray:
+        if self.link == 'identity':
+            # Sums of hundreds of shares can overshoot [0, 1] by a rounding error, which is not a probability.
+            return np.clip(scores, 0.0, 1.0)
+        if self.link == 'normalize':
+            return _proba.belief_probabilities(scores, self._priors(), getattr(self.rule_base, 'proba_weights', None))
+        exponentials = np.exp(scores - scores.max(axis=1, keepdims=True))
+        return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+
+    def _scores_of(self, fired: _Firing) -> np.ndarray:
+        if 'scores' not in fired.derived:
+            fired.derived['scores'] = self._scores_from(fired.matrix)
+        return fired.derived['scores']
+
+
+    def _degrees_of(self, fired: _Firing) -> np.ndarray:
+        if 'degrees' not in fired.derived:
+            fired.derived['degrees'] = self.rule_base.compute_association_degrees(
+                fired.prepared, firing_strengths=fired.raw)
+        return fired.derived['degrees']
+
+
+    def _winners_of(self, fired: _Firing) -> np.ndarray:
+        """Index of the winning rule of each sample, -1 where none fires (what ``MasterRuleBase._winning_rules``
+        returns first, from the firing already computed). Only for a model that has rules."""
+        if 'winners' not in fired.derived:
+            degrees = self._degrees_of(fired)
+            winners = np.argmax(degrees, axis=1)
+            winners[np.max(degrees, axis=1) == 0.0] = -1
+            fired.derived['winners'] = winners
+        return fired.derived['winners']
+
+
+    def _predict_of(self, fired: _Firing) -> np.ndarray:
+        """``predict`` from a firing."""
+        if self.mixture is not None:
+            return self._labels_from_scores(self._scores_of(fired))
+        winners = self._winners_of(fired) if self.rule_base.get_rules() else np.full(fired.matrix.shape[0], -1)
+        return self.classes_[self.rule_base._winning_consequents(winners, False)]
+
+
+    def _proba_of(self, fired: _Firing) -> np.ndarray:
+        """``predict_proba`` from a firing."""
+        if self.mixture is not None:
+            return self._proba_from_scores(self._scores_of(fired))
+        if len(self.rule_base.get_rules()) == 0:
+            return np.tile(self._priors(), (fired.matrix.shape[0], 1))
+        if self.rule_distributions is not None:
+            table = np.vstack([np.asarray(self.rule_distributions, dtype=float), self._priors()])
+            return table[self._winners_of(fired)]
+
+        degrees = self._degrees_of(fired)
+        consequents = np.asarray(self.rule_base.get_consequents(), dtype=int)
+        beliefs = np.zeros((degrees.shape[0], self.nclasses_))
+        for consequent in range(self.nclasses_):
+            columns = degrees[:, consequents == consequent]
+            if columns.shape[1]:
+                beliefs[:, consequent] = columns.max(axis=1)
+        return _proba.belief_probabilities(beliefs, self._priors(),
+                                           getattr(self.rule_base, 'proba_weights', None))
 
 
     def print_rules(self, return_rules: bool = False, bootstrap_results: bool = False):
@@ -561,19 +670,49 @@ class OneVsRestRuleClassifier(RuleBasedClassifier):
         (``'win_share'``), its coverage times its mean absolute weight for an additive one
         (``'mean_abs_contribution'``); ``'member_importance'`` when the members are of both kinds.
         """
+        prepared = self._inputs(X)  # the members read their inputs as this model does (same input_dtype)
+        return self._importance_of([member._firing_of(prepared) for member in self.members])
+
+
+    def _importance_of(self, member_firings: list) -> tuple:
         per_member, kinds = [], set()
-        for member in self.members:
+        for member, fired in zip(self.members, member_firings):
             n_rules = len(member.rule_base.get_rules())
             if member.mixture is not None:
-                coverage = member.firing(X).mean(axis=0) if n_rules else np.zeros(0)
+                coverage = fired.matrix.mean(axis=0) if n_rules else np.zeros(0)
                 per_member.append(coverage * np.abs(np.asarray(member.mixture.coef_, dtype=float)).mean(axis=1))
                 kinds.add('mean_abs_contribution')
             else:
-                winners = np.asarray(member.explainable_predict(X)[1], dtype=int)
+                winners = (member._winners_of(fired) if n_rules else np.full(fired.matrix.shape[0], -1)).astype(int)
                 per_member.append(np.bincount(winners[winners >= 0], minlength=n_rules)[:n_rules] / len(winners))
                 kinds.add('win_share')
         values = np.array([per_member[k][index] for k, index in self.member_rule_], dtype=float)
         return (kinds.pop() if len(kinds) == 1 else 'member_importance'), values
+
+
+    def _firing_of(self, prepared: np.ndarray, firing=None) -> _Firing:
+        """The firing of the union rule base, and of every member on the same inputs (see ``_fire``)."""
+        fired = super()._firing_of(prepared, firing)
+        fired.members = [member._firing_of(prepared) for member in self.members]
+        return fired
+
+
+    def _positive_of(self, fired: _Firing) -> np.ndarray:
+        if 'positive' not in fired.derived:
+            fired.derived['positive'] = np.column_stack(
+                [np.asarray(member._proba_of(member_fired), dtype=float)[:, 1]
+                 for member, member_fired in zip(self.members, fired.members)])
+        return fired.derived['positive']
+
+
+    def _proba_of(self, fired: _Firing) -> np.ndarray:
+        positive = self._positive_of(fired)
+        totals = positive.sum(axis=1, keepdims=True)
+        return np.divide(positive, totals, out=np.full_like(positive, 1.0 / positive.shape[1]), where=totals > 0)
+
+
+    def _predict_of(self, fired: _Firing) -> np.ndarray:
+        return self.classes_[np.argmax(self._proba_of(fired), axis=1)]
 
 
     def print_rules(self, return_rules: bool = False, bootstrap_results: bool = False):
