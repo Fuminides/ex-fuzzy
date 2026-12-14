@@ -191,6 +191,9 @@ These are not speed-ups. They are recorded here because the audit found them, an
 | REG-18 | The memo of `mixture_search` ignores the fuzzy partitions, so with optimised partitions a candidate can receive another candidate's score. | Measured: 48 of 178 memo hits returned a wrong score (largest difference 0.0041 in macro F1); 0 wrong with fixed partitions. **Fixed in 884d911** (2026-12-14): the key holds the fuzzy sets the rules read; 0 wrong hits; seeded fits with fixed partitions unchanged to the bit on 21 cases. |
 | REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. **Fixed in 0fde300** (2026-12-14): end points by sorted switch points, equal to a brute force over the corners on 3,960 random rule sets; `compute_centroid_t2_l` / `_r` had the same loop (80 of 3,000 random sets hung) and use the same computation. |
 | HARN-03 | A benchmark unit that ends its process without a result stops its worker, or is rerun without end when the exit code is 1; two workers can take over the same dead claim. | Code reading only; no occurrence in the pilot or the grids. |
+| EVAL null rules | `bootstrapping_test.generate_random_rules` is given one term count per variable and reads only the first (the list is broadcast against a draw of size one): every variable draws its term below the first variable's count. | Measured on 27242fd and on the new code alike: `generate_null_distribution` raises `IndexError` on credit-g, anneal and splice (a later variable has fewer terms than the first) and runs where every variable has the same number of terms (SDSS17, heloc, diabetes). By reading: where the first variable has fewer terms than another, that other never draws its last ones. Recorded; the repair is assigned. |
+| EVAL shared variables | `pattern_stability.check_shared_variables` reads the parameters of a categorical set as NaN, which differs from itself, and raises `AttributeError` for interval sets: fits with a categorical variable never count as sharing their variables. | Measured on both codes: three fits of credit-g on the same partitions do not "share linguistic variables", so the symbolic level of the stability protocol (`rule_protocol._symbolic`) is reported as unavailable; two Type-2 fits of diabetes raise `AttributeError` ('IVFS' object has no attribute 'membership_parameters'), which that level does not catch (it catches `ValueError`). Recorded; the repair is assigned. |
+| EVAL loader codes | When a printed model makes `load_fuzzy_rules` give a variable its ordinal conditions half way through the text, a compound condition read before that keeps the code it had in the variable that was replaced. | Found by the implementer while testing EVAL-20 (the old code does the same); a rule was then merged with another by the loader. Recorded; the repair is assigned. |
 | FERL node list | The cached list of nodes that prediction reads is not dropped when the root gets its prediction at the end of a fit, nor when a tree is pruned or restored. | Measured: after a fit that stops without a further split, `'winner'` predicts -1 where only the root covers a sample and `'hard_gate'` gives uniform probabilities (15 of 30 fits differ in those two modes); pruned fits choose another alpha or predict differently in `'soft_gate'` (4 of 9), `'hard_gate'` (6 of 9) and `'winner'` (5 of 9). `'soft'`: 0 of 30 fits and 0 of 10 pruned fits. **Fixed in fa66e8f** (2026-12-14): equal to the old class patched to drop the list, in every mode. |
 | FERL S1 | `fit_with_pruning` does not return the tree of the alpha it reports: the backup is pruned in place, the restored dictionary holds other node objects than the tree, and `tree_rules` never decreases. | Measured (old and new code alike): `tree_rules` 40 reported for a tree of 22 leaves (splice, Gini, 40 rules). Not used by the benchmark. **Fixed in 7ea29ae** (2026-12-14): equal, on 12 models in the four modes, to a reference that prunes a deep copy of the whole model for every alpha. |
 | FERL learned options | `split_mode='learned'` with `prediction_mode` `'soft_gate'`, `'hard_gate'` or `'winner'` raises a `TypeError` inside the scan; with `multiway_splits=True` an `IndexError`. | Measured on four datasets, old and new code alike; also with `consistent_cci=False`. **Fixed in 66042c5** (2026-12-14): the learned scan takes the soft-vote baseline in every mode (a choice of method, see the decisions below); `multiway_splits=True` and fewer than two bootstrap replicates raise a `ValueError`. |
@@ -470,25 +473,25 @@ log), *decision* (waits for the maintainer).
 | [EVAL-26](speedup_audit/evaluation.md) | bit-identical | measured | on wide data, finalization fuzzifies every feature for rules that use a few (call site, cross-reference) | open |
 | [EVAL-27](speedup_audit/evaluation.md) | bit-identical | measured | Type-2 rule bases fire through a kernel that costs rules x features, not conditions (cross-reference) | open |
 | [EVAL-04](speedup_audit/evaluation.md) | bit-identical | measured | the object fallback evaluates every candidate three times over | open |
-| [EVAL-05](speedup_audit/evaluation.md) | bit-identical | measured | bootstrap intervals fire the model once per draw and hold every resampled copy of X | open |
+| [EVAL-05](speedup_audit/evaluation.md) | bit-identical | measured | bootstrap intervals fire the model once per draw and hold every resampled copy of X | done |
 | [EVAL-06](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence loops rebuild the class mask per rule; the grouped kernel exists | open |
 | [EVAL-07](speedup_audit/evaluation.md) | bit-identical | grid record, code reading | `rule_report` asks the evaluator for firing it already has (cross-reference) | open |
 | [EVAL-08](speedup_audit/evaluation.md) | bit-identical | code reading | small per-call waste | open |
-| [EVAL-09](speedup_audit/evaluation.md) | bit-identical | measured | the original prediction is recomputed r + 1 times per test and per rule | open |
-| [EVAL-10](speedup_audit/evaluation.md) | bit-identical | measured | column tests copy X, permute unused columns and re-fuzzify on every draw | open |
+| [EVAL-09](speedup_audit/evaluation.md) | bit-identical | measured | the original prediction is recomputed r + 1 times per test and per rule | done |
+| [EVAL-10](speedup_audit/evaluation.md) | bit-identical | measured | column tests copy X, permute unused columns and re-fuzzify on every draw | done |
 | [EVAL-11](speedup_audit/evaluation.md) | method change | code reading | rule-wise column test draws a fresh set of permuted datasets per rule (method change) | decision |
-| [EVAL-12](speedup_audit/evaluation.md) | bit-identical | measured | random rules are drawn with one O(d) generator call per antecedent (quadratic in features) | open |
-| [EVAL-13](speedup_audit/evaluation.md) | bit-identical | measured | every random rule re-evaluates memberships that do not depend on the rule or the labels | open |
+| [EVAL-12](speedup_audit/evaluation.md) | bit-identical | measured | random rules are drawn with one O(d) generator call per antecedent (quadratic in features) | done |
+| [EVAL-13](speedup_audit/evaluation.md) | bit-identical | measured | every random rule re-evaluates memberships that do not depend on the rule or the labels | done |
 | [EVAL-14](speedup_audit/evaluation.md) | bit-identical | measured | the refits are independent and serial; nothing blocks a process pool | open |
-| [EVAL-15](speedup_audit/evaluation.md) | bit-identical | measured | the summary derives every rule base's keys twice and the variables' spec once per fit | open |
-| [EVAL-16](speedup_audit/evaluation.md) | bit-identical | measured | prediction sets are built with a Python loop over samples x classes | open |
-| [EVAL-17](speedup_audit/evaluation.md) | bit-identical | measured | rule-level explanations loop over samples x rules and fire the model twice | open |
-| [EVAL-18](speedup_audit/evaluation.md) | bit-identical | measured | calibration fires the model twice on the calibration set | open |
-| [EVAL-19](speedup_audit/evaluation.md) | bit-identical | measured | dense loading builds two float arrays of d per rule and converts them element by element | open |
-| [EVAL-20](speedup_audit/evaluation.md) | bit-identical | measured | three regex calls per condition, two of them for a clause that is usually absent | open |
-| [EVAL-21](speedup_audit/evaluation.md) | bit-identical | measured | the rule matrix is filled one pandas cell at a time | open |
-| [EVAL-22](speedup_audit/evaluation.md) | bit-identical | measured | useless columns are dropped one at a time (quadratic in features) | open |
-| [EVAL-23](speedup_audit/evaluation.md) | bit-identical | code reading | the report predicts each split twice | open |
+| [EVAL-15](speedup_audit/evaluation.md) | bit-identical | measured | the summary derives every rule base's keys twice and the variables' spec once per fit | done |
+| [EVAL-16](speedup_audit/evaluation.md) | bit-identical | measured | prediction sets are built with a Python loop over samples x classes | done |
+| [EVAL-17](speedup_audit/evaluation.md) | bit-identical | measured | rule-level explanations loop over samples x rules and fire the model twice | done |
+| [EVAL-18](speedup_audit/evaluation.md) | bit-identical | measured | calibration fires the model twice on the calibration set | done |
+| [EVAL-19](speedup_audit/evaluation.md) | bit-identical | measured | dense loading builds two float arrays of d per rule and converts them element by element | done |
+| [EVAL-20](speedup_audit/evaluation.md) | bit-identical | measured | three regex calls per condition, two of them for a clause that is usually absent | done |
+| [EVAL-21](speedup_audit/evaluation.md) | bit-identical | measured | the rule matrix is filled one pandas cell at a time | done |
+| [EVAL-22](speedup_audit/evaluation.md) | bit-identical | measured | useless columns are dropped one at a time (quadratic in features) | done |
+| [EVAL-23](speedup_audit/evaluation.md) | bit-identical | code reading | the report predicts each split twice | done |
 | [EVAL-24](speedup_audit/evaluation.md) | bit-identical | measured | modules that need no estimator import scikit-learn (and unused pandas) at top level | open |
 | [EVAL-25](speedup_audit/evaluation.md) | bit-identical | measured | pandas is most of the import of the inference-only modules (cross-reference) | open |
 | [HARN-01](speedup_audit/harness_build.md) | bit-identical | measured | the benchmark builds FERL with its Python backend although the compiled kernel is built | open |
@@ -567,6 +570,20 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | REG-05 | 1aa4377 | As above. | Crisp sufficient fits 1.24x (800 x 10) and 1.52x (20,000 x 8). |
 | 2026-12-14 | REG-06 | db5eeb8 | As above. | Whole fits 1.02x to 1.17x; the objective alone 1.01x to 1.28x. Through this commit, whole fits 1.14x to 3.26x against the start of the wave. |
 | 2026-12-14 | REG-09 | d8912bf, tests c47ae5e, knob removed 442c4c4 | As above; 11 of the fits with `unique_antecedents`, two of them on wide data where the row comparison runs for every population. | The objective alone with `unique_antecedents`: 1.01x (10,000 x 8) to 1.54x (200 x 8). |
+| 2026-12-14 | EVAL-05 | f683d77 | `eval_verify.py`: the function run on 27242fd and on the new code with the same seeds on real tasks (results by bits and type, errors by type and message, attributes left on the rules, the global generator's state), with repeated calls on other data, on the array changed in place and on a changed model: 136 cases (20 the same error). Implementer: 302. | 3.4x to 6.7x (133 to 3,000 rows, 30 and 100 draws). |
+| 2026-12-14 | EVAL-09 | 89e9208 | As above: 240 cases for the four permutation tests (5 the same error). Implementer: 379. | `permutation_labels_test` 2.1x to 3.6x; `rulewise_label_permutation_test` 4.4x to 10.2x. |
+| 2026-12-14 | EVAL-10 | 9e09bc4 | As EVAL-09. | 1.5x to 2.2x. |
+| 2026-12-14 | EVAL-12 | d22012f | As above: 85 cases (27 the same IndexError, see the defects). Implementer: 277. | `generate_random_rules` 1.9x (4 variables) to 55x (300); `generate_null_distribution` 1.3x to 1.7x. |
+| 2026-12-14 | EVAL-13 | fb8e6ec | As EVAL-12. | `generate_null_distribution` 3.6x to 6.2x on top of EVAL-12. |
+| 2026-12-14 | EVAL-15 | 02bec1f | As above: 81 cases (41 the same error, 29 of them because of categorical variables, see the defects). Implementer: 1,047. | Summary 1.3x to 1.4x (2 fits), 2x (6), 2.2x to 2.4x (30); `check_shared_variables` 0.75x to 0.87x with 2 fits (0.05 to 0.14 ms), 1.7x to 1.9x with 6. |
+| 2026-12-14 | EVAL-18 | 9b16769 | As above: 408 cases for the conformal functions (28 the same error). Implementer: 821. | `calibrate` 1.44x to 1.60x. |
+| 2026-12-14 | EVAL-16 | 372061f | As EVAL-18. | `predict_set` 3.2x (67 rows) to 25x (3,000 rows); 0.79x to 1.08x with one row (the old loop, under half a millisecond). |
+| 2026-12-14 | EVAL-17 | 2be9421 | As EVAL-18. | `predict_set_with_rules` 3.1x to 11.1x on top of EVAL-16 from 67 rows on; 1.45x to 1.67x with one row. |
+| 2026-12-14 | EVAL-19 | e57ec75 | As above: 45 cases (10 the same error). Implementer: 169. | Dense loads 1.15x to 1.45x; sparse loads untouched. |
+| 2026-12-14 | EVAL-20 | faf0879 | As EVAL-19. | On top of EVAL-19: sparse loads 1.19x to 1.27x, a small dense load 1.39x, large dense loads 1.0x to 1.07x, a sparse load with a clause in every rule 1.03x. |
+| 2026-12-14 | EVAL-21 | bfd9370 | As above: 66 cases (1 the same error). Implementer: 120. | 16x to 117x. |
+| 2026-12-14 | EVAL-22 | edf67e2 | As EVAL-21. | 3.3x (11 columns) to 8.8x (60); implementer-reported 0.96x with 4 columns. |
+| 2026-12-14 | EVAL-23 | 7d885b4 | As above: 60 cases (6 the same error). Implementer: 318. | The report 1.17x to 1.29x. |
 | 2026-12-14 | (FERL S1, a defect) | 7ea29ae | `fit_with_pruning` against a reference from the old class: a deep copy of the whole model pruned and scored for every alpha (12 models x 4 modes, 48 equal in alpha, score, tree and predictions; 18 keep fewer leaves than the full tree); pruning called directly after predictions (24 of 24); 30 plain fits against HEAD. | Not a speed item: plain fits 0.99x to 1.08x; one deep copy of the tree per alpha tried. |
 | 2026-12-14 | (FERL learned options, a defect) | 66042c5 | 42 learned fits (7 configurations x 4 modes and 2 with `consistent_cci=False`) equal to the old soft fit; refused options and their neighbours; 30 plain fits against HEAD. | Not a speed item. |
 | 2026-12-14 | (FERL S2, a defect) | 91f3c1f, tests 1983fc9 | Leaf memberships against the old class used fresh for each call (10 models: quantile, MDLP and given partitions, learned ramps); a fit after lookups; whole-data tables built per fit counted for seven forms of X (one, before and after); 30 plain fits against HEAD; full suite 2617 passed. | Not a speed item. |
@@ -618,6 +635,16 @@ Notes on the log:
   that is what was measured; pruned fits were also affected in `'soft_gate'`, whose gate asks the tree for a node's
   children while the stale list still names the pruned ones. The oracle for pruned fits is the old class with
   `_build_tree`, `_prune_subtree` and `_restore_tree` patched to drop the list.
+- Evaluation wave (EVAL-05 to EVAL-23, fourteen items): 1,121 cases of `eval_verify.py` on the final state and each
+  earlier snapshot's own group again, all identical; the implementer's battery, 3,433 cases on the final state, all
+  identical. 33 mutations: 32 failed a test of the implementer, the last (the compound names of the first variable
+  served for every variable) a test added in d6ef65c. Nothing was dropped: every item is faster on its own
+  function, and the cases where it is not (one or two samples, two fits, four columns) are under a millisecond.
+- EVAL-05 changed one behaviour: a DataFrame `X` raised `KeyError` in the bootstrap statistics and now gives the
+  statistics of its values (changelog, Fixed; tested in d6ef65c).
+- Evaluation wave: about a third of the cases of some groups raise the same error on both codes. Three of those errors
+  are defects of the library and are in the table of defects (null rules, shared variables, loader codes); the others
+  are misuse (no rows, a metric that does not exist, a model that is not calibrated).
 - Regression wave: REG-02 (0.86x to 1.42x over six shapes, slower on three), REG-08 (0.97x to 1.04x) and REG-13 (0.98x
   to 1.01x) were measured by the implementer and not kept. REG-14 was delivered and dropped here: 1.01x to 1.02x on
   ordinary shapes, 1.06x to 1.11x only for one rule of one antecedent.
