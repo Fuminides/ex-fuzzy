@@ -40,9 +40,13 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
     weights.
     """
     order = np.argsort(x, kind="mergesort")
-    xs = x[order]
-    cum = np.cumsum(y_oh[order] * w[order, None], axis=0)      # (n, C)
-    Wl_arr = np.cumsum(w[order])                              # (n,)
+    return _cut_sorted(x[order], y_oh[order], w[order], parent, W, criterion)
+
+
+def _cut_sorted(xs, ys, ws, parent, W, criterion="gini"):
+    """:func:`_best_cut` on a feature already in stable ascending order, with its class rows and weights."""
+    cum = np.cumsum(ys * ws[:, None], axis=0)                 # (n, C)
+    Wl_arr = np.cumsum(ws)                                    # (n,)
     tot = cum[-1]                                             # (C,)
     bnd = np.flatnonzero(xs[:-1] != xs[1:])                   # candidate split rows
     if bnd.size == 0:
@@ -74,6 +78,17 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
         return 0.0, None
     i = bnd[k]
     return float(gain[k]), 0.5 * (xs[i] + xs[i + 1])
+
+
+def _feature_orders(XT):
+    """
+    Row numbers of every feature (row of ``XT``) in stable ascending order.
+
+    Sorted once at the root and filtered down the tree: a stable sort of a subset is the sorted whole restricted
+    to that subset (ties keep their row order), so every node sees the sequences it would have sorted itself.
+    """
+    orders = np.argsort(XT, axis=1, kind="mergesort")
+    return orders.astype(np.int32) if XT.shape[1] < 2 ** 31 else orders
 
 
 def _ramp(x, center, h):
@@ -199,43 +214,51 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         self.classes_, y_index = np.unique(y, return_inverse=True)
         self.n_features_in_ = X.shape[1]
         self._y_oh = np.eye(len(self.classes_))[y_index]
-        self._X = X
+        self._XT = np.ascontiguousarray(X.T)                   # one contiguous row per feature
         self._rng = np.random.default_rng(self.random_state)
         self.n_leaves_ = 0
         try:
-            self.root_ = self._build(np.ones(len(X)), 0)
+            self.root_ = self._build(np.ones(len(X)), 0, _feature_orders(self._XT))
         finally:                                               # release training references
-            self._X = self._y_oh = self._rng = None
+            self._XT = self._y_oh = self._rng = None
         return self
 
-    def _leaf(self, w):
+    def _leaf(self, w, W, cls=None):
+        """``W`` is ``w.sum()`` and ``cls`` the class sums ``(y_oh * w[:, None]).sum(0)``, when the caller has them."""
         self.n_leaves_ += 1
-        cnt = (self._y_oh * w[:, None]).sum(0) + 1.0          # Laplace
-        return {"leaf": True, "dist": cnt / cnt.sum(), "support": float(w.sum())}
+        if cls is None:
+            cls = (self._y_oh * w[:, None]).sum(0)
+        cnt = cls + 1.0                                        # Laplace
+        return {"leaf": True, "dist": cnt / cnt.sum(), "support": float(W)}
 
-    def _build(self, w, depth):
-        W = w.sum()
+    def _build(self, w, depth, orders, W=None):
+        if W is None:
+            W = w.sum()
         if depth >= self.max_depth or W < 2 * self.min_leaf_w:
-            return self._leaf(w)
-        p = (self._y_oh * w[:, None]).sum(0) / W
+            return self._leaf(w, W)
+        cls = (self._y_oh * w[:, None]).sum(0)                 # class sums, shared by p, the leaf and the node
+        p = cls / W
         parent = 1.0 - (p ** 2).sum()
         if parent < 1e-9:
-            return self._leaf(w)
+            return self._leaf(w, W, cls)
         region = w > 1e-6
         n_eff = int(region.sum())
         if n_eff < 4:
-            return self._leaf(w)
-        Xr, yr, wr = self._X[region], self._y_oh[region], w[region]
+            return self._leaf(w, W, cls)
+        yr, wr = self._y_oh[region], w[region]
         Wr = wr.sum()
         pr = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
+        # The region's rows per feature, still in stable ascending order (a child's region lies inside its parent's).
+        orders = orders[region[orders]].reshape(len(orders), n_eff)
         bf, bg, bthr = -1, 0.0, None                           # best feature by criterion gain
-        for f in range(self._X.shape[1]):
-            g, thr = _best_cut(Xr[:, f], yr, wr, pr, Wr, self.criterion)
-            if thr is not None and g > bg:
-                bf, bg, bthr = f, g, thr
+        for f in range(len(orders)):
+            g = orders[f]
+            gain, thr = _cut_sorted(self._XT[f][g], self._y_oh[g], w[g], pr, Wr, self.criterion)
+            if thr is not None and gain > bg:
+                bf, bg, bthr = f, gain, thr
         if bf < 0:
-            return self._leaf(w)
-        xr = Xr[:, bf]
+            return self._leaf(w, W, cls)
+        xr = self._XT[bf][region]
         if self.width == "bootstrap":
             pw = wr / Wr
             thetas = []
@@ -245,22 +268,23 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
                 if tb is not None:
                     thetas.append(tb)
             if len(thetas) < 2:
-                return self._leaf(w)
+                return self._leaf(w, W, cls)
             center, h = float(np.mean(thetas)), float(np.std(thetas))
         else:
             mean = (wr * xr).sum() / Wr
             std = float(np.sqrt((wr * (xr - mean) ** 2).sum() / Wr))
             center, h = bthr, float(self.width) * std
         h = max(h, 1e-3 * (float(xr.max() - xr.min()) + EPS))
-        ml = _ramp(self._X[:, bf], center, h)
+        ml = _ramp(self._XT[bf], center, h)
         wl, wR = w * ml, w * (1.0 - ml)
-        if wl.sum() < self.min_leaf_w or wR.sum() < self.min_leaf_w:
-            return self._leaf(w)
-        cnt = (self._y_oh * w[:, None]).sum(0) + 1.0          # internal-node consequent
+        Wl, WR = wl.sum(), wR.sum()                            # the children's own ``w.sum()``
+        if Wl < self.min_leaf_w or WR < self.min_leaf_w:
+            return self._leaf(w, W, cls)
+        cnt = cls + 1.0                                        # internal-node consequent
         return {"leaf": False, "f": bf, "center": center, "h": h,
                 "lo": float(xr.min()), "hi": float(xr.max()),
                 "dist": cnt / cnt.sum(), "support": float(W),
-                "L": self._build(wl, depth + 1), "R": self._build(wR, depth + 1)}
+                "L": self._build(wl, depth + 1, orders, Wl), "R": self._build(wR, depth + 1, orders, WR)}
 
     # --------------------------------------------------------------- inference
     def _prepare(self, X, observed_mask):

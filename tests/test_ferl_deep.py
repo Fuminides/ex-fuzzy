@@ -341,3 +341,168 @@ def test_cci_cuts_where_the_nodes_macro_f1_gains_most():
     assert threshold == best
     assert gain == pytest.approx(macro_f1_gain(best), abs=1e-5)       # plus the tiny Gini tie-break
     assert macro_f1_gain(best) > 0
+
+
+# --------------------------------------------------------------------------------------------------------
+# The speed-ups of the fit (class sums passed down, orders sorted once, batched bootstrap and feature search)
+# change no bit of the model. The reference below is the plain recursion they replace: every node copies its
+# region, runs one ``_best_cut`` per feature, and draws each bootstrap replicate with ``Generator.choice``.
+
+def _reference_fit(X, y, max_depth=12, min_leaf_w=2.0, n_boot=25, width="bootstrap", criterion="gini",
+                   random_state=None):
+    """``(root, n_leaves, generator)`` of the unoptimised tree growth."""
+    from ex_fuzzy import ferl_deep
+
+    X = np.asarray(X, dtype=float)
+    classes, y_index = np.unique(np.asarray(y), return_inverse=True)
+    y_oh = np.eye(len(classes))[y_index]
+    rng = np.random.default_rng(random_state)
+    leaves = [0]
+
+    def leaf(w):
+        leaves[0] += 1
+        cnt = (y_oh * w[:, None]).sum(0) + 1.0
+        return {"leaf": True, "dist": cnt / cnt.sum(), "support": float(w.sum())}
+
+    def build(w, depth):
+        W = w.sum()
+        if depth >= max_depth or W < 2 * min_leaf_w:
+            return leaf(w)
+        p = (y_oh * w[:, None]).sum(0) / W
+        if 1.0 - (p ** 2).sum() < 1e-9:
+            return leaf(w)
+        region = w > 1e-6
+        n_eff = int(region.sum())
+        if n_eff < 4:
+            return leaf(w)
+        Xr, yr, wr = X[region], y_oh[region], w[region]
+        Wr = wr.sum()
+        pr = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
+        bf, bg, bthr = -1, 0.0, None
+        for f in range(X.shape[1]):
+            g, thr = ferl_deep._best_cut(Xr[:, f], yr, wr, pr, Wr, criterion)
+            if thr is not None and g > bg:
+                bf, bg, bthr = f, g, thr
+        if bf < 0:
+            return leaf(w)
+        xr = Xr[:, bf]
+        if width == "bootstrap":
+            pw = wr / Wr
+            thetas = []
+            for _ in range(n_boot):
+                idx = rng.choice(n_eff, n_eff, p=pw)
+                _g, tb = ferl_deep._best_cut(xr[idx], yr[idx], np.ones(n_eff), 1.0, float(n_eff), criterion)
+                if tb is not None:
+                    thetas.append(tb)
+            if len(thetas) < 2:
+                return leaf(w)
+            center, h = float(np.mean(thetas)), float(np.std(thetas))
+        else:
+            mean = (wr * xr).sum() / Wr
+            std = float(np.sqrt((wr * (xr - mean) ** 2).sum() / Wr))
+            center, h = bthr, float(width) * std
+        h = max(h, 1e-3 * (float(xr.max() - xr.min()) + ferl_deep.EPS))
+        ml = ferl_deep._ramp(X[:, bf], center, h)
+        wl, wR = w * ml, w * (1.0 - ml)
+        if wl.sum() < min_leaf_w or wR.sum() < min_leaf_w:
+            return leaf(w)
+        cnt = (y_oh * w[:, None]).sum(0) + 1.0
+        return {"leaf": False, "f": bf, "center": center, "h": h, "lo": float(xr.min()), "hi": float(xr.max()),
+                "dist": cnt / cnt.sum(), "support": float(W),
+                "L": build(wl, depth + 1), "R": build(wR, depth + 1)}
+
+    return build(np.ones(len(X)), 0), leaves[0], rng
+
+
+def _same_tree(a, b):
+    if a["leaf"] != b["leaf"] or not np.array_equal(a["dist"], b["dist"]) or a["support"] != b["support"]:
+        return False
+    if a["leaf"]:
+        return True
+    return (all(a[key] == b[key] for key in ("f", "center", "h", "lo", "hi"))
+            and _same_tree(a["L"], b["L"]) and _same_tree(a["R"], b["R"]))
+
+
+class _KeepsGenerator(DeepFERL):
+    """DeepFERL that keeps the bootstrap generator, which ``fit`` releases, to inspect its final state."""
+
+    def _build(self, w, depth, *args, **kwargs):
+        if depth == 0:
+            self.kept_generator = self._rng
+        return super()._build(w, depth, *args, **kwargs)
+
+
+def _fit_data(kind, n, d, classes, seed):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d))
+    if kind == "tied":
+        X = np.clip(np.round(X * 1.5 + 3), 0, 5)
+    if kind == "mixed":
+        X[:, 0] = (X[:, 0] > 0.2).astype(float)
+        X[:, 1] = 3.0
+        X[:, 2] = np.where(X[:, 2] > 0, 1.0, np.where(rng.random(n) < 0.5, -0.0, 0.0))
+    score = X[:, 0] + 0.8 * X[:, 3] * X[:, 2] + 0.6 * X[:, 3] + 0.7 * rng.normal(size=n)
+    return X, np.digitize(score, np.quantile(score, np.linspace(0, 1, classes + 1)[1:-1]))
+
+
+@pytest.mark.parametrize("kind, n, classes", [("cont", 260, 2), ("tied", 300, 3), ("mixed", 220, 3),
+                                              ("cont", 120, 8), ("tied", 9, 2)])
+@pytest.mark.parametrize("params", [
+    dict(),
+    dict(criterion="cci", n_boot=10, max_depth=6),
+    dict(n_boot=50, min_leaf_w=6.0),
+    dict(width=0.4, criterion="cci"),
+], ids=["default", "cci-10", "boot50-leaf6", "float-width-cci"])
+def test_fit_equals_the_plain_recursion(kind, n, classes, params):
+    X, y = _fit_data(kind, n, 4, classes, seed=n)
+    for seed in (0, 3):
+        model = _KeepsGenerator(random_state=seed, **params).fit(X, y)
+        root, leaves, rng = _reference_fit(X, y, random_state=seed, **params)
+        assert model.n_leaves_ == leaves
+        assert _same_tree(model.root_, root)
+        assert model.kept_generator.bit_generator.state == rng.bit_generator.state
+
+
+def test_feature_orders_are_stable_sorts_of_each_column():
+    from ex_fuzzy import ferl_deep
+
+    rng = np.random.default_rng(1)
+    XT = np.round(rng.normal(size=(4, 500)) * 2.0)
+    XT[1] = 3.0                                                   # a constant column: the identity order
+    XT[2] = np.where(rng.random(500) < 0.5, -0.0, 0.0)            # signed zeros compare equal
+    orders = ferl_deep._feature_orders(XT)
+    for f in range(4):
+        assert np.array_equal(orders[f], np.argsort(XT[f], kind="mergesort"))
+    assert np.array_equal(orders[1], np.arange(500))
+
+
+def test_cut_on_filtered_presorted_orders_equals_sorting_the_region():
+    """A stable sort of a subset is the sorted whole restricted to it: ties keep their row order."""
+    from ex_fuzzy import ferl_deep
+
+    rng = np.random.default_rng(4)
+    X = np.round(rng.normal(size=(200, 3)) * 2.0)                 # heavy ties
+    y_oh = np.eye(3)[rng.integers(0, 3, size=200)]
+    w = rng.random(200)
+    orders = np.argsort(X.T, axis=1, kind="mergesort")
+    for _ in range(3):                                            # nested regions, as in the recursion
+        region = (w > 0.2) & (rng.random(200) < 0.8)
+        orders = orders[region[orders]].reshape(3, -1)
+        w = np.where(region, w, 0.0)
+        rows = np.flatnonzero(region)
+        wr, yr = w[rows], y_oh[rows]
+        Wr = wr.sum()
+        parent = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
+        for criterion in ("gini", "cci"):
+            for f in range(3):
+                g = orders[f]
+                assert np.array_equal(g, rows[np.argsort(X[rows, f], kind="mergesort")])
+                assert ferl_deep._cut_sorted(X[g, f], y_oh[g], w[g], parent, Wr, criterion) == \
+                    ferl_deep._best_cut(X[rows, f], yr, wr, parent, Wr, criterion)
+
+
+def test_large_nodes_with_heavily_tied_columns_match_the_plain_recursion():
+    X, y = _fit_data("tied", 1500, 4, 3, seed=8)
+    model = DeepFERL(random_state=1, max_depth=5, n_boot=10).fit(X, y)
+    root, leaves, _ = _reference_fit(X, y, random_state=1, max_depth=5, n_boot=10)
+    assert model.n_leaves_ == leaves and _same_tree(model.root_, root)
