@@ -140,6 +140,19 @@ def membership_randomrule(rule, X: np.array, fuzzy_variables: list[fs.fuzzyVaria
     Returns:
         the membership of the data to the rule.
     """
+    return _membership_of_rule(rule, X, fuzzy_variables, lambda i, code: _condition_membership(X, fuzzy_variables, i, code))
+
+
+def _condition_membership(X: np.array, fuzzy_variables: list[fs.fuzzyVariable], i: int, code: int):
+    """The membership of the values of feature ``i`` in its condition ``code``."""
+    if fs.has_extra_conditions(fuzzy_variables[i]) and code >= len(fuzzy_variables[i]):
+        # An at-least / at-most / compound condition: the bounded sum of the terms it covers.
+        return fuzzy_variables[i].compute_memberships(X[:, i])[code]
+    return fuzzy_variables[i][code].membership(X[:, i])
+
+
+def _membership_of_rule(rule, X: np.array, fuzzy_variables: list[fs.fuzzyVariable], condition):
+    """The membership of the data to the rule, the product of its conditions' memberships (``condition(i, code)``)."""
     if fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t1:
         membership = np.zeros(X.shape[0]) + 1
     elif fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t2:
@@ -152,11 +165,7 @@ def membership_randomrule(rule, X: np.array, fuzzy_variables: list[fs.fuzzyVaria
     
     for i in range(len(rule[0])):
         if rule[0][i] != -1:
-            if fs.has_extra_conditions(fuzzy_variables[i]) and rule[0][i] >= len(fuzzy_variables[i]):
-                # An at-least / at-most / compound condition: the bounded sum of the terms it covers.
-                membership = membership * fuzzy_variables[i].compute_memberships(X[:, i])[rule[0][i]]
-            else:
-                membership = membership * fuzzy_variables[i][rule[0][i]].membership(X[:, i])
+            membership = membership * condition(i, rule[0][i])
     
     return membership
 
@@ -176,10 +185,14 @@ def quality_metric_rule(rule, X: np.array, y: np.array, fuzzy_variables: list[fs
         the cross entropy of the rule.
     """
     membership = membership_randomrule(rule, X, fuzzy_variables)
-    quality_metric = 0
-    class_names = np.unique(y)
-
     class_samples = np.where(y == rule[1])[0]
+    non_class_samples = np.where(y != rule[1])[0]
+
+    return _quality_from_membership(membership, class_samples, non_class_samples, fuzzy_variables)
+
+
+def _quality_from_membership(membership, class_samples, non_class_samples, fuzzy_variables):
+    """The quality of a rule from its membership and the samples of its class and of the other classes."""
     if fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t1:
         membership_class = np.mean(membership[class_samples])
     elif fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t2:
@@ -188,7 +201,6 @@ def quality_metric_rule(rule, X: np.array, y: np.array, fuzzy_variables: list[fs
         membership_class = fuzzy_variables[0][0].alpha_reduction(membership[class_samples])
         membership_class = membership_class.mean(axis=1).mean()
 
-    non_class_samples = np.where(y != rule[1])[0]
     if fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t1:
         membership_non_class = np.mean(membership[non_class_samples])
     elif fuzzy_variables[0].fuzzy_type() == fs.FUZZY_SETS.t2:
@@ -201,6 +213,50 @@ def quality_metric_rule(rule, X: np.array, y: np.array, fuzzy_variables: list[fs
     quality_metric = membership_class - membership_non_class
 
     return quality_metric 
+
+
+#: Most the memberships of one set of random rules may keep, in bytes (what is over is recomputed each time).
+_MEMBERSHIP_CACHE_BYTES = 128 * 2 ** 20
+
+
+class _NullRuleCache:
+    """
+    What the random rules of one null distribution share: the membership of each (feature, code) condition they
+    ask for, computed once the first time, and the samples of each class.
+
+    A condition's membership depends on neither the rule nor the labels, so it is the same array in every rule that
+    holds it, and the product of a rule multiplies the same arrays in the same feature order. Only conditions some
+    rule asked for are stored, and no more than ``max_bytes`` of them: on wide data the rest is computed as before.
+    """
+
+    def __init__(self, X: np.array, y: np.array, fuzzy_variables: list, max_bytes: int = None):
+        self.X = X
+        self.y = y
+        self.fuzzy_variables = fuzzy_variables
+        self.max_bytes = _MEMBERSHIP_CACHE_BYTES if max_bytes is None else max_bytes
+        self.nbytes = 0
+        self.conditions = {}
+        self.classes = {}
+
+    def condition(self, i: int, code: int):
+        key = (i, code)
+        if key in self.conditions:
+            return self.conditions[key]
+        value = _condition_membership(self.X, self.fuzzy_variables, i, code)
+        size = max(value.nbytes, value.base.nbytes if value.base is not None else 0)
+        if self.nbytes + size <= self.max_bytes:
+            self.conditions[key] = value
+            self.nbytes += size
+        return value
+
+    def quality(self, rule):
+        """``quality_metric_rule(rule, X, y, fuzzy_variables)`` from the stored arrays."""
+        membership = _membership_of_rule(rule, self.X, self.fuzzy_variables, self.condition)
+        if rule[1] not in self.classes:
+            self.classes[rule[1]] = (np.where(self.y == rule[1])[0], np.where(self.y != rule[1])[0])
+        class_samples, non_class_samples = self.classes[rule[1]]
+
+        return _quality_from_membership(membership, class_samples, non_class_samples, self.fuzzy_variables)
 
 
 def generate_null_distribution(classifier, X: np.array, y: np.array, n_samples:int, nRules: int):
@@ -224,11 +280,12 @@ def generate_null_distribution(classifier, X: np.array, y: np.array, n_samples:i
     
     n_linguistic_variables = [len(fv) for fv in lvs]
     
+    shared = _NullRuleCache(X, y, lvs)
     for i in range(n_samples):
         rules = generate_random_rules(nAnts, nRules, n_linguistic_variables, class_names)
         qualities_metric = []
         for rule in rules:
-            qualities_metric.append(quality_metric_rule(rule, X, y, lvs))
+            qualities_metric.append(shared.quality(rule))
         null_distribution.append(qualities_metric)
     
     return np.array(null_distribution)

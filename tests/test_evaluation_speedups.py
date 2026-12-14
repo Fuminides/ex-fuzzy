@@ -417,3 +417,80 @@ class TestRandomRules:
         np.random.seed(2)
         assert bt.generate_random_rules(0, 3, [3], np.array([0, 1]))[0][0] == []
         assert bt.generate_random_rules(4, 0, [3], np.array([0, 1])) == []
+
+
+class TestNullRuleCache:
+    """EVAL-13: memberships that depend on neither the rule nor the labels are computed once."""
+
+    @pytest.fixture(scope='class', params=['t1', 't2', 'ordinal'])
+    def base(self, request):
+        fuzzy_type, ordinal = {'t1': (fs.FUZZY_SETS.t1, False), 't2': (fs.FUZZY_SETS.t2, False),
+                               'ordinal': (fs.FUZZY_SETS.t1, True)}[request.param]
+        return _hand_rule_base(fuzzy_type, ordinal)
+
+    def test_a_rule_scored_from_the_cache_equals_quality_metric_rule(self, base):
+        master, X, y = base
+        lvs = master.antecedents
+        cache = bt._NullRuleCache(X, y, lvs)
+        np.random.seed(8)
+        rules_ = bt.generate_random_rules(X.shape[1], 25, [len(v) for v in lvs], np.unique(y))
+        extra = fs.condition_count(lvs[0])
+        rules_ += [([extra - 1, -1, -1, 0], 2), ([-1, -1, -1, -1], 1), ([1, 1, 2, 2], 7)]  # ordinal, empty, no such class
+        for rule in rules_:
+            expected = bt.quality_metric_rule(rule, X, y, lvs)
+            for _ in range(2):  # the second time reads what the first one stored
+                got = cache.quality(rule)
+                assert (got == expected) or (np.isnan(got) and np.isnan(expected))
+        assert cache.conditions
+
+    def test_the_null_distribution_equals_scoring_every_rule_alone(self, base):
+        master, X, y = base
+        lvs = master.antecedents
+        np.random.seed(5)
+        expected = []
+        for _ in range(4):
+            drawn = bt.generate_random_rules(X.shape[1], 6, [len(v) for v in lvs], np.unique(y))
+            expected.append([bt.quality_metric_rule(rule, X, y, lvs) for rule in drawn])
+        expected_state = np.random.get_state()
+        np.random.seed(5)
+        got = bt.generate_null_distribution(master, X, y, 4, 6)
+        assert np.array_equal(got, np.array(expected), equal_nan=True)
+        got_state = np.random.get_state()
+        assert np.array_equal(got_state[1], expected_state[1]) and got_state[2:] == expected_state[2:]
+
+    def test_each_condition_is_computed_once(self, base, monkeypatch):
+        master, X, y = base
+        lvs = master.antecedents
+        calls = []
+        original = bt._condition_membership
+        monkeypatch.setattr(bt, '_condition_membership', lambda *a: calls.append(a[2:]) or original(*a))
+        cache = bt._NullRuleCache(X, y, lvs)
+        np.random.seed(2)
+        rules_ = bt.generate_random_rules(X.shape[1], 40, [len(v) for v in lvs], np.unique(y))
+        for rule in rules_:
+            cache.quality(rule)
+        asked = {(i, code) for antecedents, _ in rules_ for i, code in enumerate(antecedents) if code != -1}
+        assert sorted(calls) == sorted(asked)
+
+    def test_the_cache_stops_growing_at_its_limit(self, base, monkeypatch):
+        master, X, y = base
+        lvs = master.antecedents
+        np.random.seed(4)
+        rules_ = bt.generate_random_rules(X.shape[1], 12, [len(v) for v in lvs], np.unique(y))
+        cache = bt._NullRuleCache(X, y, lvs, max_bytes=X.shape[0] * 8 * 2 * 3)
+        full = bt._NullRuleCache(X, y, lvs)
+        for rule in rules_:
+            assert cache.quality(rule) == full.quality(rule) or np.isnan(cache.quality(rule))
+        assert 0 < cache.nbytes <= cache.max_bytes < full.nbytes
+        assert len(cache.conditions) < len(full.conditions)
+        monkeypatch.setattr(bt, '_MEMBERSHIP_CACHE_BYTES', 0)
+        assert bt._NullRuleCache(X, y, lvs).max_bytes == 0
+
+    def test_absent_classes_give_the_same_nan(self, base):
+        master, X, y = base
+        keep = y != 2
+        lvs = master.antecedents
+        rule = ([0, 0, -1, -1], 2)  # a rule of the class the labels do not have
+        cache = bt._NullRuleCache(X[keep], y[keep], lvs)
+        with pytest.warns(RuntimeWarning):
+            assert np.isnan(cache.quality(rule)) and np.isnan(bt.quality_metric_rule(rule, X[keep], y[keep], lvs))
