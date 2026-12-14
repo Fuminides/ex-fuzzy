@@ -1226,3 +1226,117 @@ def test_gini_scan_blocks_score_every_candidate_as_compute_fuzzy_purity_does(mon
         scanned += 1
     assert scanned > 2
     assert model._node_purity_checks(zero, X, y) == -np.inf and zero["aux_purity_cache"]["feature"] == -1
+
+
+@pytest.mark.parametrize("extra", [dict(), dict(coverage_weight=0.5), dict(multiway_splits=True), dict(split_mode="learned"),
+                                   dict(sample_for_splits=True, sample_size=120), dict(n_partitions=2, max_depth=2)])
+def test_soft_vote_baseline_from_stored_memberships_equals_the_prediction_votes(monkeypatch, extra):
+    """With ``consistent_cci`` and soft prediction the scan's baseline is accumulated from the memberships the nodes
+    store; it equals ``_predict_proba_all_nodes`` of the (sampled) rows to the bit, and no whole-tree prediction runs."""
+    X, y = _cci_data(n=260, seed=4)
+    calls, checked = [], []
+    original_proba, original_predict, original_context = (
+        FERL._predict_proba_all_nodes, FERL.predict, FERL._build_cci_context)
+
+    def spy(name, original):
+        def wrapper(self, *args, **kwargs):
+            calls.append(name)
+            return original(self, *args, **kwargs)
+        return wrapper
+
+    def checking(self, X_, y_):
+        before = len(calls)
+        ctx = original_context(self, X_, y_)
+        if not self.consistent_cci:
+            return ctx
+        assert len(calls) == before
+        rows = X_ if ctx["sample_indices"] is None else X_[ctx["sample_indices"]]
+        votes, total = original_proba(self, rows, np.ones_like(rows, dtype=bool), return_votes=True)
+        np.testing.assert_array_equal(ctx["base_votes"], votes)
+        if ctx["uncovered_mask"] is not None:
+            np.testing.assert_array_equal(ctx["uncovered_mask"], total <= 1e-8)
+        checked.append(self.tree_rules)
+        return ctx
+
+    monkeypatch.setattr(FERL, "_predict_proba_all_nodes", spy("proba", original_proba))
+    monkeypatch.setattr(FERL, "predict", spy("predict", original_predict))
+    monkeypatch.setattr(FERL, "_build_cci_context", checking)
+    FERL(**{**dict(n_partitions=3, max_rules=10, min_improvement=0.0, random_state=0), **extra}).fit(X, y, patience=10)
+    assert len(checked) > 3 and calls == []
+    # the legacy scoring still predicts the tree
+    FERL(n_partitions=3, max_rules=4, random_state=0, consistent_cci=False).fit(X, y)
+    assert "predict" in calls
+
+
+def _sets_on(model, rows):
+    """Every fuzzy set of every feature evaluated on ``rows``, written independently of the library's table."""
+    return [np.array([fuzzy_set.membership(rows[:, f]) for fuzzy_set in variable])
+            for f, variable in enumerate(model.fuzzy_partitions_)]
+
+
+@pytest.mark.parametrize("metric", ["cci", "purity"])
+def test_sampled_scans_use_the_memberships_of_the_sample_and_draw_once_per_scan(monkeypatch, metric):
+    """The memberships of a sample are those of its rows (a membership is elementwise), and the
+    draws are the same ``choice`` as before: one per iteration for CCI, one per node scan for Gini."""
+    X, y = _cci_data(n=300, seed=6)
+    draws = []
+    kwargs = dict(n_partitions=3, max_rules=8, min_improvement=0.0, random_state=0, sample_for_splits=True,
+                  sample_size=90, target_metric=metric)
+    original_context, original_scan = FERL._build_cci_context, FERL._node_purity_checks
+
+    def context(self, X_, y_):
+        state = copy.deepcopy(self._rng)
+        ctx = original_context(self, X_, y_)
+        expected = state.choice(len(X_), 90, replace=False)
+        np.testing.assert_array_equal(ctx["sample_indices"], expected)
+        assert self._rng.bit_generator.state == state.bit_generator.state
+        for feature, on_sample in enumerate(_sets_on(self, X_[expected])):
+            assert ctx["cached_memberships"][feature].flags.c_contiguous
+            np.testing.assert_array_equal(ctx["cached_memberships"][feature], on_sample)
+        draws.append(1)
+        return ctx
+
+    def scan(self, node, X_, y_):
+        state = copy.deepcopy(self._rng)
+        result = original_scan(self, node, X_, y_)
+        if node["depth"] < self.max_depth:
+            sample = state.choice(len(X_), 90, replace=False)
+            assert self._rng.bit_generator.state == state.bit_generator.state
+            on_sample = _sets_on(self, X_[sample])
+            existing, labels = node["existing_membership"][sample], y_[sample]
+            father = ferl_module.compute_fuzzy_purity(existing, labels, self.coverage_threshold)
+            best = -np.inf
+            for feature, sets in enumerate(on_sample):
+                for index in range(len(sets)):
+                    if node["father_path"][feature][index] and node["child_splits"][feature][index]:
+                        gain = father - ferl_module.compute_fuzzy_purity(sets[index] * existing, labels, self.coverage_threshold)
+                        best = max(best, gain)
+            assert result == best
+            draws.append(1)
+        return result
+
+    monkeypatch.setattr(FERL, "_build_cci_context", context)
+    monkeypatch.setattr(FERL, "_node_purity_checks", scan)
+    FERL(**kwargs).fit(X, y, patience=8)
+    assert len(draws) > 3
+
+
+def test_a_fit_above_fifty_thousand_rows_samples_its_splits():
+    rng = np.random.default_rng(0)
+    X = rng.random((50010, 3))
+    y = (X[:, 0] + 0.3 * rng.random(50010) > 0.6).astype(int)
+    seen = []
+    original = FERL._build_cci_context
+
+    def context(self, X_, y_):
+        ctx = original(self, X_, y_)
+        seen.append(len(ctx["sample_indices"]))
+        return ctx
+
+    FERL._build_cci_context = context
+    try:
+        model = FERL(n_partitions=3, max_rules=4, min_improvement=-1.0, sample_size=2000, random_state=0).fit(X, y, patience=4)
+    finally:
+        FERL._build_cci_context = original
+    assert len(seen) > 1 and set(seen) == {2000} and model.tree_rules == 4
+
