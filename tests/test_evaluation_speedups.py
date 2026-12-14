@@ -7,6 +7,7 @@ code it replaced is gone. The old and the new code were also compared bit for bi
 including the state of NumPy's global generator.
 """
 import copy
+import sys
 
 import numpy as np
 import pytest
@@ -1126,3 +1127,127 @@ class TestLoadedRuleCodes:
             for rule, conditions in zip(loaded.get_rules(), expected):
                 dense = list(rule.antecedents)
                 assert len(dense) == 300 and {f: c for f, c in enumerate(dense) if c != -1} == conditions
+
+
+def _text_with_modifiers(master, words):
+    """The printed rules with a ``(MOD word)`` after the first condition of every rule, the words in turn;
+    and the modifier values each rule should then hold, by variable index."""
+    lines, expected, k = [], [], 0
+    for line in _without_empty_rule(_printed(master)).splitlines():
+        if line.startswith('IF'):
+            head, tail = line.split(' WITH ', 1)
+            conditions = head.split(' AND ')
+            word = words[k % len(words)]
+            k += 1
+            conditions[0] += f' (MOD {word})'
+            line = ' AND '.join(conditions) + ' WITH ' + tail
+            expected.append((conditions[0], MODIFIER_VALUES[word] if word in MODIFIER_VALUES else (float(word) if word.replace('.', '').isdigit() else None)))
+        lines.append(line)
+    return '\n'.join(lines) + '\n', expected
+
+
+class TestLoadedModifiers:
+    """EVAL-20: the (MOD ...) helpers run only for conditions that have a clause; compound names are read once per variable."""
+
+    @pytest.fixture(params=['t1', 'ordinal'])
+    def master(self, request):
+        return _hand_rule_base(fs.FUZZY_SETS.t1, ordinal=request.param == 'ordinal')[0]
+
+    @pytest.mark.parametrize('rule_format', ['dense', 'sparse'])
+    def test_modifiers_are_read_from_the_clauses(self, master, rule_format):
+        text, expected = _text_with_modifiers(master, sorted(MODIFIER_VALUES) + ['2.5', '0.5'])
+        loaded = pers.load_fuzzy_rules(text, master.antecedents, rule_format=rule_format)
+        rules_ = loaded.get_rules()
+        assert len(rules_) == len(expected)
+        for rule, (condition, value) in zip(rules_, expected):
+            # the clause belongs to the rule's first condition, the others stay at 1.0
+            first = min(i for i, code in enumerate(rule.antecedents) if code != -1)
+            assert rule.modifiers[first] == value
+            assert all(rule.modifiers[i] == 1.0 for i in range(len(rule.modifiers)) if i != first)
+        # the clause is not part of the condition text
+        assert [list(r.antecedents) for r in rules_] == [list(r.antecedents) for r in pers.load_fuzzy_rules(
+            _without_empty_rule(_printed(master)), master.antecedents, rule_format=rule_format).get_rules()]
+
+    def test_an_unknown_word_is_a_float_error_as_before(self, master):
+        text, _ = _text_with_modifiers(master, ['whatever'])
+        with pytest.raises(ValueError, match="could not convert string to float"):
+            pers.load_fuzzy_rules(text, master.antecedents)
+
+    def test_the_helpers_run_only_for_conditions_with_a_clause(self, master, monkeypatch):
+        calls = {'extract': 0, 'remove': 0}
+        extract, remove = pers._extract_mod_word, pers._remove_mod_completely
+        monkeypatch.setattr(pers, '_extract_mod_word', lambda t: calls.__setitem__('extract', calls['extract'] + 1) or extract(t))
+        monkeypatch.setattr(pers, '_remove_mod_completely', lambda t: calls.__setitem__('remove', calls['remove'] + 1) or remove(t))
+        plain = _without_empty_rule(_printed(master))
+        pers.load_fuzzy_rules(plain, master.antecedents)
+        assert calls == {'extract': 0, 'remove': 0}
+        text, expected = _text_with_modifiers(master, ['Very'])
+        pers.load_fuzzy_rules(text, master.antecedents)
+        assert calls == {'extract': len(expected), 'remove': len(expected)}  # one condition per rule
+
+    def test_the_helpers_themselves_are_unchanged(self):
+        assert pers._extract_mod_word('variable IS value (MOD very)') == 'very'
+        assert pers._extract_mod_word('variable IS value') is None
+        assert pers._extract_mod_word('x (MOD )') is None
+        assert pers._extract_mod_word('x (MOD 2.5) y (MOD z)') == '2.5'
+        assert pers._remove_mod_completely('variable IS value (MOD very)') == 'variable IS value '
+        assert pers._remove_mod_completely('a (MOD one) b (MOD  two) c') == 'a  b  c'
+        assert pers._remove_mod_completely('no clause') == 'no clause'
+        assert pers.remove_parentheses('DS 0.85 (ACC 0.92), (WGHT 1.0)') == 'DS 0.85 , '
+
+    def _compound_variables(self):
+        master = _hand_rule_base(fs.FUZZY_SETS.t1)[0]
+        first = master.antecedents[0]
+        return [fs.fuzzyVariable(first.name, first.linguistic_variables, compound_terms=[('Ends', [0, 2])])] + list(master.antecedents[1:])
+
+    def test_compound_names_are_read_once_per_variable(self):
+        variables = self._compound_variables()
+        reads = []
+
+        class Counted(fs.fuzzyVariable):
+            @property
+            def compound(self):
+                if sys._getframe(1).f_code.co_name == '_condition_code':  # the loader's own reads, not the rule base's
+                    reads.append(1)
+                return self._compound_terms
+
+        counted = copy.copy(variables[0])
+        counted._compound_terms = variables[0].compound
+        counted.__class__ = Counted
+        variables[0] = counted
+        text = 'Rules for consequent: 0\n----------------\n' + ''.join(
+            f'IF 0 IS Ends AND 1 IS {a} AND 2 IS {b} WITH DS 0.5\n' for a in ['Low', 'Medium', 'High'] for b in ['Low', 'Medium', 'High'])
+        loaded = pers.load_fuzzy_rules(text, variables)
+        assert len(loaded.get_rules()) == 9
+        assert len(reads) == 1  # nine conditions on the compound term, one read of the variable's list
+
+    def test_a_replaced_variable_gets_its_names_read_again(self):
+        variables = self._compound_variables()
+        text = ('Rules for consequent: 0\n----------------\nIF 0 IS Ends WITH DS 0.1\nIF 0 IS at least Medium WITH DS 0.2\n'
+                'IF 0 IS Ends AND 1 IS Low WITH DS 0.3\nIF 0 IS at most Medium (MOD Very) AND 1 IS High AND 0 IS Ends WITH DS 0.4\n')
+        loaded = pers.load_fuzzy_rules(text, variables)  # the variable has no ordinal conditions: it is replaced mid-text
+        # The conditions after the replacement still find the compound name, in the replacement's own list.
+        codes = [rule.antecedents[0] for rule in loaded.get_rules()]
+        ends = loaded.antecedents[0].condition_code('any_of', 'Ends')
+        assert codes[-2:] == [ends, ends]
+        assert loaded.antecedents[0].ordinal and not variables[0].ordinal  # the caller's list keeps its variable
+
+    def test_unknown_names_fail_as_before(self):
+        variables = self._compound_variables()
+        for condition in ('0 IS Nothing', '0 IS at least Nothing', '7 IS Low'):
+            with pytest.raises((ValueError, IndexError)):
+                pers.load_fuzzy_rules(f'Rules for consequent: 0\n----------------\nIF {condition} WITH DS 0.1\n', variables)
+
+    def test_the_names_of_a_replacement_variable_are_the_ones_searched(self, monkeypatch):
+        variables = self._compound_variables()
+        first = variables[0]
+        replacement = fs.fuzzyVariable(first.name, first.linguistic_variables, ordinal_conditions=True,
+                                       compound_terms=[('Edges', [0, 2])])  # other names than the original's
+        monkeypatch.setattr(pers.fs, 'enable_ordinal_conditions', lambda given: [replacement])
+        text = ('Rules for consequent: 0\n----------------\nIF 0 IS Ends WITH DS 0.1\nIF 0 IS at least Medium WITH DS 0.2\n'
+                'IF 0 IS Edges AND 1 IS Low WITH DS 0.3\n')
+        loaded = pers.load_fuzzy_rules(text, variables)
+        assert loaded.antecedents[0] is replacement
+        assert loaded.get_rules()[-1].antecedents[0] == replacement.condition_code('any_of', 'Edges')
+        with pytest.raises(ValueError):  # the original's name is no longer a name of the variable the rules are loaded with
+            pers.load_fuzzy_rules(text + 'IF 0 IS Ends AND 1 IS High WITH DS 0.4\n', self._compound_variables())
