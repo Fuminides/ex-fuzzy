@@ -27,6 +27,7 @@ making them suitable for applications where understanding the decision process
 is as important as predictive performance.
 """
 
+import collections
 import time
 from typing import Optional
 
@@ -497,17 +498,26 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     def _mine_per_class(self, memberships, y_index, n_classes):
         """Mine each class's rules on its own features, then merge the pools."""
         position = {feature: index for index, feature in enumerate(self.selected_features_)}
+        local_features = [tuple(position[feature] for feature in features) for features in self.class_features_]
+        waiting = collections.Counter(local_features)         # classes still to use each feature set
+        shared = {}                                           # feature set -> everything mined on it, while needed
         pools = []
         for c in range(n_classes):
-            local = [position[feature] for feature in self.class_features_[c]]
+            local = list(local_features[c])
             local_memberships = [memberships[index] for index in local]
-            mined = association.mine_candidates(
-                local_memberships, y_index, n_classes, max_conditions=self._conditions(len(local)),
-                min_support=self.min_support, min_confidence=self.min_confidence,
-                min_weight=self.tolerance)
+            # Mining depends on the features only: classes with the same features share one call.
+            mined = shared.pop(local_features[c], None)
+            if mined is None:
+                mined = association.mine_candidates(
+                    local_memberships, y_index, n_classes, max_conditions=self._conditions(len(local)),
+                    min_support=self.min_support, min_confidence=self.min_confidence,
+                    min_weight=self.tolerance)
+            waiting[local_features[c]] -= 1
+            if waiting[local_features[c]]:
+                shared[local_features[c]] = mined
             own = np.flatnonzero(mined['consequent'] == c)
             if own.size:
-                mined = association._take(mined, own)
+                mined = association._take(mined, own)         # a copy: the pool kept for the next class is not changed
             else:
                 mined = association.best_rules_for_class(local_memberships, y_index, n_classes, c,
                                                          min(2, self._conditions(len(local))))
