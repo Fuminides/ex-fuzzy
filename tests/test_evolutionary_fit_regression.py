@@ -1205,6 +1205,26 @@ class TestSufficientModeWithoutTheWinnerMatrix:
         prediction = problem._sufficient_prediction(firing, np.array([2.0, 5.0]), np.array([True, True]))
         np.testing.assert_array_equal(prediction, [problem.y_mean, 5.0, problem.y_mean])
 
+    def test_the_prediction_is_clipped_to_the_consequents_of_the_active_rules_alone(self):
+        # (peak * c) / peak can land one step above or below c. The clip brings it back to c when c is the largest
+        # and the smallest consequent among the active rules, also when rules that are not active hold consequents
+        # beyond it: the bounds are those of the active rules.
+        rng = np.random.default_rng(6)
+        c = 7.3
+        peak = rng.uniform(0.01, 1.0, size=4000)
+        quotient = (peak * c) / peak
+        assert np.any(quotient > c) and np.any(quotient < c)
+        X = rng.uniform(size=(len(peak), 1))
+        problem = evr.FitRuleBaseRegression(
+            X, rng.uniform(1.0, 9.0, size=len(peak)), 3, 1, _partitions(X), rule_mode="sufficient", tolerance=0.0
+        )
+        firing = np.zeros((len(peak), 3), order="F")
+        firing[:, 1] = peak
+        prediction = problem._sufficient_prediction(
+            firing, np.array([-50.0, c, 100.0]), np.array([False, True, False])
+        )
+        np.testing.assert_array_equal(prediction, np.full(len(peak), c))
+
 
 class TestGenotypeMemo:
     """Chromosomes scored before, in earlier generations or earlier in the same population, are not scored again."""
@@ -1394,6 +1414,18 @@ class TestRepeatedRulesFromIntegerKeys:
         repeated = evr._repeated_rules_per_candidate(features, codes, stride, n_features)
         np.testing.assert_array_equal(repeated, self._slow_repeated(features, codes))
         assert repeated.any()
+
+    def test_rules_whose_wide_keys_would_wrap_to_one_integer_are_not_repeats(self):
+        # With a radix of 64 and twelve slots the power of the first slot is 2 ** 66, which is 0 in 64 bits: keys
+        # left to wrap would not see the first slot, and two rules that differ only there would count as one.
+        n_features, stride, width = 21, 3, 12
+        radix = n_features * stride + 1
+        assert radix == 64 and radix ** (width - 1) % 2 ** 64 == 0
+        tail = np.arange(2, width + 1)
+        features = np.array([[np.r_[0, tail], np.r_[1, tail], np.r_[0, tail]]])
+        codes = np.zeros_like(features)
+        repeated = evr._repeated_rules_per_candidate(features, codes, stride, n_features)
+        np.testing.assert_array_equal(repeated, [[False, False, True]])
 
     @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
     def test_decoded_activity_of_a_population_is_the_one_of_each_candidate(self, consequent_type):
