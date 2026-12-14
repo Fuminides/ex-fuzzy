@@ -647,6 +647,9 @@ def test_report_fires_the_rules_once_and_its_rows_are_those_of_eval_rules(wine, 
         native = ex_fuzzy.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=fs.FUZZY_SETS.t2)
         model = ri.as_rule_classifier(native.fit(X, y, n_gen=3, pop_size=10, random_state=0))
 
+    # Rules evaluated as rules (an exact import of trees finds its rules by descending the trees: see below).
+    for routed in [model] + list(getattr(model, 'members', [])):
+        monkeypatch.setattr(routed, '_leaf_router', None)
     calls = _count_firings(monkeypatch)
     report = rp.rule_report(model, X, y)
     members = len(model.members) if kind == 'one_vs_rest' else 0
@@ -675,6 +678,7 @@ def test_report_fires_the_rules_once_and_its_rows_are_those_of_eval_rules(wine, 
 def test_evidence_fires_the_rules_once_and_takes_a_firing_matrix(wine, partitions, monkeypatch):
     X, y = wine
     for model in (ri.import_tree(_tree(X, y)), ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions)):
+        monkeypatch.setattr(model, '_leaf_router', None)  # rules evaluated as rules
         calls = _count_firings(monkeypatch)
         evidence = rp.rule_evidence(model, X, y, n_permutations=49, random_state=0)
         assert len(calls) == 1 and evidence['n_significant'] > 0
