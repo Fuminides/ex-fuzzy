@@ -154,6 +154,36 @@ def _repeated_rows(rows: np.ndarray) -> np.ndarray:
     return repeated
 
 
+def _repeated_rules_per_candidate(
+    features: np.ndarray, codes: np.ndarray, stride: int, n_features: int
+) -> np.ndarray:
+    """
+    Which rules of each candidate repeat an earlier rule of the same candidate.
+
+    ``features`` and ``codes`` are the ``(candidates, rules, width)`` conditions of :func:`_slot_conditions`
+    (-1 in both for an empty slot; a code is below ``stride``).  Each rule becomes one integer, its slots read
+    as the digits of a number: digit 0 for an empty slot, else ``feature * stride + code + 1``, so two rules are
+    equal exactly when their integers are.  A stable sort of the integers of each candidate then marks every
+    rule that equals the one before it in sorted order, which is a rule that repeats an earlier one.  When the
+    integers could overflow, each candidate is compared row by row with :func:`_repeated_rows`.
+    """
+    n_candidates, n_rules, width = features.shape
+    radix = n_features * stride + 1
+    if radix ** width >= 2 ** 62:
+        repeated = np.zeros((n_candidates, n_rules), dtype=bool)
+        for ix in range(n_candidates):
+            repeated[ix] = _repeated_rows(np.concatenate((features[ix], codes[ix]), axis=1))
+        return repeated
+    digits = np.where(features >= 0, features * stride + codes + 1, 0)
+    powers = radix ** np.arange(width - 1, -1, -1, dtype=np.int64)
+    keys = digits @ powers
+    order = np.argsort(keys, axis=1, kind="stable")
+    in_order = np.take_along_axis(keys, order, axis=1)
+    repeated = np.zeros(keys.shape, dtype=bool)
+    np.put_along_axis(repeated, order[:, 1:], in_order[:, 1:] == in_order[:, :-1], axis=1)
+    return repeated
+
+
 def _conditions_of(rule) -> tuple:
     """``(features, terms)`` of the conditions of a rule (the codes >= 0, by feature) in either rule format."""
     if isinstance(rule, rules.SparseRule):
@@ -877,11 +907,7 @@ class FitRuleBaseRegression(Problem):
         decoded.widths = np.maximum(present.sum(axis=2).max(axis=1), 1)
         active = np.ascontiguousarray(present[:, :, 0])
         if self.unique_antecedents:
-            for ix in range(len(rounded)):
-                width = decoded.widths[ix]
-                active[ix] &= ~_repeated_rows(
-                    np.concatenate((features[ix, :, :width], codes[ix, :, :width]), axis=1)
-                )
+            active &= ~_repeated_rules_per_candidate(features, codes, self._table_stride, n_features)
         decoded.active = active
         if self.consequent_type == "fuzzy":
             decoded.consequent_ix = self._decode_consequent_indices(rounded)

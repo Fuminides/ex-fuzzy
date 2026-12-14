@@ -1332,3 +1332,86 @@ class TestGenotypeMemo:
         with problem._memo_scope(5):
             problem._evaluate_torch_population(torch.as_tensor(population), device="cpu")
             assert len(problem._memo.entries) == 0
+
+
+class TestRepeatedRulesFromIntegerKeys:
+    """Repeated rules of a whole population are found from one integer per rule, as comparing the rules says."""
+
+    @staticmethod
+    def _slow_repeated(features, codes):
+        """Rule r repeats an earlier rule when every slot (feature and code) equals that of some r' < r."""
+        repeated = np.zeros(features.shape[:2], dtype=bool)
+        for candidate in range(features.shape[0]):
+            for rule in range(features.shape[1]):
+                for earlier in range(rule):
+                    if (np.array_equal(features[candidate, rule], features[candidate, earlier])
+                            and np.array_equal(codes[candidate, rule], codes[candidate, earlier])):
+                        repeated[candidate, rule] = True
+        return repeated
+
+    @pytest.mark.parametrize("n_features,stride,width", [(3, 4, 2), (8, 4, 4), (40, 6, 3), (2, 2, 1), (5, 3, 6)])
+    def test_equals_the_pairwise_comparison_of_rules(self, n_features, stride, width):
+        rng = np.random.default_rng(width)
+        found = 0
+        for n_rules in (1, 2, 3, 12, 30):
+            # Few distinct features and codes, so rules repeat often; empty slots (-1) fill the tail of a rule.
+            features = rng.integers(0, min(n_features, 3), size=(9, n_rules, width))
+            codes = rng.integers(0, min(stride, 2), size=(9, n_rules, width))
+            empty = rng.random(features.shape) < 0.4
+            empty = np.maximum.accumulate(empty, axis=2)
+            features[empty], codes[empty] = -1, -1
+            keys = evr._repeated_rules_per_candidate(features, codes, stride, n_features)
+            np.testing.assert_array_equal(keys, self._slow_repeated(features, codes))
+            found += keys.sum()
+        assert found > 0
+
+    def test_a_rule_is_repeated_whatever_comes_between_its_copies(self):
+        features = np.array([[[1, -1], [0, 2], [1, -1], [0, 2], [1, -1], [2, -1]]])
+        codes = np.array([[[0, -1], [1, 0], [0, -1], [1, 0], [1, -1], [0, -1]]])
+        repeated = evr._repeated_rules_per_candidate(features, codes, 3, 4)
+        np.testing.assert_array_equal(repeated, [[False, False, True, True, False, False]])
+
+    def test_the_same_code_on_another_feature_or_a_longer_rule_is_not_a_repeat(self):
+        features = np.array([[[0, -1], [1, -1], [0, 1], [0, -1]]])
+        codes = np.array([[[2, -1], [2, -1], [2, 0], [2, -1]]])
+        repeated = evr._repeated_rules_per_candidate(features, codes, 3, 4)
+        np.testing.assert_array_equal(repeated, [[False, False, False, True]])
+
+    def test_a_population_without_candidates_or_with_one_rule(self):
+        for shape in ((0, 5, 2), (4, 1, 2), (0, 1, 1)):
+            features = np.full(shape, 0)
+            repeated = evr._repeated_rules_per_candidate(features, features, 3, 4)
+            assert repeated.shape == shape[:2] and not repeated.any()
+
+    def test_the_row_by_row_fallback_gives_the_same_marks(self):
+        # radix ** width would overflow an int64: the keys cannot be used, and each candidate is compared by rows.
+        n_features, stride, width = 400, 5, 8
+        rng = np.random.default_rng(0)
+        features = rng.integers(0, 2, size=(6, 10, width))
+        codes = rng.integers(0, 2, size=(6, 10, width))
+        features[:, :, 4:], codes[:, :, 4:] = -1, -1
+        assert (n_features * stride + 1) ** width >= 2 ** 62
+        repeated = evr._repeated_rules_per_candidate(features, codes, stride, n_features)
+        np.testing.assert_array_equal(repeated, self._slow_repeated(features, codes))
+        assert repeated.any()
+
+    @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
+    def test_decoded_activity_of_a_population_is_the_one_of_each_candidate(self, consequent_type):
+        rng = np.random.default_rng(3)
+        X = rng.uniform(size=(80, 5))
+        problem = evr.FitRuleBaseRegression(
+            X, X[:, 0] - X[:, 2], 14, 3, _partitions(X), consequent_type=consequent_type, unique_antecedents=True
+        )
+        population = rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(20, problem.n_var))
+        slots = problem.nRules * problem.nAnts
+        # Rules 0..6 are copies of rule 0 in half the candidates (as the search produces near its optimum).
+        for candidate in range(0, 20, 2):
+            for rule in range(1, 7):
+                for block in (0, slots):
+                    population[candidate, block + rule * problem.nAnts : block + (rule + 1) * problem.nAnts] = \
+                        population[candidate, block : block + problem.nAnts]
+        decoded = problem._decode(problem._rounded_population(population))
+        for ix, chromosome in enumerate(population):
+            conditions = problem._rule_conditions(chromosome)
+            np.testing.assert_array_equal(decoded.active[ix], problem._condition_active_mask(conditions))
+        assert (~decoded.active[::2]).sum() > 0
