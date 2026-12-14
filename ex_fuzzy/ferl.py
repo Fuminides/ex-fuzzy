@@ -1785,11 +1785,6 @@ class FERL(BaseEstimator, ClassifierMixin):
             self._get_cached_memberships(X)
 
             if index == 'purity':
-                # The scan reads no prediction. The node list is still extracted here (the CCI path does it in
-                # _build_cci_context): a fit that ends by `break` keeps this list, with the root's placeholder
-                # prediction, and the gated and winner prediction modes read the root from it.
-                if not hasattr(self, '_cached_all_nodes'):
-                    self._cached_all_nodes = self._extract_all_nodes()
                 best_purity, best_node = self._get_best_node_split(self._root, X, y)
                 _best_cci = None
                 best_result = best_purity
@@ -1823,6 +1818,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._root['prediction'] = self._majority_class(y)
         # Update root probabilities after tree construction
         self._root['class_probabilities'] = self._class_probabilities(y)
+        # The node list made during the last scan holds the root's placeholder prediction.
+        self._invalidate_leaf_cache()
         # print("Final tree built.")
 
         # OPTIMIZATION: Clear all caches after training to save memory
@@ -2717,6 +2714,11 @@ class FERL(BaseEstimator, ClassifierMixin):
         if hasattr(self, '_cached_all_nodes'):
             delattr(self, '_cached_all_nodes')
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # A model pickled before the node list was kept in step with the tree may hold a stale one.
+        self._invalidate_leaf_cache()
+
     def _extract_all_nodes(self) -> list:
         """
         Extract all nodes from the tree for fuzzy prediction evaluation.
@@ -3384,6 +3386,7 @@ class FERL(BaseEstimator, ClassifierMixin):
             membership = node['existing_membership']
             node['prediction'] = self._majority_class(y, membership)
             node['class_probabilities'] = self._class_probabilities(y, membership)
+            self._invalidate_leaf_cache()
 
     def _remove_from_node_dict(self, node: dict):
         """Recursively remove a node and its children from node_dict_access."""
@@ -3502,6 +3505,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._root = tree_backup['root']
         self.node_dict_access = tree_backup['node_dict']
         self.tree_rules = tree_backup['tree_rules']
+        self._invalidate_leaf_cache()
 
 
 
