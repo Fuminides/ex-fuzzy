@@ -334,9 +334,9 @@ def test_learned_candidate_sampling_coverage_and_cached_results():
 
 
 def test_bootstrap_learned_candidate_rejects_too_few_cut_replicates():
-    model, context = _root_only_learned(
-        learned_width="bootstrap", learned_n_boot=1
-    )
+    # fit refuses learned_n_boot < 2 with bootstrap widths, so the scan is reached with the option changed after the fit
+    model, context = _root_only_learned(learned_width="bootstrap")
+    model.learned_n_boot = 1
     score, purity = model._learned_cci_candidates(model._root, context)
     assert score == -np.inf and purity == np.inf
 
@@ -1348,8 +1348,7 @@ def test_a_fit_above_fifty_thousand_rows_samples_its_splits():
 
 _PRUNE_SETTINGS = [("fixed", "purity"), ("fixed", "cci"), ("learned", "cci")]
 _PREDICTION_MODES = ["soft", "soft_gate", "hard_gate", "winner"]
-# Learned splits are scored on the soft vote, whichever mode the model predicts with (see test_learned_splits_...).
-_PRUNE_MODES = {"fixed": _PREDICTION_MODES, "learned": ["soft"]}
+_PRUNE_MODES = {"fixed": _PREDICTION_MODES, "learned": _PREDICTION_MODES}
 
 
 def _prune_cases():
@@ -1549,3 +1548,108 @@ def test_the_tree_copy_shares_its_nodes_with_the_dictionary_and_a_restore_leaves
         assert model.tree_rules == 1
         assert backup["tree_rules"] == before[0] and len(backup["node_dict"]) == len(before[1])
         assert _nodes_of_tree(backup["root"]).keys() == backup["node_dict"].keys()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# learned splits with the other prediction modes, and the options they refuse
+
+def _learned_sets(model):
+    return [(type(s).__name__, s.center, s.h, s.direction) if isinstance(s, LearnedRampSet) else type(s).__name__
+            for variable in model.fuzzy_partitions_ for s in variable]
+
+
+@pytest.mark.parametrize("mode", ["soft_gate", "hard_gate", "winner"])
+def test_learned_splits_fit_and_predict_in_every_prediction_mode(mode):
+    X, y = _gini_data(200, 2)
+    model = FERL(split_mode="learned", prediction_mode=mode, max_rules=6, random_state=0).fit(X, y)
+    assert model.tree_rules > 1
+    for predict_mode in _PREDICTION_MODES:
+        model.prediction_mode = predict_mode
+        assert np.isin(model.predict(X), model.classes_).all()
+        np.testing.assert_allclose(model.predict_proba(X).sum(axis=1), 1.0)
+
+
+@pytest.mark.parametrize("options", [
+    {"prediction_mode": "soft_gate"}, {"prediction_mode": "hard_gate"}, {"prediction_mode": "winner"},
+    {"consistent_cci": False}, {"prediction_mode": "winner", "consistent_cci": False},
+], ids=lambda options: "-".join(f"{key}={value}" for key, value in options.items()))
+def test_a_learned_tree_is_the_same_whatever_the_prediction_mode(options):
+    """The learned scan scores the soft vote: the mode only decides how the finished tree is read."""
+    X, y = _gini_data(200, 2)
+    kwargs = dict(split_mode="learned", max_rules=8, random_state=0)
+    soft = FERL(**kwargs).fit(X, y)
+    other = FERL(**kwargs, **options).fit(X, y)
+    assert other.tree_rules > 1
+    assert _tree_state(other) == _tree_state(soft)
+    assert _learned_sets(other) == _learned_sets(soft)
+    assert other._rng.bit_generator.state == soft._rng.bit_generator.state
+    for mode in _PREDICTION_MODES:
+        soft.prediction_mode = other.prediction_mode = mode
+        np.testing.assert_array_equal(other.predict(X), soft.predict(X))
+        np.testing.assert_array_equal(other.predict_proba(X), soft.predict_proba(X))
+
+
+def test_learned_splits_refuse_multiway_expansion_and_unusable_bootstrap_widths():
+    X, y = _gini_data(120, 2)
+    with pytest.raises(ValueError, match="split_mode='learned' supports only multiway_splits=False"):
+        FERL(split_mode="learned", multiway_splits=True).fit(X, y)
+    # as it did for the purity criterion
+    with pytest.raises(ValueError, match="split_mode='learned' supports only target_metric='cci'"):
+        FERL(split_mode="learned", target_metric="purity").fit(X, y)
+    # the fixed partition's multiway expansion is not affected
+    assert FERL(multiway_splits=True, max_rules=6, random_state=0).fit(X, y).tree_rules > 1
+
+    for n_boot in (0, 1):
+        with pytest.raises(ValueError, match="learned_n_boot >= 2"):
+            FERL(split_mode="learned", learned_n_boot=n_boot).fit(X, y)
+        # a numeric width does not bootstrap
+        assert FERL(split_mode="learned", learned_width=0.5, learned_n_boot=n_boot, max_rules=4,
+                    random_state=0).fit(X, y).tree_rules > 1
+    assert FERL(split_mode="learned", learned_n_boot=2, max_rules=4, random_state=0).fit(X, y).tree_rules > 1
+
+
+_LEARNED_OPTIONS = [
+    {"coverage_threshold": 0.05, "coverage_weight": 0.5},
+    {"sample_for_splits": True, "sample_size": 80},
+    {"consistent_cci": False},
+    {"partition": "mdlp"},
+    {"learned_width": 0.5},
+    {"learned_width": 1.5, "learned_n_boot": 0},
+    {"learned_n_boot": 2},
+    {"reliability_k": 3.0},
+    {"n_partitions": 2, "max_depth": 2},
+    {"min_improvement": -1.0, "ccp_alpha": 0.3},
+    {"backend": "cython"},
+]
+
+
+@pytest.mark.parametrize("mode", ["soft", "winner"])
+@pytest.mark.parametrize("options", _LEARNED_OPTIONS, ids=lambda options: "-".join(map(str, options)))
+def test_learned_splits_with_every_other_option_fit_and_predict(options, mode):
+    if options.get("backend") == "cython":
+        pytest.importorskip("ex_fuzzy._ferl_kernels")
+    X, y = _gini_data(200, 2)
+    y = np.unique(y, return_inverse=True)[1]       # integer labels: the leaf matrix is checked with others below
+    model = FERL(split_mode="learned", prediction_mode=mode, max_rules=6, random_state=0, **options).fit(X, y)
+    assert model.tree_rules > 1
+    assert np.isin(model.predict(X), model.classes_).all()
+    np.testing.assert_allclose(model.predict_proba(X).sum(axis=1), 1.0)
+    if mode == "soft":
+        betp, belief, plausibility, ignorance = model.predict_ds(X)
+        np.testing.assert_allclose(betp.sum(axis=1), 1.0)
+        model.predict_credal(X)
+        model.predict_set(X)
+    model.predict_all_leaves_matrix(X)
+    model.node_activation_matrix(X)
+    model.fit_with_pruning(X, y, X, y)
+
+
+def test_the_leaf_matrix_keeps_the_type_of_the_labels():
+    X, y = _gini_data(150, 2)
+    for labels in (y, np.unique(y, return_inverse=True)[1] + 10):
+        model = FERL(max_rules=5, random_state=0).fit(X, labels)
+        matrix, predictions, names = model.predict_all_leaves_matrix(X)
+        expected = model.predict_all_leaves(X)[1]
+        assert predictions.dtype == np.asarray(labels).dtype
+        np.testing.assert_array_equal(predictions, [expected[name] for name in names])
+        assert matrix.shape == (len(X), len(names))

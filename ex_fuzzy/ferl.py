@@ -565,16 +565,24 @@ class FERL(BaseEstimator, ClassifierMixin):
         overlap_frac (float, default=0.8):
             Overlap fraction for supervised MDLP trapezoids.
         split_mode ({"fixed", "learned"}, default="fixed"):
-            Search the fitted linguistic terms or learn soft binary split ramps.
+            Search the fitted linguistic terms or learn soft binary split ramps. Learned splits require
+            ``target_metric="cci"`` and ``multiway_splits=False``, and are always scored on the soft vote (see
+            ``prediction_mode`` and ``consistent_cci``).
         learned_width ({"bootstrap"} or float, default="bootstrap"):
             How learned ramps obtain their half-width. A float multiplies the
             weighted feature standard deviation.
         learned_n_boot (int, default=25):
             Bootstrap replicates used to estimate learned ramp widths.
         prediction_mode ({"soft", "soft_gate", "hard_gate", "winner"}, default="soft"):
-            Rule aggregation used by point prediction.
+            Rule aggregation used by point prediction. Fixed splits are scored in the mode's own way (the
+            additive soft vote for ``"soft"`` with ``consistent_cci``, the tree's hard prediction otherwise).
+            Learned splits are scored on the soft vote in every mode: the scan maximises the gain in the
+            training macro F1 of the argmax of the additive soft vote, and the mode only decides how the
+            finished tree is read. A learned tree fitted in any mode is the tree fitted with
+            ``prediction_mode="soft"``.
         consistent_cci (bool, default=True):
-            Score CCI candidates in the same additive vote space as soft inference.
+            Score fixed CCI candidates in the same additive vote space as soft inference. Learned splits are
+            always scored that way.
         coverage_weight (float, default=0.0):
             Optional reward for covering samples not activated by current rules.
         multiway_splits (bool, default=False):
@@ -794,6 +802,20 @@ class FERL(BaseEstimator, ClassifierMixin):
             raise ValueError(
                 "split_mode='learned' supports only target_metric='cci'. For a deep "
                 "learned-split tree grown by weighted Gini, use ex_fuzzy.DeepFERL."
+            )
+        if self.split_mode == "learned" and self.multiway_splits:
+            # A learned split already adds both ramps of its cut, a complete two-way partition of the node; the
+            # fixed terms of the feature that multiway_splits would add as siblings are not part of that split.
+            raise ValueError(
+                "split_mode='learned' supports only multiway_splits=False: a learned split already adds both "
+                "ramps, below and above its cut, as a complete two-way partition."
+            )
+        if self.split_mode == "learned" and self.learned_width == "bootstrap" and self.learned_n_boot < 2:
+            # The ramp half-width is the standard deviation of the bootstrapped cuts; with fewer than two of them a
+            # candidate is skipped, so no split would ever be made and the fit would return the root alone.
+            raise ValueError(
+                "learned_width='bootstrap' needs learned_n_boot >= 2 bootstrap replicates to estimate the ramp "
+                "width; pass learned_n_boot >= 2 or a numeric learned_width."
             )
         if self.prediction_mode not in ("soft", "soft_gate", "hard_gate", "winner"):
             raise ValueError(
@@ -1092,7 +1114,10 @@ class FERL(BaseEstimator, ClassifierMixin):
             y_sample = y
             cached_memberships = self._get_cached_memberships(X_sample)
 
-        consistent = getattr(self, 'consistent_cci', False) and getattr(self, 'prediction_mode', 'soft') == 'soft'
+        # The learned scan always scores in the soft-vote space, whatever the prediction mode and consistent_cci: its
+        # baseline is the soft vote of the tree grown so far, which the stored memberships give in every mode.
+        consistent = getattr(self, 'split_mode', 'fixed') == 'learned' or (
+            getattr(self, 'consistent_cci', False) and getattr(self, 'prediction_mode', 'soft') == 'soft')
         if consistent and X.shape[0] == getattr(self, '_n_train', None):
             # The soft-vote baseline from the memberships the nodes store; the tree's hard prediction is not read.
             base_votes, base_total = self._stored_votes(sample_indices, len(y_sample))
@@ -2655,11 +2680,11 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         # Create membership matrix
         membership_matrix = np.zeros((n_samples, n_leaves))
-        predictions_array = np.zeros(n_leaves, dtype=int)
+        # In the type of the labels, which need not be integers
+        predictions_array = np.array([predictions_dict[leaf_name] for leaf_name in leaf_names])
 
         for i, leaf_name in enumerate(leaf_names):
             membership_matrix[:, i] = memberships_dict[leaf_name]
-            predictions_array[i] = predictions_dict[leaf_name]
 
         return membership_matrix, predictions_array, leaf_names
 
