@@ -89,7 +89,7 @@ def test_selection_keeps_a_minority_rule_that_accuracy_would_drop():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Rule selection scores each mask from its selected rules only.
+# Rule selection scores each mask from its selected rules only, once per distinct mask.
 # The references below are slow and dense: they multiply every mask by the whole pool and reduce with NumPy.
 
 def _dense_reference(pool, y_index, n_classes, default_class, rule_mode, masks):
@@ -281,6 +281,7 @@ def test_selection_matches_a_search_that_scores_every_mask_densely(rule_mode, ma
                                     reference_generator)
     np.testing.assert_array_equal(mask, expected)
     assert generator.bit_generator.state == reference_generator.bit_generator.state
+    assert len(seen) == len(set(seen)) < 20 * 11             # no mask is scored twice, and some repeat
 
 
 def test_prescreen_picks_what_a_plain_covering_loop_picks(iris_memberships):
