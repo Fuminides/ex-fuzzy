@@ -545,9 +545,18 @@ def select_rules(pool: dict, y_index: np.ndarray, n_classes: int, default_class:
 
     score_masks = _mask_scorer(association, run_starts, run_classes, y_index, n_classes, default_class,
                                rule_mode, memory_budget)
+    scored = {}                                              # mask bytes -> macro F1: a pure function of the mask
 
     def evaluate(masks):
-        return score_masks(masks) - rule_penalty * masks.sum(1) / n_classes
+        keys = [mask.tobytes() for mask in masks]
+        unseen = {}
+        for index, key in enumerate(keys):
+            if key not in scored and key not in unseen:
+                unseen[key] = index
+        if unseen:
+            scored.update(zip(unseen, score_masks(masks[list(unseen.values())])))
+        score = np.array([scored[key] for key in keys])
+        return score - rule_penalty * masks.sum(1) / n_classes
 
     target = n_rules if max_rules is None else min(n_rules, max_rules)
     seeds = [np.ones(n_rules, dtype=bool)]
