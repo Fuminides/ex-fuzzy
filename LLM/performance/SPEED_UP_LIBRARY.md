@@ -1,0 +1,514 @@
+# Library-wide speed-up catalogue
+
+**Status (2026-12-14): audit complete, implementation starting.** Every file of `ex_fuzzy/` and the equal-time
+benchmark harness was read in full and swept for anything that would make it faster. The result is
+189 findings in eight detail files under [speedup_audit/](speedup_audit/). This page is the map: how to read a
+finding, where speed changes results, the order of work, the defects met on the way, the decisions that are the
+maintainer's, the coverage table, the index of every finding, and the implementation log.
+
+[SPEED_UP.md](SPEED_UP.md) and [SPEED_UP_REVIEW.md](SPEED_UP_REVIEW.md) remain the record of the genetic
+classifier's earlier campaign (proposals A01-D08). This catalogue cites those IDs and does not restate them; its
+genetic-classifier findings are what that campaign did not cover.
+
+Like the rest of `LLM/`, this is a record of evidence and decisions. A finding is a proposal, not an authorisation:
+check it against the current code before acting, and record what was done in the log at the end.
+
+## How to read a finding
+
+Each finding has an ID (`FERL-02`, `MINE-01`, ...), the place in the code, what the code costs today, the concrete
+change, and three labels.
+
+**Class** says what the change does to results:
+
+| Class | Meaning | Who decides |
+| --- | --- | --- |
+| bit-identical | Same floats, same models, same predictions, same random stream. | Implement once identity is proven against the old code. |
+| rounding-only | Equal up to floating-point round-off, which can flip a near-tie and with it a model. | The maintainer: it is a change of results. |
+| method change | Different models, statistics, or what the benchmark charges to a learner. | The maintainer. |
+
+A finding with several parts can carry more than one class; its text says which part is which.
+
+**Evidence** says how the claim is known: *measured* (a profile or a replay, with the command), *grid record* (what
+the learners achieved in the lite grid of the equal-time benchmark, 38 TabArena tasks at 600 s), or *code reading*.
+A finding the auditor could not confirm in the code says "unconfirmed".
+
+**Measurement conditions.** The audit ran while a four-day benchmark occupied the machine's fast cores, so every
+measurement was taken at background priority on the two efficiency cores of an Apple M1 Max, one thread, shared
+between eight auditors (NumPy 2.5.5, pymoo 0.6.2, Python 3.12.16). Consequences:
+
+- Shares of a profile are usable. Absolute seconds are not.
+- Every ratio is **provisional** ("efficiency cores, provisional" in the detail files). Wall time of the same run
+  moved by up to 3x under that load, and ratios of memory-bound NumPy code may not carry over to the fast cores.
+- A ratio enters the implementation log only after it is measured again on the fast cores, old code against new,
+  interleaved. An exact change that is not faster there is dropped.
+
+The scripts behind the measurements (`speedup/profiles/` in the detail files) are scratch files kept outside the
+repository. An implemented item brings its own identity test into `tests/`.
+
+**Exactness rules the audit relied on**, all of them already met in this codebase:
+
+- `np.sum` over a contiguous axis is a pairwise sum. A sequential loop, a BLAS product, `np.add.reduceat` on another
+  shape, or a sum over a subset of the terms can differ in the last bits. NumPy's pairwise order is an
+  implementation detail and version dependent (SPEED_UP.md, "NumPy's summation order is version dependent"): code
+  that reproduces it needs a test against NumPy itself.
+- NumPy reduces a row like a 1-D `np.sum` only for C-contiguous arrays; fancy indexing on axis 1 returns an array
+  whose row sums differ.
+- `max`, `min` and `argmax` over the same values, products in the same order, comparisons, and sums of
+  integer-valued floats (counts) are order-safe. Adding `0.0` inside an unchanged bracketing is exact.
+- A stable sort of a subset equals the stably sorted whole filtered to that subset.
+- Any change in the number or order of calls to a random generator changes the model. Replacing
+  `Generator.choice(n, n, p=p)` by its own steps (`cdf.searchsorted(rng.random(n), side='right')`) keeps the stream
+  but relies on NumPy's implementation, so it needs a test against `choice`.
+
+## Where speed changes results
+
+Under the equal-time protocol a learner gets 600 s per split to try configurations (at most 200). On most tasks
+every Ex-Fuzzy learner already reaches the cap, so a faster fit changes nothing there. It changes results on the
+largest tasks (lite grid, first split; a scikit-learn tree reaches 200 on all 38):
+
+| Learner | Median configurations in 600 s | Where it falls short |
+| --- | ---: | --- |
+| FERL | 200 | 7 on APSFailure, 10 on kddcup09_appetency, 19 on Bioresponse, 23 on hiva_agnostic (170 to 1,776 features) |
+| Mine+Search, additive / sufficient | 200 | 14 / 13 on APSFailure, 17 / 14 on customer_satisfaction, 18 / 19 on SDSS17, 23 / 23 on kddcup09_appetency |
+| FERL deep | 200 | 27 on GiveMeSomeCredit, 47 on APSFailure, 49 on SDSS17, 64 to 88 on four more |
+| Genetic classifier | one anytime run | 0.6 to 1.7 s per generation at 40,000 to 80,000 rows, so 42 to 919 generations in 600 s |
+
+Outside the benchmark, the same findings shorten every fit, and the prediction, evaluation and statistics findings
+matter to users whatever the task size.
+
+## Order of work
+
+The order follows where a learner's time goes, bit-identical findings first. Numbers are the auditors' provisional
+measurements; the detail files give the commands.
+
+### 1. Mine+Search (`_fuzzy_association.py`, `classifiers.py`)
+
+Its fit is `mutual information + mining + prescreen + generations x population x samples x pool`. The genetic
+selection is 33-89% of a fit on the eight tasks profiled (68-89% where mutual information is small), and mutual
+information is 49-52% on wide tasks with a short search (APSFailure, Diabetes130US).
+
+| ID | Change | Provisional evidence |
+| --- | --- | --- |
+| MINE-01 | Score an individual from its selected rules only. Sufficient mode is a maximum; additive mode reproduces `np.add.reduceat`'s pairwise bracketing with the unselected rules left out. | Identical scores, predictions and fitness; 2.8x to 10.8x per generation. |
+| MINE-02 | Remember the fitness of every mask already scored. | 4.5% to 93.8% of the masks of a fit were scored before (28% on SDSS17 and APSFailure). |
+| MINE-03 | Score each distinct row of the weighted firing once, with counts. | Distinct rows are 5-50% of the samples on five tasks with categorical or whole-numbered columns, 64-97% on the rest. |
+| MINE-06 | Mine once when two classes share their features; skip the other classes' bookkeeping. | Mining is 3-12% of a default fit and 75% of one with 4 conditions, 16 features and 200 candidates per class. |
+| MINE-07 | Build the class's columns of the firing matrix once per class in the prescreen. | Prescreen is 3-9% of a fit; code reading for the gain. |
+| MINE-08 (a) | Detect the categorical columns once, not once per class. | Mutual information is 4-52% of a fit. For two classes the second one-vs-rest call returned the same bits (part b); the other parts are in the detail file. |
+
+Later: MINE-04 (a compiled kernel over the non-zero firing), once the three above are in and a new profile says the
+selection still leads. MINE-10 to MINE-15 cover `rule_mining.py`, the evidence combination and the pruned (Apriori)
+search, which the benchmark's default configuration does not stress.
+
+### 2. FERL deep (`ferl_deep.py`)
+
+The sort is 8-12% of a fit. The time is the 20-odd array passes of `_best_cut`, repeated `features + 25` times per
+node, mostly on nodes of a few hundred samples, plus `Generator.choice` (18-21%) and passes over all samples at
+every node (14-24%).
+
+| ID | Change | Provisional evidence |
+| --- | --- | --- |
+| DEEP-03 | Sort each feature once and hand the orders down the tree. | Identical trees; prerequisite of the two below. |
+| DEEP-02 | Draw the bootstrap resamples from one cumulative distribution per node. | Same draws and generator state as `choice`. |
+| DEEP-01 | All bootstrap replicates of a node from one histogram of the draws. | Identical trees on five data sets, both criteria; 1.9x to 3.9x with DEEP-02 and DEEP-03. |
+| DEEP-04 | Search all features of a node in one batch. | Identical trees; with the above 1.9x to 6.5x in total (least on large nodes). |
+| DEEP-05 (a)-(c) | Class sums once per node, no region copy of `X`, contiguous columns. | 14-24% of a fit is this node bookkeeping. |
+| DEEP-07 | Predict with the rows whose path weight is positive. | Identical `predict_proba`; 1.2x to 2.3x on prediction. |
+
+Later: DEEP-06 (compiled cut search and bootstrap). DEEP-08, DEEP-09 and DEEP-11 are small exact items off the fit path.
+
+### 3. FERL (`ferl.py`)
+
+fixed/cci spends 96-99% of a fit rescanning every node at every iteration, and half or more of each candidate's
+work recomputes values that never change for a node. learned/cci spends about 95% in the bootstrap of the ramp
+width (25 sorts per feature per node). fixed/gini predicts the whole training set at every iteration and discards
+the result.
+
+| ID | Change | Provisional evidence |
+| --- | --- | --- |
+| FERL-01 | Delete the unused whole-tree prediction in `_build_tree`. | 46-52% of a Gini fit at 20,000-60,000 rows; 2.5x there. |
+| FERL-25 | Shortcut candidates whose total membership is 0. | 42% of the candidates on MIC (one-hot data). |
+| FERL-02 | Cache, per node, the candidate values that do not depend on the tree's votes. | 3.4x on MIC with FERL-25; identical tree. |
+| FERL-03 | Score a candidate's CCI on the node's support only; compute the baseline macro F1 once per scan. | With FERL-02: 30.8 s to 5.0-6.3 s on MIC; identical tree. |
+| FERL-04 | learned/cci: exact bootstrap from counts, no sort, no gathers; one cumulative distribution per node. | 6,480 of 6,480 thresholds equal; 1.6x to 2.3x per replicate. |
+| FERL-09 | Gini: after a split, reselect from the parent's cached scan instead of rescanning it. | Half of the scans are such rescans. |
+| FERL-07, FERL-27 | One pass for a candidate's class sums; the Gini scan as blocks of candidates. | 13-21% of a wide fit is `np.sum` and `np.unique` per candidate. |
+
+Then the smaller exact items (FERL-10, 11, 13, 14, 15, 16, 17, 19, 23, 24, 26) and, last, the compiled kernels
+(FERL-05, FERL-20) and the bookkeeping-heavy FERL-08. The benchmark can also turn on the existing compiled vote
+kernel (HARN-01), which gives identical models.
+
+### 4. Genetic classifier (`evolutionary_fit.py`, `_array_fitness.py`, `_fitness.py`, `rules.py`)
+
+The benchmark's configuration (Type-1, optimised partitions, time limit) takes the scalar array evaluator: the
+genotype cache B02 is active (28-65% hits), but the firing cache B04 and population batching C01 exist only for
+fixed partitions, so every fresh candidate pays decoding, memberships, firing and two dominance passes in full.
+
+| ID | Change | Provisional evidence |
+| --- | --- | --- |
+| GA-01 | Decode only the partitions of the features a candidate uses. | 66% of the search at 1,700 features; 2.5x per candidate there; scores equal. |
+| GA-13 (with GA-04, GA-14, GA-16; RULES-01, RULES-02) | Score on a rule-major table built by ordered products of membership rows; drop fit-constant work per candidate. | Scores equal on every fresh candidate of real fits; 3.0x to 3.7x per candidate from 533 rows up, 0.86x (slower) at 748 x 4, so it needs a route choice. |
+| GA-02, GA-03 | Membership and firing reuse under optimised partitions, keyed per feature and per rule. | 82-90% hits when replaying real fits; speed not measured. |
+| GA-05, GA-06 (with EVAL-01, EVAL-02, EVAL-03, EVAL-26, RULES-04) | Finalising an incumbent costs 4 to 12 candidate evaluations and copies the data. | 10-15% of short fits; 57% of a finalisation at 1,776 features is fuzzifying unused features. |
+
+Open items of the earlier campaign keep their status: compiled reductions (D02) and persistent workers (C05) were
+re-examined in the detail file and are not better supported than before.
+
+### 5. Rule protocol, imported models and inference (`rule_protocol.py`, `rule_import.py`, `rules.py`, `fuzzy_sets.py`)
+
+These run on every benchmark unit and for every user, off the fit clock.
+
+| ID | Change | Provisional evidence |
+| --- | --- | --- |
+| PROT-01, IMP-01, PROT-04 | One firing matrix per model and fold, shared by the report, the evidence and prediction. | The benchmark's calls for one model compute its firing 17 to 19 times, 61-75% of their time. |
+| PROT-02 | Monte Carlo test without the index matrix and the per-permutation column copies. | 0.72 to 0.83 of the current time end to end; identical p-values. |
+| IMP-02 | An imported tree by a tree walk instead of one rule per leaf. | 0.003 to 0.10 of the current firing time. |
+| RULES-03, RULES-05 | One slot-product kernel for inference; no per-call scans of the antecedents. | 6.2 ms to 0.8 ms on a 30-rule base; equal output. |
+| SETS-01, SETS-02, SETS-03 | Fewer temporaries and repeated domain work in memberships. | Measured shares in the detail file. |
+
+### 6. Regression, statistics, persistence, imports
+
+The regression search uses none of the classifier's evaluator campaign except its own vectorised objective:
+REG-01 to REG-06 bring over the firing gather, firing reuse, population decoding and genotype memo (53% to 99.9% of
+the rule columns scored in a fit were already cached in the replays). The evaluation area (EVAL-05 to EVAL-23) is
+resampling tests, conformal sets, stability refits and persistence, each with exact vectorised forms. Import time
+is scikit-learn, SciPy and pandas pulled at module load by modules that use one helper from them (EVAL-24, EVAL-25,
+SETS-04, UTILS-03, FERL-26, REG-17, REG-29); `import ex_fuzzy` itself costs 1.7 ms.
+
+### 7. Harness and build
+
+The harness is lean for the Ex-Fuzzy learners: a FERL unit spends 97% of its wall time in charged fits. Worth
+doing for the next run: HARN-01 (compiled FERL vote kernel in the benchmark), HARN-03 (a unit that dies without a
+result), HARN-06 and HARN-07 (prepared split, grid rescans). BUILD-01 records why the compiled kernel cannot reach
+users through a wheel today.
+
+## Defects found on the way
+
+These are not speed-ups. They are recorded here because the audit found them, and they are fixed like any defect.
+
+| ID | Defect | Evidence |
+| --- | --- | --- |
+| REG-18 | The memo of `mixture_search` ignores the fuzzy partitions, so with optimised partitions a candidate can receive another candidate's score. | Measured: 48 of 178 memo hits returned a wrong score (largest difference 0.0041 in macro F1); 0 wrong with fixed partitions. |
+| REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. |
+| HARN-03 | A benchmark unit that ends its process without a result stops its worker, or is rerun without end when the exit code is 1; two workers can take over the same dead claim. | Code reading only; no occurrence in the pilot or the grids. |
+
+## Decisions that are the maintainer's
+
+Rounding-only and method-changing findings are listed, not scheduled. Each needs a decision before any work.
+A finding with a bit-identical part is listed for its other part only. REG-18 and REG-23 appear because repairing a
+defect changes results; they are handled as defects (section above), not as open decisions.
+
+| ID | Class | What it would change |
+| --- | --- | --- |
+| [FERL-06](speedup_audit/ferl.md) | method change | learned/cci, cheaper bootstraps that change the random stream (method change) |
+| [FERL-12](speedup_audit/ferl.md) | rounding-only | restrict the Gini scan and the class sums to the node's support (rounding-only) |
+| [FERL-22](speedup_audit/ferl.md) | rounding-only | numerics-changing options (listed, not proposed as exact) |
+| [MINE-04](speedup_audit/deep_mine.md) | bit-identical / rounding-only | compiled kernel for the population score over the non-zero firing |
+| [MINE-05](speedup_audit/deep_mine.md) | rounding-only | class scores by one matrix product per class |
+| [DEEP-10](speedup_audit/deep_mine.md) | method change | options that change the tree |
+| [MINE-09](speedup_audit/deep_mine.md) | method change | the default support threshold of 0 makes the Apriori search exhaustive |
+| [GA-19](speedup_audit/ga_classifier.md) | method change | Between a quarter and two thirds of each generation's offspring are exact copies of scored genotypes |
+| [GA-17](speedup_audit/ga_classifier.md) | method change | pymoo's import and set-up are charged to the first fit's time budget (cross-reference to HARN-08) |
+| [GA-20](speedup_audit/ga_classifier.md) | method change | The growing-data schedule is tied to `n_gen`, so it cannot be used by an anytime run |
+| [REG-07](speedup_audit/regression.md) | bit-identical / rounding-only | the `firing[covered]` copy before the product |
+| [REG-15](speedup_audit/regression.md) | bit-identical / rounding-only | memory per candidate and a streamed objective (C03) |
+| [REG-16](speedup_audit/regression.md) | rounding-only / method change | numerics-changing options (listed, not recommended as exact) |
+| [REG-18](speedup_audit/regression.md) | method change | the memo of `mixture_search` ignores the fuzzy partitions (wrong scores; bug, recorded not fixed) |
+| [REG-19](speedup_audit/regression.md) | method change | the L-BFGS-B fit itself (numerics-changing options only) |
+| [REG-21](speedup_audit/regression.md) | bit-identical / rounding-only | `np.unique(firing, axis=0)` when no firing row repeats |
+| [REG-23](speedup_audit/regression.md) | bit-identical / method change | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) |
+| [REG-24](speedup_audit/regression.md) | rounding-only | one Python call of `consequent_centroid` per sample |
+| [REG-26](speedup_audit/regression.md) | method change | the centroid grid length depends on the unit of the consequent (complexity trap) |
+| [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | `study_attractors_FCM` simulates the initial states one at a time |
+| [SETS-07](speedup_audit/rules_sets.md) | rounding-only / method change | float32 memberships and firing strengths (changes results; listed, not proposed) |
+| [UTILS-05](speedup_audit/rules_sets.md) | method change | Quantiles from a subsample of long data (changes results; listed, not proposed) |
+| [PROT-03](speedup_audit/protocol.md) | method change | 71% of the Monte Carlo test is `Generator.permuted` shuffling every label 1999 times; only other draws make that cheaper |
+| [PROT-05](speedup_audit/protocol.md) | rounding-only | the exact test is SciPy's `hypergeom.logsf`, a Python iteration per rule over up to `coverage` terms |
+| [PROT-10](speedup_audit/protocol.md) | bit-identical / method change | `null_calibration` runs the full naive evidence, Monte Carlo included, for every refit on shuffled labels |
+| [EVAL-11](speedup_audit/evaluation.md) | method change | rule-wise column test draws a fresh set of permuted datasets per rule (method change) |
+| [HARN-02](speedup_audit/harness_build.md) | method change | the one-thread rule is enforced for OpenMP only, by the order of two imports, and not recorded |
+| [HARN-04](speedup_audit/harness_build.md) | method change | validation scoring computes four metrics through scikit-learn on the clock |
+| [HARN-08](speedup_audit/harness_build.md) | method change | the first configuration is charged for one-off imports and warm-up |
+| [HARN-11](speedup_audit/harness_build.md) | method change | the time a unit spends past T is the protocol's, and it is where the grid's extra wall time is |
+| [BUILD-02](speedup_audit/harness_build.md) | rounding-only | NumPy and SciPy run on Accelerate here, so BLAS products round by machine and escape the thread limit |
+
+## Coverage
+
+Every file has a section in its detail file that names the functions read in full and the categories checked
+(exact algorithmic, exact caching, compiled, parallel, numerics-changing, startup), including where nothing was
+found.
+
+| File | Lines | Findings | Bit-identical | Rounding-only | Method change | Detail |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `benchmarks/benchmark_tabarena.py` | 2151 | 10 | 7 | 0 | 3 | [harness_build](speedup_audit/harness_build.md) |
+| `benchmarks/equal_time.py` | 563 | 1 | 0 | 0 | 1 | [harness_build](speedup_audit/harness_build.md) |
+| `benchmarks/tabarena_tasks.py` | 127 | none | 0 | 0 | 0 | [harness_build](speedup_audit/harness_build.md) |
+| `docs/source/user-guide/training-performance.rst` | 339 | 1 | 1 | 0 | 0 | [harness_build](speedup_audit/harness_build.md) |
+| `ex_fuzzy/__init__.py` | 67 | 2 | 2 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/_array_fitness.py` | 283 | 3 | 3 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_dispatch_profile.py` | 131 | none | 0 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_evidence.py` | 196 | 3 | 3 | 0 | 0 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/_ferl_backend.py` | 16 | none | 0 | 0 | 0 | [ferl](speedup_audit/ferl.md) |
+| `ex_fuzzy/_ferl_kernels.pyx` | 46 | 1 | 1 | 0 | 0 | [ferl](speedup_audit/ferl.md) |
+| `ex_fuzzy/_ferl_kernels.pyx` | 46 | 1 | 1 | 0 | 0 | [harness_build](speedup_audit/harness_build.md) |
+| `ex_fuzzy/_fitness.py` | 533 | 2 | 2 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_fuzzy_association.py` | 471 | 8 | 7 | 2 | 0 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/_growing_data.py` | 103 | 1 | 0 | 0 | 1 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_population_fitness.py` | 348 | 1 | 1 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_proba.py` | 119 | none | 0 | 0 | 0 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/_problem.py` | 300 | 1 | 0 | 0 | 1 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_streamed_fitness.py` | 417 | none | 0 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_torch_fitness.py` | 652 | none | 0 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/_version.py` | 3 | none | 0 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/bootstrapping_test.py` | 255 | 2 | 2 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/centroid.py` | 209 | 4 | 2 | 1 | 2 | [regression](speedup_audit/regression.md) |
+| `ex_fuzzy/classifiers.py` | 764 | 1 | 1 | 0 | 0 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/cognitive_maps.py` | 238 | 3 | 3 | 1 | 0 | [regression](speedup_audit/regression.md) |
+| `ex_fuzzy/conformal.py` | 596 | 3 | 3 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/eval_rules.py` | 617 | 10 | 10 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/eval_tools.py` | 238 | 1 | 1 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/evolutionary_backends.py` | 782 | 1 | 0 | 0 | 1 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/evolutionary_fit.py` | 2836 | 10 | 10 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/evolutionary_fit_regression.py` | 1470 | 17 | 16 | 3 | 1 | [regression](speedup_audit/regression.md) |
+| `ex_fuzzy/evolutionary_search.py` | 228 | 1 | 1 | 0 | 0 | [ga_classifier](speedup_audit/ga_classifier.md) |
+| `ex_fuzzy/ferl.py` | 3369 | 25 | 22 | 2 | 1 | [ferl](speedup_audit/ferl.md) |
+| `ex_fuzzy/ferl_deep.py` | 545 | 11 | 10 | 0 | 1 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/ferl_partitions.py` | 171 | 1 | 1 | 0 | 0 | [ferl](speedup_audit/ferl.md) |
+| `ex_fuzzy/fuzzy_sets.py` | 1884 | 7 | 5 | 1 | 1 | [rules_sets](speedup_audit/rules_sets.md) |
+| `ex_fuzzy/pattern_stability.py` | 809 | 2 | 2 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/permutation_test.py` | 243 | 3 | 2 | 0 | 1 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/persistence.py` | 597 | 2 | 2 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `ex_fuzzy/rule_adapters.py` | 453 | 1 | 1 | 0 | 0 | [protocol](speedup_audit/protocol.md) |
+| `ex_fuzzy/rule_import.py` | 1504 | 10 | 10 | 0 | 0 | [protocol](speedup_audit/protocol.md) |
+| `ex_fuzzy/rule_mining.py` | 296 | 3 | 2 | 0 | 1 | [deep_mine](speedup_audit/deep_mine.md) |
+| `ex_fuzzy/rule_mixture.py` | 485 | 5 | 3 | 1 | 2 | [regression](speedup_audit/regression.md) |
+| `ex_fuzzy/rule_protocol.py` | 1004 | 11 | 9 | 1 | 2 | [protocol](speedup_audit/protocol.md) |
+| `ex_fuzzy/rules.py` | 2864 | 11 | 10 | 0 | 0 | [rules_sets](speedup_audit/rules_sets.md) |
+| `ex_fuzzy/utils.py` | 720 | 5 | 3 | 0 | 1 | [rules_sets](speedup_audit/rules_sets.md) |
+| `ex_fuzzy/vis_rules.py` | 271 | 2 | 2 | 0 | 0 | [evaluation](speedup_audit/evaluation.md) |
+| `pyproject.toml` | 85 | 1 | 0 | 1 | 0 | [harness_build](speedup_audit/harness_build.md) |
+| `setup.py` | 30 | 1 | 1 | 0 | 0 | [harness_build](speedup_audit/harness_build.md) |
+| **48 sections, 47 files** | | **189** | **162** | **13** | **20** | |
+
+A finding with parts of different classes is counted under each. A file listed twice was read by two auditors.
+
+## Index of findings
+
+Status: *open* (not started), *in progress*, *done* (in the implementation log), *dropped* (with the reason in the
+log), *decision* (waits for the maintainer).
+
+| ID | Class | Evidence | Finding | Status |
+| --- | --- | --- | --- | --- |
+| [FERL-02](speedup_audit/ferl.md) | bit-identical | measured | fixed/cci recomputes, for every node at every iteration, candidate values that never change | open |
+| [FERL-04](speedup_audit/ferl.md) | bit-identical | measured | learned/cci bootstraps every feature of every node with 25 sorts; an exact count form needs none | open |
+| [FERL-03](speedup_audit/ferl.md) | bit-identical | measured | the CCI of a candidate is scored on all n rows, and the baseline macro F1 once per candidate | open |
+| [FERL-01](speedup_audit/ferl.md) | bit-identical | measured | `_build_tree` predicts the whole training set at every iteration and discards the result | open |
+| [FERL-25](speedup_audit/ferl.md) | bit-identical | measured | a candidate whose total membership is 0 still gets its class distribution and its vote argmax | open |
+| [FERL-09](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan rescans the split node although only one candidate left it | open |
+| [FERL-07](speedup_audit/ferl.md) | bit-identical | measured | one pass for a candidate's class sums instead of `np.unique` + 2K masks + six sums; batch the terms of a feature | open |
+| [FERL-27](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan is one Python iteration of about 20 NumPy calls per feature | open |
+| [FERL-08](speedup_audit/ferl.md) | bit-identical | code reading | fixed/cci, keep each candidate's count changes between iterations and update only the touched rows | open |
+| [FERL-05](speedup_audit/ferl.md) | bit-identical | measured | after FERL-04 the weighted draw is the floor of a replicate; only a compiled kernel removes it | open |
+| [FERL-06](speedup_audit/ferl.md) | method change | measured, code reading | learned/cci, cheaper bootstraps that change the random stream (method change) | decision |
+| [FERL-20](speedup_audit/ferl.md) | bit-identical | code reading | compiled kernels that would remove what NumPy cannot | open |
+| [FERL-15](speedup_audit/ferl.md) | bit-identical | measured | prediction rebuilds every node's path product from scratch | open |
+| [FERL-13](speedup_audit/ferl.md) | bit-identical | measured | above 50,000 rows the memberships of the sample are recomputed at every iteration (Gini: every node scan) | open |
+| [FERL-11](speedup_audit/ferl.md) | bit-identical | measured | the soft-vote baseline of each iteration is recomputed from the membership functions, twice | open |
+| [FERL-19](speedup_audit/ferl.md) | bit-identical | measured | partitions and the membership table are rebuilt by every fit on the same X | open |
+| [FERL-10](speedup_audit/ferl.md) | bit-identical | measured | per-scan Python overhead that grows with d: dead debug arrays, d tiny `logical_and` calls, list-of-arrays paths | open |
+| [FERL-14](speedup_audit/ferl.md) | bit-identical | measured | learned/cci housekeeping per scan and per fit | open |
+| [FERL-12](speedup_audit/ferl.md) | rounding-only | measured, code reading | restrict the Gini scan and the class sums to the node's support (rounding-only) | decision |
+| [FERL-16](speedup_audit/ferl.md) | bit-identical | code reading | pruning recomputes every subtree impurity for every ancestor, every step and every alpha | open |
+| [FERL-17](speedup_audit/ferl.md) | bit-identical | code reading | `predict_ds` copies the firing matrix; the leaf helpers loop over samples | open |
+| [FERL-18](speedup_audit/ferl.md) | bit-identical | code reading | the coverage bound, when a coverage threshold is set | open |
+| [FERL-26](speedup_audit/ferl.md) | bit-identical | measured | `sklearn.metrics` is imported at module load for one call in `fit_with_pruning` | open |
+| [FERL-21](speedup_audit/ferl.md) | bit-identical | code reading | parallel node and feature scans, and what blocks them | open |
+| [FERL-22](speedup_audit/ferl.md) | rounding-only | code reading | numerics-changing options (listed, not proposed as exact) | decision |
+| [FERL-23](speedup_audit/ferl.md) | bit-identical | code reading | MDLP repeats per feature what depends only on y, and per level what a prefix sum gives | open |
+| [FERL-24](speedup_audit/ferl.md) | bit-identical | measured | the kernel covers one of five per-candidate steps and is resolved again for every candidate | open |
+| [MINE-01](speedup_audit/deep_mine.md) | bit-identical | measured | score an individual from its selected rules only, in rule-major layout (both rule modes) | open |
+| [MINE-02](speedup_audit/deep_mine.md) | bit-identical | measured | remember the fitness of every mask already scored | open |
+| [MINE-03](speedup_audit/deep_mine.md) | bit-identical | measured | score each distinct association row once, with counts | open |
+| [MINE-04](speedup_audit/deep_mine.md) | bit-identical / rounding-only | measured, code reading | compiled kernel for the population score over the non-zero firing | open; part needs a decision |
+| [MINE-05](speedup_audit/deep_mine.md) | rounding-only | measured | class scores by one matrix product per class | decision |
+| [MINE-06](speedup_audit/deep_mine.md) | bit-identical | measured | mining re-runs identical work per class when features are capped | open |
+| [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | open |
+| [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | open |
+| [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | open |
+| [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | open |
+| [DEEP-02](speedup_audit/deep_mine.md) | bit-identical | measured | draw the resamples without `Generator.choice` | open |
+| [DEEP-03](speedup_audit/deep_mine.md) | bit-identical | measured | sort each feature once at the root and hand the orders down | open |
+| [DEEP-04](speedup_audit/deep_mine.md) | bit-identical | measured | search all features of a node in one batch | open |
+| [DEEP-05](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the node body passes over all n samples about ten times, and computes the class sums twice | open |
+| [DEEP-06](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | compiled kernel for the cut search and the bootstrap | open |
+| [DEEP-07](speedup_audit/deep_mine.md) | bit-identical | measured | prediction sends every sample through every node | open |
+| [DEEP-08](speedup_audit/deep_mine.md) | bit-identical | measured | `leaf_mask` scans the node names pairwise | open |
+| [DEEP-09](speedup_audit/deep_mine.md) | bit-identical | code reading | `leaves_only` collects every node and then drops the internal ones | open |
+| [DEEP-10](speedup_audit/deep_mine.md) | method change | code reading | options that change the tree | decision |
+| [DEEP-11](speedup_audit/deep_mine.md) | bit-identical | measured | `_fitness` is imported for the CCI criterion only | open |
+| [MINE-09](speedup_audit/deep_mine.md) | method change | measured, code reading | the default support threshold of 0 makes the Apriori search exhaustive | decision |
+| [MINE-10](speedup_audit/deep_mine.md) | bit-identical | measured | the confidence and lift pruning recomputes every rule's support from scratch, in a Python loop | open |
+| [MINE-11](speedup_audit/deep_mine.md) | bit-identical | measured | `rule_search` rebuilds each itemset's minimum from all its items and evaluates memberships per class | open |
+| [MINE-12](speedup_audit/deep_mine.md) | bit-identical | measured | the tree structure is recovered from the node names by quadratic string scans | open |
+| [MINE-13](speedup_audit/deep_mine.md) | bit-identical | measured | the `(N, K, C)` array is built for every rule and is the memory ceiling | open |
+| [MINE-14](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | `hybrid` recomputes the cautious mass of shared ancestors for every leaf | open |
+| [GA-01](speedup_audit/ga_classifier.md) | bit-identical | measured | The partitions of every feature are decoded for each candidate, although only the used ones are read | open |
+| [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | open |
+| [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | open |
+| [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | open |
+| [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | open |
+| [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | open |
+| [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | open |
+| [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | open |
+| [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | open |
+| [GA-09](speedup_audit/ga_classifier.md) | bit-identical | measured | Each decoded term is built twice as a Python object (raw, then normalised) | open |
+| [GA-13](speedup_audit/ga_classifier.md) | bit-identical | measured | Score the candidate on a rule-major table built by left-to-right products of membership rows | open |
+| [GA-14](speedup_audit/ga_classifier.md) | bit-identical | measured | The second dominance and association pass after pruning recomputes what the first pass holds (Type-1) | open |
+| [GA-15](speedup_audit/ga_classifier.md) | bit-identical | measured | `_decode_condition_rows` overhead on small data | open |
+| [GA-16](speedup_audit/ga_classifier.md) | bit-identical | measured | `_dominance` copies the firing table three times per pass; class masks are rebuilt per candidate | open |
+| [GA-11](speedup_audit/ga_classifier.md) | bit-identical | measured | The Type-2 denominator's per-rule strided sums have an exact vectorised form | open |
+| [GA-18](speedup_audit/ga_classifier.md) | bit-identical | code reading | Duplicate-rule detection in `_decode_population` is quadratic in the rules | open |
+| [GA-19](speedup_audit/ga_classifier.md) | method change | measured | Between a quarter and two thirds of each generation's offspring are exact copies of scored genotypes | decision |
+| [GA-17](speedup_audit/ga_classifier.md) | method change | measured | pymoo's import and set-up are charged to the first fit's time budget (cross-reference to HARN-08) | decision |
+| [GA-10](speedup_audit/ga_classifier.md) | bit-identical | code reading | `ExploreRuleBases` rebuilds fit-constant structures and firing columns for every candidate | open |
+| [GA-20](speedup_audit/ga_classifier.md) | method change | grid record, code reading | The growing-data schedule is tied to `n_gen`, so it cannot be used by an anytime run | decision |
+| [REG-01](speedup_audit/regression.md) | bit-identical | measured | gather the firing columns with `take` on a (terms, samples) table | open |
+| [REG-02](speedup_audit/regression.md) | bit-identical | measured | keep firing columns between candidates and gather each distinct rule once per population (B04, C01) | open |
+| [REG-03](speedup_audit/regression.md) | bit-identical | measured | decode the whole population at once (C01, first half) | open |
+| [REG-04](speedup_audit/regression.md) | bit-identical | measured | Mamdani aggregation with a running maximum instead of a samples x sets x universe block | open |
+| [REG-05](speedup_audit/regression.md) | bit-identical | measured | sufficient mode without the samples x rules winner matrix | open |
+| [REG-06](speedup_audit/regression.md) | bit-identical | measured | memoise repeated genotypes, across and within populations (B02, B03) | open |
+| [REG-07](speedup_audit/regression.md) | bit-identical / rounding-only | measured | the `firing[covered]` copy before the product | open; part needs a decision |
+| [REG-08](speedup_audit/regression.md) | bit-identical | measured | clip the quotient before the masked assignment | open |
+| [REG-09](speedup_audit/regression.md) | bit-identical | measured | repeated-rule detection for `unique_antecedents` from row keys | open |
+| [REG-10](speedup_audit/regression.md) | bit-identical | measured, code reading | `predict` validates X three times and walks the rules in Python | open |
+| [REG-11](speedup_audit/regression.md) | bit-identical | code reading | the PyTorch objective does work it does not use (code reading only) | open |
+| [REG-12](speedup_audit/regression.md) | bit-identical | code reading | independent candidates on threads | open |
+| [REG-13](speedup_audit/regression.md) | bit-identical | measured | Mamdani output curves: one Python call per output set per candidate | open |
+| [REG-14](speedup_audit/regression.md) | bit-identical | code reading | candidates without an active rule (A09) | open |
+| [REG-15](speedup_audit/regression.md) | bit-identical / rounding-only | code reading | memory per candidate and a streamed objective (C03) | open; part needs a decision |
+| [REG-16](speedup_audit/regression.md) | rounding-only / method change | code reading | numerics-changing options (listed, not recommended as exact) | decision |
+| [REG-17](speedup_audit/regression.md) | bit-identical | measured | `sklearn.metrics` is imported for one call in `score`, and again through `utils` | open |
+| [REG-18](speedup_audit/regression.md) | method change | measured | the memo of `mixture_search` ignores the fuzzy partitions (wrong scores; bug, recorded not fixed) | decision |
+| [REG-19](speedup_audit/regression.md) | method change | measured | the L-BFGS-B fit itself (numerics-changing options only) | decision |
+| [REG-20](speedup_audit/regression.md) | bit-identical | measured | look the candidate up by genotype before decoding it | open |
+| [REG-21](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `np.unique(firing, axis=0)` when no firing row repeats | open; part needs a decision |
+| [REG-22](speedup_audit/regression.md) | bit-identical | measured | winning-rule pruning computes the firing twice and scores a model nobody reads | open |
+| [REG-23](speedup_audit/regression.md) | bit-identical / method change | measured | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) | open; part needs a decision |
+| [REG-24](speedup_audit/regression.md) | rounding-only | measured | one Python call of `consequent_centroid` per sample | decision |
+| [REG-25](speedup_audit/regression.md) | bit-identical | measured | the switch point of `compute_centroid_t2_l` / `_r` by comparison of the whole grid | open |
+| [REG-26](speedup_audit/regression.md) | method change | code reading | the centroid grid length depends on the unit of the consequent (complexity trap) | decision |
+| [REG-27](speedup_audit/regression.md) | bit-identical | measured | every step converts the connections and builds a `pd.Series` that the loops discard | open |
+| [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `study_attractors_FCM` simulates the initial states one at a time | open; part needs a decision |
+| [REG-29](speedup_audit/regression.md) | bit-identical | measured | pandas is imported for one optional `pd.Series` | open |
+| [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | open |
+| [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | open |
+| [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | open |
+| [RULES-04](speedup_audit/rules_sets.md) | bit-identical | measured | Finalization fuzzifies every feature although the rules use a few | open |
+| [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | open |
+| [RULES-06](speedup_audit/rules_sets.md) | bit-identical | measured | Rule text rebuilds the list of all term names for every condition | open |
+| [RULES-07](speedup_audit/rules_sets.md) | bit-identical | measured | `_winning_rules` reads the association matrix twice | open |
+| [RULES-08](speedup_audit/rules_sets.md) | bit-identical | measured | A deep copy of a `MasterRuleBase` stops sharing memberships between its rule bases | open |
+| [RULES-09](speedup_audit/rules_sets.md) | bit-identical | measured | Rule identity and duplicate removal cost `O(R x d)` for sparse rules | open |
+| [RULES-10](speedup_audit/rules_sets.md) | bit-identical | code reading | Crisp rule bases multiply 0.0/1.0 floats (unmeasured) | open |
+| [RULES-11](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps and small wastes on cold paths | open (no change proposed) |
+| [SETS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `trapezoidal_membership` allocates six arrays per call | open |
+| [SETS-02](speedup_audit/rules_sets.md) | bit-identical | measured | `_term_memberships` clips to the domain and stacks on every call | open |
+| [SETS-03](speedup_audit/rules_sets.md) | bit-identical | measured | Interval variables rebuild their bound arrays and compare every term on every call | open |
+| [SETS-04](speedup_audit/rules_sets.md) | bit-identical | measured | `pandas` is imported for three `isinstance` checks | open |
+| [SETS-05](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Per-call overheads of interval Type-2, categorical-on-Series and product sets | open (no change proposed) |
+| [SETS-06](speedup_audit/rules_sets.md) | bit-identical | code reading | General Type-2 sets: per-alpha loops and repeated secondary memberships | open |
+| [SETS-07](speedup_audit/rules_sets.md) | rounding-only / method change | code reading | float32 memberships and firing strengths (changes results; listed, not proposed) | decision |
+| [UTILS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `detect_categorical_mask` loops over the columns in pandas | open |
+| [UTILS-02](speedup_audit/rules_sets.md) | bit-identical | measured | Quantiles through `np.nanpercentile(axis=0)` | open |
+| [UTILS-03](speedup_audit/rules_sets.md) | bit-identical | measured | `import ex_fuzzy.utils` imports scikit-learn's metrics for one helper | open |
+| [UTILS-04](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps (cold) | open (no change proposed) |
+| [UTILS-05](speedup_audit/rules_sets.md) | method change | code reading | Quantiles from a subsample of long data (changes results; listed, not proposed) | decision |
+| [PROT-01](speedup_audit/protocol.md) | bit-identical | measured | one model on one fold has its firing matrix computed 5-6 times by `rule_report` and twice by `rule_evidence` | open |
+| [PROT-02](speedup_audit/protocol.md) | bit-identical | measured | the Monte Carlo test builds an index matrix, gathers the labels through it, and copies the rules' firing columns in every chunk | open |
+| [PROT-03](speedup_audit/protocol.md) | method change | measured | 71% of the Monte Carlo test is `Generator.permuted` shuffling every label 1999 times; only other draws make that cheaper | decision |
+| [PROT-04](speedup_audit/protocol.md) | bit-identical | measured | `rule_evidence` fires the whole model a second time to count the samples covered by significant rules | open |
+| [PROT-05](speedup_audit/protocol.md) | rounding-only | measured | the exact test is SciPy's `hypergeom.logsf`, a Python iteration per rule over up to `coverage` terms | decision |
+| [PROT-06](speedup_audit/protocol.md) | bit-identical | measured | support and confidence go through `evalRuleBase`, a Python iteration per rule that compares all the labels | open |
+| [PROT-07](speedup_audit/protocol.md) | bit-identical | measured | `_enrichment_sums` keeps and copies every firing column to find out that none is fuzzy, and reads each block six times | open |
+| [PROT-08](speedup_audit/protocol.md) | bit-identical | measured | labels become class indexes through a Python dict lookup per sample, in every call | open |
+| [PROT-09](speedup_audit/protocol.md) | bit-identical | measured | `_predictive` pays scikit-learn's validation for `log_loss` and one `roc_auc_score` per class | open |
+| [PROT-10](speedup_audit/protocol.md) | bit-identical / method change | code reading | `null_calibration` runs the full naive evidence, Monte Carlo included, for every refit on shuffled labels | open; part needs a decision |
+| [PROT-11](speedup_audit/protocol.md) | bit-identical | code reading | the stability comparison is O(n x R_a x R_b) per pair of fits over dense firing matrices kept for every fit | open |
+| [IMP-01](speedup_audit/protocol.md) | bit-identical | measured | every public method prepares the inputs and fires the rules on its own; nothing computed can be handed in | open |
+| [IMP-02](speedup_audit/protocol.md) | bit-identical | measured | an imported tree is evaluated as R independent rules into an n x R float64 matrix, where a walk gives the leaf of each sample | open |
+| [IMP-03](speedup_audit/protocol.md) | bit-identical | measured | the rule form of a fuzzy tree evaluates every shared test once per term that contains it | open |
+| [IMP-04](speedup_audit/protocol.md) | bit-identical | measured | a one-vs-rest model fires every member for each of `predict`, `predict_proba` and `rule_importance`, beside the union rule base | open |
+| [IMP-05](speedup_audit/protocol.md) | bit-identical | measured | the rule format is chosen for memory only; on wide data dense rules cost R x d Python operations in every firing, import, size count and save | open |
+| [IMP-06](speedup_audit/protocol.md) | bit-identical | measured | save and load write and parse a code per feature for dense rules, and a one-vs-rest model is serialised twice | open |
+| [IMP-07](speedup_audit/protocol.md) | bit-identical | measured | `as_rule_classifier` rebuilds the rule form on every call, and the fuzzy importers key their terms by formatted text | open |
+| [IMP-08](speedup_audit/protocol.md) | bit-identical | code reading | `predict_proba` of a winning-rule model without rule distributions copies the columns of each class | open |
+| [IMP-09](speedup_audit/protocol.md) | bit-identical | code reading | snapping recomputes a variable's memberships for each distinct interval, though they do not depend on it | open |
+| [IMP-10](speedup_audit/protocol.md) | bit-identical | measured | small per-rule and per-tree overheads of the exact importers | open |
+| [ADAPT-01](speedup_audit/protocol.md) | bit-identical | measured, code reading | per-test and per-condition overheads of the importers | open |
+| [EVAL-01](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence are reduced 6 times per finalization; once is enough | open |
+| [EVAL-02](speedup_audit/evaluation.md) | bit-identical | measured | per-rule accuracy calls sklearn once per rule and computes the winners twice | open |
+| [EVAL-03](speedup_audit/evaluation.md) | bit-identical | measured | finalization fires the rule base 3 times and copies X; 1 firing is enough | open |
+| [EVAL-26](speedup_audit/evaluation.md) | bit-identical | measured | on wide data, finalization fuzzifies every feature for rules that use a few (call site, cross-reference) | open |
+| [EVAL-27](speedup_audit/evaluation.md) | bit-identical | measured | Type-2 rule bases fire through a kernel that costs rules x features, not conditions (cross-reference) | open |
+| [EVAL-04](speedup_audit/evaluation.md) | bit-identical | measured | the object fallback evaluates every candidate three times over | open |
+| [EVAL-05](speedup_audit/evaluation.md) | bit-identical | measured | bootstrap intervals fire the model once per draw and hold every resampled copy of X | open |
+| [EVAL-06](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence loops rebuild the class mask per rule; the grouped kernel exists | open |
+| [EVAL-07](speedup_audit/evaluation.md) | bit-identical | grid record, code reading | `rule_report` asks the evaluator for firing it already has (cross-reference) | open |
+| [EVAL-08](speedup_audit/evaluation.md) | bit-identical | code reading | small per-call waste | open |
+| [EVAL-09](speedup_audit/evaluation.md) | bit-identical | measured | the original prediction is recomputed r + 1 times per test and per rule | open |
+| [EVAL-10](speedup_audit/evaluation.md) | bit-identical | measured | column tests copy X, permute unused columns and re-fuzzify on every draw | open |
+| [EVAL-11](speedup_audit/evaluation.md) | method change | code reading | rule-wise column test draws a fresh set of permuted datasets per rule (method change) | decision |
+| [EVAL-12](speedup_audit/evaluation.md) | bit-identical | measured | random rules are drawn with one O(d) generator call per antecedent (quadratic in features) | open |
+| [EVAL-13](speedup_audit/evaluation.md) | bit-identical | measured | every random rule re-evaluates memberships that do not depend on the rule or the labels | open |
+| [EVAL-14](speedup_audit/evaluation.md) | bit-identical | measured | the refits are independent and serial; nothing blocks a process pool | open |
+| [EVAL-15](speedup_audit/evaluation.md) | bit-identical | measured | the summary derives every rule base's keys twice and the variables' spec once per fit | open |
+| [EVAL-16](speedup_audit/evaluation.md) | bit-identical | measured | prediction sets are built with a Python loop over samples x classes | open |
+| [EVAL-17](speedup_audit/evaluation.md) | bit-identical | measured | rule-level explanations loop over samples x rules and fire the model twice | open |
+| [EVAL-18](speedup_audit/evaluation.md) | bit-identical | measured | calibration fires the model twice on the calibration set | open |
+| [EVAL-19](speedup_audit/evaluation.md) | bit-identical | measured | dense loading builds two float arrays of d per rule and converts them element by element | open |
+| [EVAL-20](speedup_audit/evaluation.md) | bit-identical | measured | three regex calls per condition, two of them for a clause that is usually absent | open |
+| [EVAL-21](speedup_audit/evaluation.md) | bit-identical | measured | the rule matrix is filled one pandas cell at a time | open |
+| [EVAL-22](speedup_audit/evaluation.md) | bit-identical | measured | useless columns are dropped one at a time (quadratic in features) | open |
+| [EVAL-23](speedup_audit/evaluation.md) | bit-identical | code reading | the report predicts each split twice | open |
+| [EVAL-24](speedup_audit/evaluation.md) | bit-identical | measured | modules that need no estimator import scikit-learn (and unused pandas) at top level | open |
+| [EVAL-25](speedup_audit/evaluation.md) | bit-identical | measured | pandas is most of the import of the inference-only modules (cross-reference) | open |
+| [HARN-01](speedup_audit/harness_build.md) | bit-identical | measured | the benchmark builds FERL with its Python backend although the compiled kernel is built | open |
+| [HARN-02](speedup_audit/harness_build.md) | method change | measured | the one-thread rule is enforced for OpenMP only, by the order of two imports, and not recorded | decision |
+| [HARN-03](speedup_audit/harness_build.md) | bit-identical | code reading | a unit that ends its process without a result costs a worker, or is rerun without end | open |
+| [HARN-04](speedup_audit/harness_build.md) | method change | measured | validation scoring computes four metrics through scikit-learn on the clock | decision |
+| [HARN-05](speedup_audit/harness_build.md) | bit-identical | measured | a prepared-split cache across the 13 learners of a split would save little | open |
+| [HARN-06](speedup_audit/harness_build.md) | bit-identical | measured | `prepare_split` encodes the training fold twice and finds constant columns by sorting each column | open |
+| [HARN-07](speedup_audit/harness_build.md) | bit-identical | measured | every isolated child rescans the grid from its first unit | open |
+| [HARN-08](speedup_audit/harness_build.md) | method change | measured | the first configuration is charged for one-off imports and warm-up | decision |
+| [HARN-09](speedup_audit/harness_build.md) | bit-identical | measured | small uncharged repeats inside a unit | open |
+| [HARN-10](speedup_audit/harness_build.md) | bit-identical | code reading | a process that has already run fits may run the next more slowly (unconfirmed inside a unit) | open |
+| [HARN-11](speedup_audit/harness_build.md) | method change | grid record | the time a unit spends past T is the protocol's, and it is where the grid's extra wall time is | decision |
+| [BUILD-01](speedup_audit/harness_build.md) | bit-identical | measured, code reading | the FERL kernel cannot reach a user through a wheel, and an isolated build with the switch on fails | open |
+| [BUILD-02](speedup_audit/harness_build.md) | rounding-only | measured | NumPy and SciPy run on Accelerate here, so BLAS products round by machine and escape the thread limit | decision |
+| [BUILD-03](speedup_audit/harness_build.md) | bit-identical | measured | the kernel's gain shrinks with the number of classes, and its wrapper is half the call on small folds | open |
+| [BUILD-04](speedup_audit/harness_build.md) | bit-identical | code reading | the performance page covers the genetic classifier only | open |
+
+## How an item is implemented
+
+1. One item, or a group the detail file ties together, per change. Bit-identical items only, unless the maintainer
+   decided otherwise.
+2. The oracle is the code before the change (`git archive <commit>` into a scratch folder, imported under its own
+   path), never a re-implementation. Any script that compares the two asserts which `ex_fuzzy/__init__.py` each side
+   imported: the editable install points at the working tree.
+3. Identity is shown on models and predictions, over seeds, criteria and data with ties, and a test in `tests/` pins
+   it. The test must fail when the change is deliberately broken.
+4. Code that depends on NumPy's internal order (pairwise sums, `choice`) carries a test against NumPy itself.
+5. The ratio is measured old against new, interleaved, one thread. Until the fast cores are free it is recorded as
+   provisional. An exact change that is not faster is dropped and the log says so.
+6. One commit per item, with a changelog line. The index and the log below are updated in the same commit.
+7. After a learner's items are in: the configuration-level identity check against the lite grid's units
+   (`config_identity.py` in the benchmark's work folder), and timings on the fast cores.
+
+## Implementation log
+
+Nothing implemented yet. The equal-time full grid of 2026-12-13 runs at commit 27242fd, before any item of this
+catalogue: its numbers do not include these speed-ups.
+
+| Date | IDs | Commit | Identity shown on | Ratio (conditions) |
+| --- | --- | --- | --- | --- |

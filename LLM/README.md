@@ -10,6 +10,9 @@ new work, and deferred ideas are not promised features.
   benchmark results, and reproduction commands. Commands run from the repository root.
 - [SPEED_UP_REVIEW.md](performance/SPEED_UP_REVIEW.md): decisions and evidence for the 36
   performance proposals, including rejected approaches.
+- [SPEED_UP_LIBRARY.md](performance/SPEED_UP_LIBRARY.md): library-wide speed-up catalogue (2026-12-14): every file
+  audited, 189 findings classed by whether they change results, the order of work, and the implementation log;
+  details per area in `performance/speedup_audit/`.
 - [DELEGATION.md](DELEGATION.md): shared guidance for bounded parallel work.
 Keep durable decisions, evidence, and unresolved constraints here. Remove stale
 instructions and duplicated tutorials rather than accumulating session transcripts.
