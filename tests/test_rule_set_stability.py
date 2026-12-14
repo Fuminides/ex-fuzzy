@@ -408,8 +408,9 @@ class TestSharedVariables:
             pass
 
         odd = [OddSet('weird', [0.0, 1.0, 2.0, 3.0], [0.0, 3.0])]
+        odd[0].membership_parameters = None  # a class of its own with parameters is compared by them
         for fits in (_fits(odd, odd), _fits(_trapezoids(), odd)):
-            with pytest.raises(ValueError, match='OddSet') as raised:
+            with pytest.raises(ps.UndescribedSetError, match='OddSet') as raised:
                 ps.check_shared_variables(fits)
             assert 'weird' in str(raised.value)
 
@@ -471,29 +472,42 @@ class TestStabilityOfFitsOnSharedPartitions:
 
 
 class TestConditionsOfSharedVariables:
-    """Ordinal conditions and compound terms number the condition codes beyond the terms: fits must agree on them."""
+    """Keys name ordinal conditions and compound terms by their names in each fit: a name must mean the same terms."""
 
     @staticmethod
     def _fit(lvs, **options):
         variables = [fs.fuzzyVariable(var.name, copy.deepcopy(var.linguistic_variables), **options) for var in lvs]
         return master(variables, [[[0, -1, 1, -1]], [[-1, 2, -1, -1]], []])
 
-    def test_fits_that_agree_on_their_conditions_share_their_variables(self, lvs):
-        for options in ({}, {'ordinal_conditions': True}, {'compound_terms': [('Ends', [0, 2])]},
-                        {'ordinal_conditions': True, 'compound_terms': [('Ends', [0, 2])]}):
-            ps.check_shared_variables([self._fit(lvs, **options), self._fit(lvs, **options)])
-
     @pytest.mark.parametrize('first, second', [
+        ({}, {}),
         ({}, {'ordinal_conditions': True}),
         ({}, {'compound_terms': [('Ends', [0, 2])]}),
-        ({'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Ends', [0, 1])]}),
         ({'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Both', [0, 2])]}),
         ({'ordinal_conditions': True, 'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Ends', [0, 2])]}),
     ])
-    def test_fits_that_differ_in_their_conditions_do_not_share_their_variables(self, lvs, first, second):
-        # With ordinal conditions code 3 is "at least" a term; without them it is the first compound term.
+    def test_fits_whose_condition_names_agree_share_their_variables(self, lvs, first, second):
+        ps.check_shared_variables([self._fit(lvs, **first), self._fit(lvs, **second)])
+
+    def test_a_condition_name_that_covers_other_terms_is_not_shared(self, lvs):
+        first, second = self._fit(lvs, compound_terms=[('Ends', [0, 2])]), self._fit(lvs, compound_terms=[('Ends', [0, 1])])
         with pytest.raises(ValueError, match='do not share'):
-            ps.check_shared_variables([self._fit(lvs, **first), self._fit(lvs, **second)])
+            ps.check_shared_variables([first, second])
+        # In any position among several fits.
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([self._fit(lvs), first, self._fit(lvs), second])
+
+    def test_two_loaded_fits_share_their_variables_when_only_one_text_has_an_ordinal_condition(self):
+        from ex_fuzzy import persistence
+
+        def variables():
+            return [fs.fuzzyVariable('x', [fs.FS('Low', [0, 0, 1, 2], [0, 10]), fs.FS('Medium', [1, 2, 4, 5], [0, 10]),
+                                           fs.FS('High', [4, 5, 10, 10], [0, 10])])]
+        header = 'Rules for consequent: p\n----------------\n'
+        with_ordinal = persistence.load_fuzzy_rules(header + 'IF x IS at least Medium WITH DS 0.6\n', variables())
+        without = persistence.load_fuzzy_rules(header + 'IF x IS Low WITH DS 0.5\n', variables())
+        assert with_ordinal.antecedents[0].ordinal and not without.antecedents[0].ordinal
+        ps.check_shared_variables([with_ordinal, without])
 
     def test_a_set_the_check_cannot_describe_is_reported_as_such(self, lvs):
         class OwnSet(fs.FS):
@@ -502,6 +516,7 @@ class TestConditionsOfSharedVariables:
         variables = copy.deepcopy(lvs)
         own = variables[0].linguistic_variables[0]
         variables[0].linguistic_variables[0] = OwnSet(own.name, own.membership_parameters, own.domain)
+        variables[0].linguistic_variables[0].membership_parameters = None
         fits = [master(variables, [[[0, -1, 1, -1]], [], []]), master(copy.deepcopy(variables), [[[0, -1, 1, -1]], [], []])]
         with pytest.raises(ps.UndescribedSetError, match='OwnSet'):
             ps.check_shared_variables(fits)
@@ -513,3 +528,20 @@ class TestConditionsOfSharedVariables:
             models.append(model)
         symbolic, reason = rule_protocol._symbolic(models, None)
         assert symbolic is None and 'OwnSet' in reason and 'share linguistic variables' not in reason
+
+    def test_a_set_of_another_class_with_parameters_is_compared_by_them(self, lvs):
+        class OwnSet(fs.FS):
+            pass
+
+        def fit(shift=0.0):
+            variables = copy.deepcopy(lvs)
+            own = variables[0].linguistic_variables[0]
+            parameters = [value + shift for value in own.membership_parameters]
+            variables[0].linguistic_variables[0] = OwnSet(own.name, parameters, own.domain)
+            return master(variables, [[[0, -1, 1, -1]], [], []])
+
+        ps.check_shared_variables([fit(), fit()])
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([fit(), fit(0.5)])
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([fit(), master(copy.deepcopy(lvs), [[[0, -1, 1, -1]], [], []])])
