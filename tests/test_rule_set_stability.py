@@ -468,3 +468,48 @@ class TestStabilityOfFitsOnSharedPartitions:
             models.append(clf)
         with pytest.raises(ValueError, match='do not share'):
             ps.check_shared_variables([model.rule_base for model in models])
+
+
+class TestConditionsOfSharedVariables:
+    """Ordinal conditions and compound terms number the condition codes beyond the terms: fits must agree on them."""
+
+    @staticmethod
+    def _fit(lvs, **options):
+        variables = [fs.fuzzyVariable(var.name, copy.deepcopy(var.linguistic_variables), **options) for var in lvs]
+        return master(variables, [[[0, -1, 1, -1]], [[-1, 2, -1, -1]], []])
+
+    def test_fits_that_agree_on_their_conditions_share_their_variables(self, lvs):
+        for options in ({}, {'ordinal_conditions': True}, {'compound_terms': [('Ends', [0, 2])]},
+                        {'ordinal_conditions': True, 'compound_terms': [('Ends', [0, 2])]}):
+            ps.check_shared_variables([self._fit(lvs, **options), self._fit(lvs, **options)])
+
+    @pytest.mark.parametrize('first, second', [
+        ({}, {'ordinal_conditions': True}),
+        ({}, {'compound_terms': [('Ends', [0, 2])]}),
+        ({'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Ends', [0, 1])]}),
+        ({'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Both', [0, 2])]}),
+        ({'ordinal_conditions': True, 'compound_terms': [('Ends', [0, 2])]}, {'compound_terms': [('Ends', [0, 2])]}),
+    ])
+    def test_fits_that_differ_in_their_conditions_do_not_share_their_variables(self, lvs, first, second):
+        # With ordinal conditions code 3 is "at least" a term; without them it is the first compound term.
+        with pytest.raises(ValueError, match='do not share'):
+            ps.check_shared_variables([self._fit(lvs, **first), self._fit(lvs, **second)])
+
+    def test_a_set_the_check_cannot_describe_is_reported_as_such(self, lvs):
+        class OwnSet(fs.FS):
+            pass
+
+        variables = copy.deepcopy(lvs)
+        own = variables[0].linguistic_variables[0]
+        variables[0].linguistic_variables[0] = OwnSet(own.name, own.membership_parameters, own.domain)
+        fits = [master(variables, [[[0, -1, 1, -1]], [], []]), master(copy.deepcopy(variables), [[[0, -1, 1, -1]], [], []])]
+        with pytest.raises(ps.UndescribedSetError, match='OwnSet'):
+            ps.check_shared_variables(fits)
+        assert issubclass(ps.UndescribedSetError, ValueError)
+        models = []
+        for rule_base in fits:
+            model = evf.BaseFuzzyRulesClassifier(nRules=3, nAnts=2, linguistic_variables=variables)
+            model.rule_base = rule_base
+            models.append(model)
+        symbolic, reason = rule_protocol._symbolic(models, None)
+        assert symbolic is None and 'OwnSet' in reason and 'share linguistic variables' not in reason
