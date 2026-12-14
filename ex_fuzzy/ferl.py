@@ -628,10 +628,12 @@ class FERL(BaseEstimator, ClassifierMixin):
 
     def _get_cached_memberships(self, X: np.array) -> dict:
         """
-        Get cached membership values or compute them if not cached.
+        Get the membership table of ``X``, kept across the split evaluations of a fit.
 
-        OPTIMIZATION: Cache membership computations to avoid redundant calculations
-        across multiple split evaluations.
+        OPTIMIZATION: during a fit the scans ask for the table of the training array many times; it is computed once
+        and kept, but only for that very array (``fit`` names it in ``_membership_source`` and drops the table when
+        it ends). Any other array, whatever its shape, gets a table of its own that is not kept: no table is ever
+        used for other data than it was computed from, and no reference to the caller's data outlives the call.
 
         Args:
             X (np.array):
@@ -639,17 +641,12 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         Returns:
             dict
-                Cached membership values for all fuzzy sets.
+                Membership values for all fuzzy sets.
         """
-        # Check if we need to recompute cache
-        if (self._last_X_shape != X.shape or
-            len(self._membership_cache) == 0):
-
-            self._last_X_shape = X.shape
-
-            # Pre-compute all memberships
+        if X is not getattr(self, '_membership_source', None):
+            return _membership_table(self.fuzzy_partitions_, X)
+        if len(self._membership_cache) == 0:
             self._membership_cache = _membership_table(self.fuzzy_partitions_, X)
-
         return self._membership_cache
 
 
@@ -749,7 +746,7 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         # OPTIMIZATION: Add membership cache to avoid recomputing
         self._membership_cache = {}
-        self._last_X_shape = None
+        self._membership_source = None
 
         # OPTIMIZATION: Add computation caches for large datasets
         self._coverage_cache = {}
@@ -858,7 +855,15 @@ class FERL(BaseEstimator, ClassifierMixin):
         if hasattr(self, "_fixed_partitions"):
             del self._fixed_partitions
         self._invalidate_leaf_cache()
-        self._build_tree(X, y, bad_cuts_limit=patience, index=self.target_metric)
+        # The membership table is valid for this array and for this fit only (_get_cached_memberships), also when the
+        # fit fails half way.
+        self._membership_cache = {}
+        self._membership_source = X
+        try:
+            self._build_tree(X, y, bad_cuts_limit=patience, index=self.target_metric)
+        finally:
+            self._membership_cache = {}
+            self._membership_source = None
         return self
 
 
@@ -2007,7 +2012,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         for node in [self._root, *self.node_dict_access.values()]:
             node.pop('_purity_scan', None)
         del self._cci_static, self._gini_scans
-        self._last_X_shape = None
 
 
     def _majority_class(self, y: np.array, membership: np.array = None):
@@ -2644,9 +2648,10 @@ class FERL(BaseEstimator, ClassifierMixin):
         memberships_dict = {}
         predictions_dict = {}
 
-        # Calculate membership to each leaf for each sample
+        # Calculate membership to each leaf for each sample; the leaves share the first steps of their paths
+        step_memberships = {}
         for leaf_name, leaf_node in leaf_nodes.items():
-            memberships = self._calculate_membership_to_leaf(X, leaf_node, observed_mask)
+            memberships = self._calculate_membership_to_leaf(X, leaf_node, observed_mask, step_memberships)
             memberships_dict[leaf_name] = memberships
             predictions_dict[leaf_name] = leaf_node['prediction']
 
@@ -3246,30 +3251,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         probabilities[zero_total] = 1.0 / n_classes
 
         return probabilities
-        """
-        Calculate the maximum coverage achievable by any remaining valid split.
-
-        This method examines all nodes in the tree to find the highest coverage
-        value among all cached potential splits that meet the coverage threshold.
-        It's used as a stopping criterion to determine when no more beneficial
-        splits are possible.
-
-        Returns
-        -------
-        float
-            Maximum coverage ratio achievable by any valid split, or 0.0 if
-            no valid splits exist.
-        """
-        best_coverage = 0.0
-
-        for node_name, node in self.node_dict_access.items():
-            if 'aux_purity_cache' in node:
-                cache = node['aux_purity_cache']
-                coverage = cache['coverage']
-                if coverage >= self.coverage_threshold:
-                    best_coverage = max(best_coverage, coverage)
-
-        return best_coverage
 
     def _get_all_leaf_nodes(self) -> dict:
         """
@@ -3293,7 +3274,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         traverse(self._root)
         return leaf_nodes
 
-    def _calculate_membership_to_leaf(self, X: np.array, leaf_node: dict, observed_mask: np.array) -> np.array:
+    def _calculate_membership_to_leaf(self, X: np.array, leaf_node: dict, observed_mask: np.array,
+                                      step_memberships: dict = None) -> np.array:
         """
         Calculate fuzzy membership of samples to a specific leaf node.
 
@@ -3308,6 +3290,9 @@ class FERL(BaseEstimator, ClassifierMixin):
             observed_mask (np.array):
                 Boolean mask indicating which features are observed (True) vs unobserved (False).
                 Shape should be (n_samples, n_features).
+            step_memberships (dict, optional):
+                ``{(feature, fuzzy set): memberships of X}`` that the caller shares between the leaves of one ``X``
+                (it is filled here). Never keep it for another ``X``.
 
         Returns:
             np.array
@@ -3319,13 +3304,6 @@ class FERL(BaseEstimator, ClassifierMixin):
         # Start with full membership at root
         membership = np.ones(X.shape[0])
 
-        # OPTIMIZATION: Use cached memberships when available
-        try:
-            cached_memberships = self._get_cached_memberships(X)
-            use_cache = True
-        except Exception:
-            use_cache = False
-
         # Apply each step in the path
         for step in path_to_leaf:
             if step['type'] == 'split':
@@ -3335,11 +3313,12 @@ class FERL(BaseEstimator, ClassifierMixin):
                 # Check if feature is observed for each sample
                 feature_observed = observed_mask[:, feature_idx]
 
-                if use_cache:
-                    step_membership = cached_memberships[feature_idx][fuzzy_set_idx]
-                else:
+                step_membership = None if step_memberships is None else step_memberships.get((feature_idx, fuzzy_set_idx))
+                if step_membership is None:
                     fuzzy_set = self.fuzzy_partitions_[feature_idx][fuzzy_set_idx]
                     step_membership = fuzzy_set.membership(X[:, feature_idx])
+                    if step_memberships is not None:
+                        step_memberships[(feature_idx, fuzzy_set_idx)] = step_membership
 
                 # For unobserved features, use uniform membership
                 n_partitions = len(self.fuzzy_partitions_[feature_idx])
