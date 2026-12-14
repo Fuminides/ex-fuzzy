@@ -29,8 +29,32 @@ import pandas as pd
 import sklearn.metrics as metrics
 
 from . import evolutionary_fit as evf
-    
-    
+
+
+def _label_indexes(unique_classes, y_true: np.array) -> np.array:
+    """
+    The position in ``unique_classes`` of the text of each label of ``y_true`` (a ValueError for a label that is not there).
+
+    The names are searched in a dict when they are all plain strings; any other case, and a missing label, go through
+    ``list.index``, which is what gives the error.
+    """
+    if not isinstance(unique_classes, (list, tuple, np.ndarray)):  # an iterator would be used up by the first label
+        return np.array([list(unique_classes).index(str(y)) for y in y_true])
+    names = None
+    positions = None
+    indexes = []
+    for label in y_true:
+        if names is None:
+            names = list(unique_classes)
+            if all(type(name) in (str, np.str_) for name in names):
+                positions = {}
+                for ix, name in enumerate(names):
+                    positions.setdefault(name, ix)  # the first of equal names, as list.index finds it
+        text = str(label)
+        indexes.append(positions[text] if positions is not None and text in positions else names.index(text))
+    return np.array(indexes)
+
+
 def eval_fuzzy_model(fl_classifier: evf.BaseFuzzyRulesClassifier, X_train:np.array, y_train:np.array, X_test:np.array, y_test:np.array, plot_rules=False,print_rules:bool=True, plot_partitions:bool=False, return_rules:bool=True, bootstrap_results_print:bool=True) -> str:
     """
     Comprehensive evaluation of a fitted fuzzy rule-based classifier.
@@ -157,17 +181,29 @@ class FuzzyEvaluator():
         """
         # Get y predictions
         y_pred = np.asarray(self.predict(X_true))
+        return self._metric_from_predictions(metric, y_pred, y_true, **kwargs)
+
+
+    def _metric_from_predictions(self, metric: str, y_pred: np.array, y_true: np.array, **kwargs) -> float:
+        """What :meth:`get_metric` computes once the predictions ``y_pred`` (an array) are known."""
         y_true = np.array(y_true)
         if y_true.dtype.kind in 'OUS' and y_pred.dtype.kind not in 'OUS':
-            unique_classes = self.fl_classifier.classes_names
-            y_true = np.array([list(unique_classes).index(str(y)) for y in y_true])
-      
+            y_true = _label_indexes(self.fl_classifier.classes_names, y_true)
+
         try:
             metric_function = getattr(metrics, metric)
         except AttributeError:
             raise ValueError(f"Metric '{metric}' not found in sklearn.metrics.") from None
         return metric_function(y_true, y_pred, **kwargs)
-        
+
+
+    def _shares_predictions(self) -> bool:
+        """Whether the report may predict each split once: the evaluator's own ``predict`` and ``get_metric`` are in use."""
+        cls = type(self)
+        return (cls.predict is FuzzyEvaluator.predict and cls.get_metric is FuzzyEvaluator.get_metric
+                and cls._metric_from_predictions is FuzzyEvaluator._metric_from_predictions
+                and not vars(self).keys() & {'predict', 'get_metric', '_metric_from_predictions'})
+
         
     def eval_fuzzy_model(self, X_train: np.array, y_train: np.array, X_test: np.array, y_test: np.array, 
                          plot_rules=True, print_rules=True, plot_partitions=True, 
@@ -205,23 +241,34 @@ class FuzzyEvaluator():
             This method handles string class labels automatically and provides
             comprehensive output including performance metrics and rule analysis.
         """
-        # get_metric compares the labels as the classifier predicts them.
+        # get_metric compares the labels as the classifier predicts them. Each split is predicted the first time a
+        # metric asks for it, in the order the report prints, and the predictions serve the other metric too.
+        shared = self._shares_predictions()
+        predictions = {}
+
+        def get_metric(metric, split, X, y):
+            if not shared:
+                return self.get_metric(metric, X, y)
+            if split not in predictions:
+                predictions[split] = np.asarray(self.predict(X))
+            return self._metric_from_predictions(metric, predictions[split], y)
+
         if print_accuracy:
             print('------------')
             print('ACCURACY')
             print('Train performance: ' +
-                  str(self.get_metric('accuracy_score', X_train, y_train)))
+                  str(get_metric('accuracy_score', 'train', X_train, y_train)))
             print('Test performance: ' +
-                  str(self.get_metric('accuracy_score', X_test, y_test)))
+                  str(get_metric('accuracy_score', 'test', X_test, y_test)))
             print('------------')
-            
+
         if print_matthew:
             print('MATTHEW CORRCOEF')
             print('Train performance: ' +
-                  str(self.get_metric('matthews_corrcoef', X_train, y_train))
+                  str(get_metric('matthews_corrcoef', 'train', X_train, y_train))
                   )
             print('Test performance: ' +
-                  str(self.get_metric('matthews_corrcoef', X_test, y_test))
+                  str(get_metric('matthews_corrcoef', 'test', X_test, y_test))
                   )
             print('------------')
 
