@@ -307,6 +307,7 @@ def prescreen(pool: dict, y_index: np.ndarray, n_classes: int, per_class: int,
         rows = rows[np.argsort(-pool['quality'][rows], kind='stable')[:max_scan]]
         F = pool['firing'][rows]
         positives = y_index == c
+        F_positive = F[:, positives]                         # unchanged between picks: copied once
         prior = max(positives.mean(), 1e-12)
         weights = np.ones(n)
         coverage = np.zeros(n)
@@ -314,7 +315,7 @@ def prescreen(pool: dict, y_index: np.ndarray, n_classes: int, per_class: int,
         picked = []
         for _ in range(min(per_class, len(rows))):
             cover = F @ weights
-            positive = F[:, positives] @ weights[positives]
+            positive = F_positive @ weights[positives]
             conf = np.divide(positive, cover, out=np.zeros_like(cover), where=cover > 0)
             wracc = (cover / weights.sum()) * (conf - prior)
             wracc[~available | (cover <= 0)] = -np.inf
@@ -323,7 +324,7 @@ def prescreen(pool: dict, y_index: np.ndarray, n_classes: int, per_class: int,
                 break
             picked.append(best)
             available[best] = False
-            coverage[positives] += F[best, positives]
+            coverage[positives] += F_positive[best]
             weights[positives] = 1.0 / (1.0 + coverage[positives])
             if np.all(coverage[positives] >= cover_times):
                 break

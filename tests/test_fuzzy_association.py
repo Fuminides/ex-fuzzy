@@ -86,3 +86,37 @@ def test_selection_keeps_a_minority_rule_that_accuracy_would_drop():
                                  'additive'), default_class=0)
     assert np.mean(prediction == y) == pytest.approx(0.86)
     assert np.mean(prediction == y) < np.mean(y == 0)
+
+
+def test_prescreen_picks_what_a_plain_covering_loop_picks(iris_memberships):
+    memberships, y = iris_memberships
+    mined = association.mine_candidates(memberships, y, 3, max_conditions=2, min_support=0.0, min_confidence=0.0)
+    screened = association.prescreen(mined, y, 3, per_class=6)
+
+    n, expected = len(y), []
+    for c in range(3):
+        rows = np.flatnonzero(mined['consequent'] == c)
+        rows = rows[np.argsort(-mined['quality'][rows], kind='stable')[:500]]
+        positives, prior = y == c, max((y == c).mean(), 1e-12)
+        weights, coverage, picked = np.ones(n), np.zeros(n), []
+        for _ in range(min(6, len(rows))):
+            best, best_wracc = None, 0.0
+            for r, row in enumerate(rows):
+                cover = mined['firing'][row] @ weights
+                if r in picked or cover <= 0:
+                    continue
+                wracc = cover / weights.sum() * (mined['firing'][row][positives] @ weights[positives] / cover - prior)
+                if wracc > best_wracc:
+                    best, best_wracc = r, wracc
+            if best is None:
+                break
+            picked.append(best)
+            coverage[positives] += mined['firing'][rows[best]][positives]
+            weights[positives] = 1.0 / (1.0 + coverage[positives])
+            if np.all(coverage[positives] >= 2.0):
+                break
+        expected += rows[picked or [0]].tolist()
+    reference = association._take(mined, sorted(expected, key=lambda r: (mined['consequent'][r], r)))
+    assert screened['terms'] == reference['terms'] and screened['features'] == reference['features']
+    np.testing.assert_array_equal(screened['firing'], reference['firing'])
+    np.testing.assert_array_equal(screened['weight'], reference['weight'])
