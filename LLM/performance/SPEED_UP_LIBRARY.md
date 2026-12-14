@@ -191,6 +191,10 @@ These are not speed-ups. They are recorded here because the audit found them, an
 | REG-18 | The memo of `mixture_search` ignores the fuzzy partitions, so with optimised partitions a candidate can receive another candidate's score. | Measured: 48 of 178 memo hits returned a wrong score (largest difference 0.0041 in macro F1); 0 wrong with fixed partitions. **Fixed in 884d911** (2026-12-14): the key holds the fuzzy sets the rules read; 0 wrong hits; seeded fits with fixed partitions unchanged to the bit on 21 cases. |
 | REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. **Fixed in 0fde300** (2026-12-14): end points by sorted switch points, equal to a brute force over the corners on 3,960 random rule sets; `compute_centroid_t2_l` / `_r` had the same loop (80 of 3,000 random sets hung) and use the same computation. |
 | HARN-03 | A benchmark unit that ends its process without a result stops its worker, or is rerun without end when the exit code is 1; two workers can take over the same dead claim. | Code reading only; no occurrence in the pilot or the grids. |
+| FERL node list | The cached list of nodes that prediction reads is not dropped when the root gets its prediction at the end of a fit, nor when a tree is pruned or restored. | Measured: after a fit that stops without a further split, `'winner'` predicts -1 where only the root covers a sample and `'hard_gate'` gives uniform probabilities (15 of 30 fits differ in those two modes); pruned fits choose another alpha or predict differently in `'soft_gate'` (4 of 9), `'hard_gate'` (6 of 9) and `'winner'` (5 of 9). `'soft'`: 0 of 30 fits and 0 of 10 pruned fits. **Fixed in fa66e8f** (2026-12-14): equal to the old class patched to drop the list, in every mode. |
+| FERL S1 | `fit_with_pruning` does not return the tree of the alpha it reports: the backup is pruned in place, the restored dictionary holds other node objects than the tree, and `tree_rules` never decreases. | Measured (old and new code alike): alpha 0.0 reported, `tree_rules` 40, 22 leaves in the tree (splice, Gini, 40 rules). Not used by the benchmark. Open: assigned 2026-12-14. |
+| FERL learned options | `split_mode='learned'` with `prediction_mode` `'soft_gate'`, `'hard_gate'` or `'winner'` raises a `TypeError` inside the scan; with `multiway_splits=True` an `IndexError`. | Measured on four datasets, old and new code alike. Open: assigned 2026-12-14. |
+| FERL S2 | After a fit, `predict_all_leaves` reuses the membership table of the first `X` it saw for any later `X` of the same shape. | Code reading (the table is keyed on `X.shape`). Open: assigned 2026-12-14. |
 
 ## Decisions that are the maintainer's
 
@@ -305,15 +309,15 @@ log), *decision* (waits for the maintainer).
 | [FERL-01](speedup_audit/ferl.md) | bit-identical | measured | `_build_tree` predicts the whole training set at every iteration and discards the result | done |
 | [FERL-25](speedup_audit/ferl.md) | bit-identical | measured | a candidate whose total membership is 0 still gets its class distribution and its vote argmax | done |
 | [FERL-09](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan rescans the split node although only one candidate left it | done |
-| [FERL-07](speedup_audit/ferl.md) | bit-identical | measured | one pass for a candidate's class sums instead of `np.unique` + 2K masks + six sums; batch the terms of a feature | open |
-| [FERL-27](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan is one Python iteration of about 20 NumPy calls per feature | open |
+| [FERL-07](speedup_audit/ferl.md) | bit-identical | measured | one pass for a candidate's class sums instead of `np.unique` + 2K masks + six sums; batch the terms of a feature | done |
+| [FERL-27](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan is one Python iteration of about 20 NumPy calls per feature | done |
 | [FERL-08](speedup_audit/ferl.md) | bit-identical | code reading | fixed/cci, keep each candidate's count changes between iterations and update only the touched rows | open |
 | [FERL-05](speedup_audit/ferl.md) | bit-identical | measured | after FERL-04 the weighted draw is the floor of a replicate; only a compiled kernel removes it | open |
 | [FERL-06](speedup_audit/ferl.md) | method change | measured, code reading | learned/cci, cheaper bootstraps that change the random stream (method change) | decision |
 | [FERL-20](speedup_audit/ferl.md) | bit-identical | code reading | compiled kernels that would remove what NumPy cannot | open |
 | [FERL-15](speedup_audit/ferl.md) | bit-identical | measured | prediction rebuilds every node's path product from scratch | open |
-| [FERL-13](speedup_audit/ferl.md) | bit-identical | measured | above 50,000 rows the memberships of the sample are recomputed at every iteration (Gini: every node scan) | open |
-| [FERL-11](speedup_audit/ferl.md) | bit-identical | measured | the soft-vote baseline of each iteration is recomputed from the membership functions, twice | open |
+| [FERL-13](speedup_audit/ferl.md) | bit-identical | measured | above 50,000 rows the memberships of the sample are recomputed at every iteration (Gini: every node scan) | exact, not faster: dropped |
+| [FERL-11](speedup_audit/ferl.md) | bit-identical | measured | the soft-vote baseline of each iteration is recomputed from the membership functions, twice | done |
 | [FERL-19](speedup_audit/ferl.md) | bit-identical | measured | partitions and the membership table are rebuilt by every fit on the same X | open |
 | [FERL-10](speedup_audit/ferl.md) | bit-identical | measured | per-scan Python overhead that grows with d: dead debug arrays, d tiny `logical_and` calls, list-of-arrays paths | open |
 | [FERL-14](speedup_audit/ferl.md) | bit-identical | measured | learned/cci housekeeping per scan and per fit | open |
@@ -542,6 +546,11 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | PROT-01 (with IMP-01) | 1a44cf0 | As above; the report and the evidence with the firing handed in. | Report 1.2x to 4.3x cumulative; the evidence as before. |
 | 2026-12-14 | IMP-02 | 1ec3d2e | As above; the firing matrix, predictions and winners of imported trees and ensembles against the rules evaluated as rules. | Whole series: report 2.2x to 12.1x for trees of 30 to 400 leaves, 1.8x to 5.0x for ensembles, 1.1x to 3.1x for the other models; evidence 1.6x to 4.6x, 1.2x to 1.9x and 1.03x to 1.4x (CPU time, efficiency cores, one run each). |
 | 2026-12-14 | (hardening of PROT-01) | 6575df9 | The 30 models again; a column-major firing, one cut out of a larger array and a list give the report of the model's own matrix. | No measurable cost (scoring in four blocks, interleaved). |
+| 2026-12-14 | (FERL node list, a defect) | fa66e8f | 30 fits (16 fixed/CCI, 5 learned, 9 Gini; both backends, sampled, multiway, coverage, up to 60,000 rows): tree, every attribute and the predictions in the four modes against the old model with its node list rebuilt; pruned fits in the four modes against the old class patched to drop the list (37 identical, 3 raise the same error). | Not a speed item: 0.92x to 1.02x. |
+| 2026-12-14 | FERL-07 | bd9d032 | The 30 fits, per snapshot; the implementer's 313 cases. | Fixed/CCI 1.10x to 1.30x on five fits, 1.13x on a default fit; learned 1.04x to 1.05x; Gini 0.92x to 1.06x (three rounds, minimum, efficiency cores). |
+| 2026-12-14 | FERL-27 | 4f50087 | As above. | Gini 1.42x to 3.31x on three fits; the rest unchanged. |
+| 2026-12-14 | FERL-11 | c121498 | As above. | On its own stage (preparing a scan) 4.9x to 9.0x; whole fits of 16 to 30 rules 1.03x (128 features) to 1.34x (8 to 23 features), interleaved. Second wave together: fixed/CCI 1.10x to 1.37x, Gini 1.40x to 3.51x, learned 1.05x to 1.09x. All three rounds against the original: fixed/CCI 2.0x to 9.1x (16 fits), Gini 1.3x to 7.3x (9), learned 1.3x to 2.4x (5), one run each. |
+| 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
 
@@ -564,7 +573,8 @@ Notes on the log:
   Gini branch lists the nodes at the same point so that every model stays identical. The stale list is itself a
   defect of the old code: with `prediction_mode='winner'` such a model predicts the label -1 for every sample that
   only the root covers (866 of 1,395 held-out rows of heloc), and with `'hard_gate'` those rows get uniform
-  probabilities. The default `'soft'` mode does not read the root. Its repair is scheduled with the next FERL items.
+  probabilities. The default `'soft'` mode does not read the root. Repaired in fa66e8f; the Gini branch no longer
+  lists the nodes at that point.
 - FERL-03: the coverage guard inside `_split_cci` can never fire on the fixed path, because candidates under the
   threshold are skipped before they are scored; the scoring on the support rows does not repeat it.
 - MINE-08 (b): the finding said a discrete column gives the same bits for both labellings of a two-class task. It
@@ -581,6 +591,13 @@ Notes on the log:
 - GA-01: the implementer reported that an interval Type-2 partition of an unused feature could raise in the old
   code and is now skipped. No chromosome was found where the two sides differ: 1,541 Type-2 chromosomes with
   degenerate partitions, on the dense and the sparse route, score or raise identically.
+- FERL node list: the implementer reported that only `'hard_gate'` and `'winner'` were affected. For unpruned fits
+  that is what was measured; pruned fits were also affected in `'soft_gate'`, whose gate asks the tree for a node's
+  children while the stale list still names the pruned ones. The oracle for pruned fits is the old class with
+  `_build_tree`, `_prune_subtree` and `_restore_tree` patched to drop the list.
+- FERL-07 alone made one Gini fit slower (0.92x on 20,000 x 20); FERL-27, which rewrites that scan, follows it.
+- FERL-11 shows nothing on whole fits of wide data (1.00x to 1.03x): the scan of the candidates dominates there. It
+  was kept on its stage timing and on narrow data.
 - PROT-01: the shared firing reaches the matrix products as slices of one matrix, where the old code multiplied
   blocks that had just been fired. Results were identical here (Accelerate), but a slice starts at another
   alignment and some BLAS builds round differently for it, so each block is copied before the product; and a
