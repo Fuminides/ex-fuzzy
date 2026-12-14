@@ -299,12 +299,12 @@ log), *decision* (waits for the maintainer).
 
 | ID | Class | Evidence | Finding | Status |
 | --- | --- | --- | --- | --- |
-| [FERL-02](speedup_audit/ferl.md) | bit-identical | measured | fixed/cci recomputes, for every node at every iteration, candidate values that never change | open |
-| [FERL-04](speedup_audit/ferl.md) | bit-identical | measured | learned/cci bootstraps every feature of every node with 25 sorts; an exact count form needs none | open |
-| [FERL-03](speedup_audit/ferl.md) | bit-identical | measured | the CCI of a candidate is scored on all n rows, and the baseline macro F1 once per candidate | open |
-| [FERL-01](speedup_audit/ferl.md) | bit-identical | measured | `_build_tree` predicts the whole training set at every iteration and discards the result | open |
-| [FERL-25](speedup_audit/ferl.md) | bit-identical | measured | a candidate whose total membership is 0 still gets its class distribution and its vote argmax | open |
-| [FERL-09](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan rescans the split node although only one candidate left it | open |
+| [FERL-02](speedup_audit/ferl.md) | bit-identical | measured | fixed/cci recomputes, for every node at every iteration, candidate values that never change | done |
+| [FERL-04](speedup_audit/ferl.md) | bit-identical | measured | learned/cci bootstraps every feature of every node with 25 sorts; an exact count form needs none | done |
+| [FERL-03](speedup_audit/ferl.md) | bit-identical | measured | the CCI of a candidate is scored on all n rows, and the baseline macro F1 once per candidate | done |
+| [FERL-01](speedup_audit/ferl.md) | bit-identical | measured | `_build_tree` predicts the whole training set at every iteration and discards the result | done |
+| [FERL-25](speedup_audit/ferl.md) | bit-identical | measured | a candidate whose total membership is 0 still gets its class distribution and its vote argmax | done |
+| [FERL-09](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan rescans the split node although only one candidate left it | done |
 | [FERL-07](speedup_audit/ferl.md) | bit-identical | measured | one pass for a candidate's class sums instead of `np.unique` + 2K masks + six sums; batch the terms of a feature | open |
 | [FERL-27](speedup_audit/ferl.md) | bit-identical | measured | the Gini scan is one Python iteration of about 20 NumPy calls per feature | open |
 | [FERL-08](speedup_audit/ferl.md) | bit-identical | code reading | fixed/cci, keep each candidate's count changes between iterations and update only the touched rows | open |
@@ -389,12 +389,12 @@ log), *decision* (waits for the maintainer).
 | [REG-15](speedup_audit/regression.md) | bit-identical / rounding-only | code reading | memory per candidate and a streamed objective (C03) | open; part needs a decision |
 | [REG-16](speedup_audit/regression.md) | rounding-only / method change | code reading | numerics-changing options (listed, not recommended as exact) | decision |
 | [REG-17](speedup_audit/regression.md) | bit-identical | measured | `sklearn.metrics` is imported for one call in `score`, and again through `utils` | open |
-| [REG-18](speedup_audit/regression.md) | method change | measured | the memo of `mixture_search` ignores the fuzzy partitions (wrong scores; bug, recorded not fixed) | decision |
+| [REG-18](speedup_audit/regression.md) | method change | measured | the memo of `mixture_search` ignores the fuzzy partitions (wrong scores; bug, recorded not fixed) | fixed |
 | [REG-19](speedup_audit/regression.md) | method change | measured | the L-BFGS-B fit itself (numerics-changing options only) | decision |
 | [REG-20](speedup_audit/regression.md) | bit-identical | measured | look the candidate up by genotype before decoding it | open |
 | [REG-21](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `np.unique(firing, axis=0)` when no firing row repeats | open; part needs a decision |
 | [REG-22](speedup_audit/regression.md) | bit-identical | measured | winning-rule pruning computes the firing twice and scores a model nobody reads | open |
-| [REG-23](speedup_audit/regression.md) | bit-identical / method change | measured | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) | open; part needs a decision |
+| [REG-23](speedup_audit/regression.md) | bit-identical / method change | measured | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) | fixed |
 | [REG-24](speedup_audit/regression.md) | rounding-only | measured | one Python call of `consequent_centroid` per sample | decision |
 | [REG-25](speedup_audit/regression.md) | bit-identical | measured | the switch point of `compute_centroid_t2_l` / `_r` by comparison of the whole grid | open |
 | [REG-26](speedup_audit/regression.md) | method change | code reading | the centroid grid length depends on the unit of the consequent (complexity trap) | decision |
@@ -524,6 +524,12 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | MINE-02 | afa58cf | As above; a test checks that no mask is scored twice. | Search a further 1.3x to 3.3x on the same tasks; 0.93x (within noise) on credit-g, additive. |
 | 2026-12-14 | MINE-03 | 5a60dd2 | As above; grouping against a byte comparison of the columns. | Search a further 1.2x to 2.7x on heloc, SDSS17 and credit-g; none on splice (79% distinct samples). |
 | 2026-12-14 | MINE-01 (size rule) | 4f780e5 | Both routes forced on each side of the limit, with the route asserted. | Whole series, default fit: 2.8x to 7.8x on six tasks of 400 to 8,000 rows (2.5x to 9.0x with other settings), 1.4x to 1.5x on 5,000 rows of APSFailure (mutual information dominates), 0.8x to 1.5x (noise around 1) under 250 rows (efficiency cores). |
+| 2026-12-14 | FERL-01 | 5aa38f9 | Trees node by node, `predict` and `predict_proba` in the four prediction modes, the evidence outputs, the rule form, pickles and the generator state on 292 cases (three split settings, both backends, options, sampled splits, real tasks), and by the coordinator 21 larger fits (up to 20,000 rows, 128 columns, 8 classes). | Gini fits 1.10x to 1.70x (1.70x at 20,000 rows); nothing elsewhere (CPU time, efficiency cores). |
+| 2026-12-14 | FERL-25 | dcb18d2 | As above; a test against the full computation for candidates without membership. | Fixed CCI fits 1.53x to 1.62x on MIC, splice and a 4,000 x 100 problem. |
+| 2026-12-14 | FERL-02 | 11a5768 | As above; every scan of a fit against a scan that scores each candidate from scratch. | A further 1.30x to 1.69x. |
+| 2026-12-14 | FERL-03 | defdb91 | As above; memberships that are positive but tiny stay in the support. | A further 1.71x to 1.79x. |
+| 2026-12-14 | FERL-09 | a8456a1 | As above; sampled scans are not kept and every scan draws. | Gini fits a further 1.61x to 1.93x. |
+| 2026-12-14 | FERL-04 | 4f6dc93 | As above; the draws against `Generator.choice` with the generator's state; the cut from counts against sorting the resample. | Learned splits 1.76x to 2.34x. Whole series (CPU time): fixed CCI 3.5x to 4.9x on the three problems and 2.7x to 7.6x on the larger cases, Gini 2.0x to 2.9x (1.2x with multiway splits), learned 1.7x to 2.3x (none with a fixed width). |
 
 Notes on the log:
 
@@ -541,3 +547,11 @@ Notes on the log:
 - MINE-01, additive mode, reproduces the order of NumPy's pairwise sum (2.5.5 here). The code is deterministic on
   its own; only its equality with the dense route, which two tests pin, depends on NumPy keeping that order.
 - A pool with a non-finite weight, or not float64, takes the dense route: `0 * nan` is `nan` there.
+- FERL-01: the deleted prediction had one side effect the finding missed. It listed the tree's nodes, and a fit that
+  stops without a further split keeps that list, in which the root's prediction is still the placeholder -1. The
+  Gini branch lists the nodes at the same point so that every model stays identical. The stale list is itself a
+  defect of the old code: with `prediction_mode='winner'` such a model predicts the label -1 for every sample that
+  only the root covers (866 of 1,395 held-out rows of heloc), and with `'hard_gate'` those rows get uniform
+  probabilities. The default `'soft'` mode does not read the root. Its repair is scheduled with the next FERL items.
+- FERL-03: the coverage guard inside `_split_cci` can never fire on the fixed path, because candidates under the
+  threshold are skipped before they are scored; the scoring on the support rows does not repeat it.

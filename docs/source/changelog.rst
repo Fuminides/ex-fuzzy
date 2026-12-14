@@ -41,6 +41,18 @@ Performance
   - Every tree is identical to the bit with both criteria, with fixed, learned and Cython paths, with
     multiway splits, and with binary, multiclass and string labels. With split sampling (more than 50,000
     rows), purity fits draw fewer samples, so their seeded trees change.
+- **FERL**, second round. Every tree and prediction is identical to the bit, with the three split settings,
+  both backends, sampled splits, multiway splits and all prediction modes:
+
+  - The growth loop no longer predicts the whole training set at every step; the result was never read.
+  - The fixed CCI scan keeps, per node, what a candidate has that does not depend on the tree's votes, takes
+    the known scores of a candidate without membership, and scores a candidate on the node's support only.
+  - The Gini scan of a node that has just been split reuses the scores of its first scan.
+  - Learned splits find their bootstrap cuts from counts, with one cumulative distribution per node. The
+    random stream is unchanged.
+  - Measured in CPU time at background priority, a fit takes 0.13 to 0.37 of its former time with the
+    default CCI criterion, 0.34 to 0.83 with Gini, and 0.43 to 0.60 with learned splits and the bootstrap
+    width. Timings on idle cores are pending.
 - **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
   ties, string labels and missing values.
 
