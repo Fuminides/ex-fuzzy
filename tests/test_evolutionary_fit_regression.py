@@ -930,3 +930,97 @@ class TestUniqueAntecedents:
         sets = _antecedent_sets(regressor.get_rulebase())
         assert len(sets) == len(set(sets))
         assert regressor.performance_ == pytest.approx(r2_score(y, regressor.predict(X)), abs=1e-12)
+
+
+def _slow_firing(problem, chromosome):
+    """Firing strengths and active mask of one chromosome, rule by rule, from the stated chromosome semantics."""
+    genes = np.rint(chromosome).astype(int)
+    n_rules, n_ants, n_features = problem.nRules, problem.nAnts, problem.X.shape[1]
+    features = np.clip(genes[: n_rules * n_ants], 0, n_features - 1).reshape(n_rules, n_ants)
+    terms = genes[n_rules * n_ants : 2 * n_rules * n_ants].reshape(n_rules, n_ants)
+    memberships = [np.asarray(v.compute_memberships(problem.X[:, j])) for j, v in enumerate(problem.lvs)]
+    firing = np.zeros((problem.X.shape[0], n_rules))
+    chosen_by_rule = []
+    for rule in range(n_rules):
+        chosen = {}
+        for slot in range(n_ants):  # an invalid slot writes nothing, the last valid slot of a feature wins
+            feature, term = features[rule, slot], terms[rule, slot]
+            if 0 <= term < problem.n_lv[feature]:
+                chosen[feature] = term
+        chosen_by_rule.append(tuple(sorted(chosen.items())))
+        if chosen:
+            column = np.ones(problem.X.shape[0])
+            for feature, term in sorted(chosen.items()):  # increasing feature order, as np.prod does
+                column = column * memberships[feature][term]
+            firing[:, rule] = column
+    active = np.array([bool(chosen) for chosen in chosen_by_rule])
+    if problem.unique_antecedents:
+        seen = set()
+        for rule, chosen in enumerate(chosen_by_rule):
+            active[rule] &= chosen not in seen
+            seen.add(chosen)
+        firing[:, ~active] = 0.0
+    return firing, active
+
+
+def _slow_crisp_prediction(problem, chromosome):
+    """The crisp prediction, with every sum and product spelled out: rule columns added left to right."""
+    genes = np.rint(chromosome).astype(int)
+    firing, active = _slow_firing(problem, genes)
+    consequents = problem._decode_consequents(genes)
+    if problem.rule_mode == "sufficient":
+        weights = np.zeros_like(firing)
+        for sample in range(firing.shape[0]):
+            winner = int(np.argmax(firing[sample]))  # the first strongest rule
+            if firing[sample, winner] > problem.tolerance:
+                weights[sample, winner] = firing[sample, winner]
+        firing = weights
+    total = firing[:, 0].copy()
+    for rule in range(1, firing.shape[1]):
+        total = total + firing[:, rule]
+    prediction = np.full(firing.shape[0], problem.y_mean)
+    covered = total > 1e-10
+    if covered.any():
+        weighted = np.ascontiguousarray(firing)[covered] @ consequents
+        low, high = consequents[active].min(), consequents[active].max()
+        prediction[covered] = np.clip(weighted / total[covered], low, high)
+    return prediction
+
+
+class TestSearchObjectiveAgainstSlowReference:
+    """The vectorized objective equals a spelled-out computation bit for bit (the layouts and orders count)."""
+
+    @staticmethod
+    def _problem(n, n_features, n_rules=30, n_ants=4, **kwargs):
+        rng = np.random.default_rng(100 + n + n_features)
+        X = rng.uniform(size=(n, n_features))
+        y = np.sin(3 * X[:, 0]) + X[:, -1] + 0.1 * rng.normal(size=n)
+        return evr.FitRuleBaseRegression(X, y, n_rules, min(n_ants, n_features), _partitions(X), **kwargs)
+
+    @pytest.mark.parametrize("n, n_features", [(1000, 8), (7, 3), (200, 40)])
+    @pytest.mark.parametrize("unique", [False, True])
+    def test_additive_crisp_prediction_is_the_slow_one(self, n, n_features, unique):
+        problem = self._problem(n, n_features, unique_antecedents=unique)
+        rng = np.random.default_rng(1)
+        for chromosome in rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(12, problem.n_var)):
+            fast = problem._fast_predict(chromosome)
+            assert fast.tobytes() == _slow_crisp_prediction(problem, chromosome).tobytes()
+
+    @pytest.mark.parametrize("tolerance", [0.0, 0.05, 0.3])
+    def test_sufficient_crisp_prediction_is_the_slow_one(self, tolerance):
+        problem = self._problem(300, 6, rule_mode="sufficient", tolerance=tolerance)
+        rng = np.random.default_rng(2)
+        for chromosome in rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(20, problem.n_var)):
+            fast = problem._fast_predict(chromosome)
+            assert fast.tobytes() == _slow_crisp_prediction(problem, chromosome).tobytes()
+
+    def test_gathered_firing_is_the_transposed_buffer_of_the_slow_product(self):
+        problem = self._problem(500, 5, n_rules=9, n_ants=3)
+        rng = np.random.default_rng(3)
+        for chromosome in rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(10, problem.n_var)):
+            conditions = problem._rule_conditions(chromosome)
+            firing = problem._condition_firing(conditions)
+            slow, _ = _slow_firing(problem, chromosome)
+            active = problem._condition_active_mask(conditions)
+            assert firing.flags.f_contiguous and not firing.flags.c_contiguous
+            assert firing[:, active].tobytes() == slow[:, active].tobytes()
