@@ -233,3 +233,119 @@ class TestOriginalPrediction:
         stub = _Predicts(labels)
         pt.permutation_labels_test(stub, None, labels, k=2, r=4, random_state=0)
         assert stub.calls == 5
+
+
+class TestColumnPermutations:
+    """EVAL-10: the column tests permute the memberships of the features the rules read, not copies of X."""
+
+    def test_permuted_memberships_are_the_memberships_of_the_permuted_data(self, hand):
+        master, X, y = hand
+        permuter = pt._ColumnPermuter.of(master, X)
+        assert permuter is not None
+        for seed in (0, 1):
+            truth = permuter.permuted_truth(y, np.random.default_rng(seed))
+            permuted = pt._permute_within_classes(X, y, np.random.default_rng(seed))
+            used = np.flatnonzero(master._shared_used_features())
+            assert len(used) >= 2
+            for column in used:
+                expected = master.antecedents[column].compute_memberships(permuted[:, column])
+                assert np.array_equal(truth[column], expected)
+            # What no rule reads is not computed at all.
+            for column in set(range(X.shape[1])) - set(used):
+                assert len(truth[column]) == 0
+
+    def test_the_generator_is_left_where_the_copy_leaves_it(self, hand):
+        master, X, y = hand
+        permuter = pt._ColumnPermuter.of(master, X)
+        a, b = np.random.default_rng(3), np.random.default_rng(3)
+        for _ in range(3):
+            permuter.permuted_truth(y, a)
+            pt._permute_within_classes(X, y, b)
+        assert a.bit_generator.state == b.bit_generator.state
+
+    def test_the_column_tests_equal_the_tests_on_permuted_copies(self, hand):
+        master, X, y = hand
+        og = np.mean(master.predict(X) != y)
+        rng = np.random.default_rng(7)
+        errors = [np.mean(master.predict(pt._permute_within_classes(X, y, rng)) != y) for _ in range(5)]
+        generator = np.random.default_rng(7)
+        assert pt.permute_columns_class_test(master, X, y, k=5, r=1, random_state=generator) == _slow_p_value(errors, og)
+        assert generator.bit_generator.state == rng.bit_generator.state
+
+        winners = master._winning_rules(X)[0]
+        generator = np.random.default_rng(9)
+        pt.rulewise_column_permutation_test(master, X, y, k=4, r=1, random_state=generator)
+        rng = np.random.default_rng(9)
+        for index, rule in enumerate(master.get_rules()):
+            labels = y == master.get_consequents()[index]
+            og = np.mean((winners == index) != labels)
+            errors = []
+            for _ in range(4):
+                permuted = pt._permute_within_classes(X, labels, rng)
+                errors.append(np.mean((master._winning_rules(permuted)[0] == index) != labels))
+            assert rule.p_value_feature_coalitions == _slow_p_value(errors, og)
+        assert generator.bit_generator.state == rng.bit_generator.state
+
+    def test_no_copy_of_x_and_one_fuzzification(self, hand, monkeypatch):
+        master, X, y = hand
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError('the data is not copied and permuted')
+
+        monkeypatch.setattr(pt, '_permute_within_classes', forbidden)
+        calls = []
+        original = fs.fuzzyVariable.compute_memberships
+        monkeypatch.setattr(fs.fuzzyVariable, 'compute_memberships',
+                            lambda self, *a, **k: calls.append(self.name) or original(self, *a, **k))
+        pt.permute_columns_class_test(master, X, y, k=1, r=2, random_state=0)
+        for_one_draw = len(calls)
+        calls.clear()
+        pt.permute_columns_class_test(master, X, y, k=6, r=2, random_state=0)
+        # The prediction on X and the permuted memberships: the used features once each, however many draws.
+        assert len(calls) == for_one_draw == 2 * int(np.sum(master._shared_used_features()))
+
+    def test_columns_no_rule_reads_still_draw(self):
+        # Skipping their draws would change every later permutation: the stream is the old one.
+        master, X, y = _hand_rule_base(fs.FUZZY_SETS.t1)
+        X = np.hstack([X, X[:, :2] * 3.0])  # two more columns than the rule base has variables: no rule reads them
+        assert len(master._shared_used_features()) == 4 and X.shape[1] == 6
+        a, b = np.random.default_rng(1), np.random.default_rng(1)
+        pt._ColumnPermuter.of(master, X).permuted_truth(y, a)
+        for group in np.unique(y):
+            for _ in range(X.shape[1]):
+                b.permutation(int(np.sum(y == group)))
+        assert a.bit_generator.state == b.bit_generator.state
+        og = np.mean(master.predict(X) != y)
+        rng = np.random.default_rng(6)
+        errors = [np.mean(master.predict(pt._permute_within_classes(X, y, rng)) != y) for _ in range(4)]
+        assert pt.permute_columns_class_test(master, X, y, k=4, r=1, random_state=6) == _slow_p_value(errors, og)
+
+    def test_a_rule_base_that_predicts_differently_keeps_the_copy_path(self, hand):
+        master, X, y = hand
+
+        class Shifted(rl.MasterRuleBase):
+            def predict(self, X):
+                return (super().predict(X) + 1) % 3
+
+        shifted = copy.copy(master)
+        shifted.__class__ = Shifted
+        assert pt._ColumnPermuter.of(shifted, X) is None
+        assert not pt._is_plain_rule_base(shifted)
+
+    def test_rule_bases_that_would_fire_in_blocks_keep_the_copy_path(self, hand, monkeypatch):
+        master, X, y = hand
+        monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 1)
+        assert pt._ColumnPermuter.of(master, X) is None
+        slow_rng = np.random.default_rng(2)
+        errors = [np.mean(master.predict(pt._permute_within_classes(X, y, slow_rng)) != y) for _ in range(3)]
+        og = np.mean(master.predict(X) != y)
+        assert pt.permute_columns_class_test(master, X, y, k=3, r=1, random_state=2) == _slow_p_value(errors, og)
+
+    def test_float32_data_and_a_data_frame(self, hand):
+        import pandas as pd
+        master, X, y = hand
+        for data in (X.astype(np.float32), pd.DataFrame(X)):
+            og = np.mean(master.predict(data) != y)
+            rng = np.random.default_rng(5)
+            errors = [np.mean(master.predict(pt._permute_within_classes(data, y, rng)) != y) for _ in range(3)]
+            assert pt.permute_columns_class_test(master, data, y, k=3, r=1, random_state=5) == _slow_p_value(errors, og)
