@@ -73,10 +73,17 @@ Performance
     is faster there.
   - A mask is scored once per search, and samples that fire the pool identically are scored as one.
   - The pre-screen copies a class's positive columns once, not once per pick.
+  - With per-class features, a two-class task has its features scored once: for a continuous column the
+    second class's mutual information is the first's, so it is reused, and only discrete columns are computed
+    again.
+  - Mining runs once per distinct set of class features, and where a set belongs to one class it stores that
+    class's rules only.
   - Measured at background priority, the search takes 0.04 to 0.16 of its former time on four tasks of 500
     to 8,000 rows, and a default fit 0.13 to 0.36 of its former time on six tasks of 400 to 8,000 rows
     (0.68 to 0.73 on a wide task where mutual information dominates). Under 250 rows a fit takes about
-    what it took.
+    what it took. With the feature scores and the shared mining, a default fit then takes 0.57 of that time
+    on three two-class tasks (CPU time) and 0.50 with sixteen features per class; a three-class task shows
+    nothing measurable. Mining for one class takes 0.49 to 0.94 of the mining time.
     Timings on idle cores are pending.
 
 Fixed
