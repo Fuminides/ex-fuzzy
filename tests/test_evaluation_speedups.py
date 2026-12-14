@@ -402,7 +402,9 @@ class TestRandomRules:
             assert single_state[2:] == batch_state[2:]
             assert batch.dtype == np.asarray(singles).dtype
 
-    @pytest.mark.parametrize('bounds', [[3, 3, 2, 3], [4, 2, 5, 3], 3, (2, 2, 2, 2), np.array([5, 2, 2, 2])])
+    # Equal counts only: with unequal ones each variable now draws below its own count (the old draws read the first
+    # count for every variable), and tests/test_statistical_tests.py covers them.
+    @pytest.mark.parametrize('bounds', [[3, 3, 3, 3], 3, (2, 2, 2, 2), np.array([5, 5, 5, 5])])
     @pytest.mark.parametrize('classes', [np.array([0, 1]), np.arange(5), np.array(['a', 'bb', 'c'])])
     def test_random_rules_equal_the_draws_one_antecedent_at_a_time(self, bounds, classes):
         np.random.seed(3)
@@ -418,12 +420,12 @@ class TestRandomRules:
             assert type(consequent) is type(slow_consequent)
         assert np.array_equal(got_state[1], expected_state[1]) and got_state[2:] == expected_state[2:]
 
-    def test_only_the_first_count_bounds_the_codes(self):
-        # As the call has always done: the other variables' counts are not read.
+    def test_each_variable_draws_below_its_own_count(self):
+        # The old draws read the first count for every variable.
         np.random.seed(0)
-        codes = {code for antecedents, _ in bt.generate_random_rules(3, 200, [2, 9, 9], np.array([0, 1]))
-                 for code in antecedents}
-        assert codes == {-1, 0, 1}
+        rules = bt.generate_random_rules(3, 400, [2, 9, 9], np.array([0, 1]))
+        assert {antecedents[0] for antecedents, _ in rules} == {-1, 0, 1}
+        assert {antecedents[j] for antecedents, _ in rules for j in (1, 2)} == set(range(-1, 9))
 
     def test_unusual_bounds_keep_the_old_calls(self):
         assert bt._term_bound([]) is None and bt._term_bound([3.0, 3.0]) is None and bt._term_bound(True) is None
