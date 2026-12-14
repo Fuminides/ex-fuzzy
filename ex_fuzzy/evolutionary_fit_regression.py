@@ -13,6 +13,8 @@ rules are retained because repeated rules change their relative weight in a
 weighted-average rule base.
 """
 
+from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Optional
 
 import numpy as np
@@ -499,6 +501,34 @@ def _mamdani_defuzzify(
     return prediction
 
 
+class _GenotypeMemo:
+    """
+    Bounded memory of the objective of chromosomes already scored in one fit.
+
+    The key is the bytes of the rounded genes, which is all the objective reads of a chromosome, and the value
+    is its objective value; the least recently used entries leave first.  It lives only inside
+    :meth:`FitRuleBaseRegression._memo_scope`.
+    """
+
+    __slots__ = ("capacity", "entries")
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.entries = OrderedDict()
+
+    def get(self, key: bytes) -> Optional[float]:
+        value = self.entries.get(key)
+        if value is not None:
+            self.entries.move_to_end(key)
+        return value
+
+    def put(self, key: bytes, value: float) -> None:
+        self.entries[key] = value
+        self.entries.move_to_end(key)
+        while len(self.entries) > self.capacity:
+            self.entries.popitem(last=False)
+
+
 class _DecodedPopulation:
     """A population decoded for the objective (see :meth:`FitRuleBaseRegression._decode`)."""
 
@@ -550,6 +580,8 @@ class FitRuleBaseRegression(Problem):
     #: each rule's conditions now, whatever this limit says (the dense gather of every input measured slower at
     #: every size once the population is decoded at once), and both gave the same values.
     condition_gather_elements = 2 ** 15
+    #: Fit-local memory of scored chromosomes (``_GenotypeMemo``); None outside :meth:`_memo_scope`.
+    _memo = None
 
     def __init__(
         self,
@@ -933,14 +965,50 @@ class FitRuleBaseRegression(Problem):
         residual_ss = float(np.sum((self.y - prediction) ** 2))
         return 1.0 - residual_ss / self._target_ss
 
+    @contextmanager
+    def _memo_scope(self, population_size: int):
+        """
+        Remember the objective of every chromosome scored inside the block, and forget it all on leaving it.
+
+        The objective is a deterministic function of the rounded genes, so a repeat is answered from memory
+        instead of scored again; nothing random is involved, and the memory holds at most four populations
+        (at least 256 chromosomes).  The PyTorch objective does not use it.
+        """
+        self._memo = _GenotypeMemo(max(256, 4 * int(population_size)))
+        try:
+            yield self
+        finally:
+            self._memo = None
+
     def _evaluate(self, X: np.ndarray, out: dict, *args, **kwargs) -> None:
         """Score a Pymoo population using the vectorized rule-inference path."""
         rounded = self._rounded_population(X)
-        decoded = self._decode(rounded) if len(rounded) else None
-        fitness = np.array(
-            [self._fitness(self._predict_decoded(decoded, ix)) for ix in range(len(rounded))],
-            dtype=float,
-        )
+        fitness = np.empty(len(rounded), dtype=float)
+        memo = self._memo
+        if memo is None:
+            to_score = range(len(rounded))
+            repeats = ()
+        else:
+            # Each distinct chromosome is scored once: not at all when remembered, else at its first occurrence.
+            keys = [row.tobytes() for row in rounded]
+            to_score, repeats, first = [], [], {}
+            for ix, key in enumerate(keys):
+                remembered = memo.get(key)
+                if remembered is not None:
+                    fitness[ix] = remembered
+                elif key in first:
+                    repeats.append((ix, first[key]))
+                else:
+                    first[key] = ix
+                    to_score.append(ix)
+        if len(to_score):
+            decoded = self._decode(rounded if memo is None else rounded[to_score])
+            for position, ix in enumerate(to_score):
+                fitness[ix] = self._fitness(self._predict_decoded(decoded, position))
+                if memo is not None:
+                    memo.put(keys[ix], float(fitness[ix]))
+        for ix, source in repeats:
+            fitness[ix] = fitness[source]
         out["F"] = -fitness[:, None]
 
     def _torch_chunk_sizes(self, population_size: int, device) -> tuple[int, int]:
@@ -1526,18 +1594,19 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
         )
 
         backend = ev_backends.get_backend(self.backend)
-        result = backend.optimize(
-            problem=problem,
-            n_gen=int(n_gen),
-            pop_size=int(pop_size),
-            random_state=random_state,
-            verbose=self.verbose,
-            var_prob=0.9,
-            sbx_eta=3.0,
-            mutation_eta=7.0,
-            tournament_size=3,
-            patience=None,
-        )
+        with problem._memo_scope(int(pop_size)):
+            result = backend.optimize(
+                problem=problem,
+                n_gen=int(n_gen),
+                pop_size=int(pop_size),
+                random_state=random_state,
+                verbose=self.verbose,
+                var_prob=0.9,
+                sbx_eta=3.0,
+                mutation_eta=7.0,
+                tournament_size=3,
+                patience=None,
+            )
         if result.get("X") is None or result.get("F") is None:
             raise RuntimeError("The evolutionary optimizer did not return a valid solution.")
 
