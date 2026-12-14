@@ -556,3 +556,39 @@ def test_bootstrap_histogram_gives_the_thresholds_of_resampling_one_replicate_at
 
         assert got == expected                                       # same floats, same replicate order
         assert batched.bit_generator.state == by_hand.bit_generator.state
+
+
+@pytest.mark.parametrize("criterion", ["gini", "cci"])
+@pytest.mark.parametrize("n_classes", [2, 3, 8])
+@pytest.mark.parametrize("budget", [1 << 20, 200, 1])
+def test_batched_feature_search_equals_the_loop_over_features(criterion, n_classes, budget):
+    from ex_fuzzy import ferl_deep
+
+    for n, d, seed in [(5, 3, 0), (40, 6, 1), (150, 9, 2), (400, 4, 3)]:
+        rng = np.random.default_rng(seed)
+        X = np.round(rng.normal(size=(n, d)) * 2.0)               # ties
+        X[:, 1] = X[:, 0]                                         # equal gains: the first feature must win
+        X[:, 2] = 7.0                                             # no candidate cut
+        if d > 5:
+            X[:, 5] = rng.normal(size=n)
+            X[:, 8 % d] = X[:, 0]
+        codes = rng.integers(0, n_classes, size=n)
+        y_oh = np.eye(n_classes)[codes]
+        w = np.where(rng.random(n) < 0.7, rng.random(n), 0.0)     # a fuzzy node: some rows outside the region
+        w[:4] = 1.0
+        region = w > 1e-6
+        rows = np.flatnonzero(region)
+        wr, yr = w[rows], y_oh[rows]
+        Wr = wr.sum()
+        parent = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
+
+        bf, bg, bthr = -1, 0.0, None                              # the loop it replaces
+        for f in range(d):
+            gain, thr = ferl_deep._best_cut(X[rows, f], yr, wr, parent, Wr, criterion)
+            if thr is not None and gain > bg:
+                bf, bg, bthr = f, gain, thr
+
+        XT = np.ascontiguousarray(X.T)
+        orders = ferl_deep._feature_orders(XT)
+        orders = orders[region[orders]].reshape(d, len(rows))
+        assert ferl_deep._search(XT, y_oh, w, orders, parent, Wr, criterion, budget=budget) == (bf, bg, bthr)

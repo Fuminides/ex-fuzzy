@@ -87,6 +87,43 @@ def _cut_sorted(xs, ys, ws, parent, W, criterion="gini"):
     return float(gain[k]), 0.5 * (xs[i] + xs[i + 1])
 
 
+def _search(XT, y_oh, w, orders, parent, W, criterion, budget=1 << 20):
+    """
+    ``(feature, gain, threshold)`` of the best cut over all features of a node, ``(-1, 0.0, None)`` if none gains.
+
+    ``orders`` holds, per feature (row of ``XT``), the node's rows in stable ascending order. Equal to a loop of
+    :func:`_cut_sorted` over the features that keeps a feature only when its gain is strictly greater: the
+    cumulative sums run along the rows of each feature in the same order, the gains are the same elementwise
+    expressions, and the first maximum of the feature-major, ascending-position candidate list is the first feature
+    with the largest gain at its first candidate. Features go in chunks of at most ``budget`` class-weight entries.
+    """
+    n_features, n_eff = orders.shape
+    n_classes = y_oh.shape[1]
+    step = max(1, budget // (n_eff * n_classes))
+    best, best_gain, best_threshold = -1, 0.0, None
+    for first in range(0, n_features, step):
+        G = orders[first:first + step]                            # (F, n_eff): row numbers per feature
+        xs = np.take_along_axis(XT[first:first + step], G, axis=1)
+        ws = w[G]
+        cum = np.cumsum(y_oh[G] * ws[:, :, None], axis=1)         # (F, n_eff, C), sequential along the rows
+        Wl_arr = np.cumsum(ws, axis=1)
+        feature, pos = np.nonzero(xs[:, :-1] != xs[:, 1:])        # candidate cuts, feature-major, ascending
+        Wl = Wl_arr[feature, pos]
+        Wr = W - Wl
+        ok = (Wl > EPS) & (Wr > EPS)
+        if not ok.any():
+            continue
+        feature, pos, Wl, Wr = feature[ok], pos[ok], Wl[ok], Wr[ok]
+        l = cum[feature, pos]
+        tot = cum[feature, -1]
+        gain = _gains(l, tot - l, Wl, Wr, tot, parent, W, criterion)
+        k = int(np.argmax(gain))
+        if gain[k] > 0.0 and gain[k] > best_gain:
+            f, i = int(feature[k]), int(pos[k])
+            best, best_gain, best_threshold = first + f, float(gain[k]), 0.5 * (xs[f, i] + xs[f, i + 1])
+    return best, best_gain, best_threshold
+
+
 def _feature_orders(XT):
     """
     Row numbers of every feature (row of ``XT``) in stable ascending order.
@@ -321,12 +358,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         pr = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
         # The region's rows per feature, still in stable ascending order (a child's region lies inside its parent's).
         orders = orders[region[orders]].reshape(len(orders), n_eff)
-        bf, bg, bthr = -1, 0.0, None                           # best feature by criterion gain
-        for f in range(len(orders)):
-            g = orders[f]
-            gain, thr = _cut_sorted(self._XT[f][g], self._y_oh[g], w[g], pr, Wr, self.criterion)
-            if thr is not None and gain > bg:
-                bf, bg, bthr = f, gain, thr
+        bf, _gain, bthr = _search(self._XT, self._y_oh, w, orders, pr, Wr, self.criterion)   # best feature by gain
         if bf < 0:
             return self._leaf(w, W, cls)
         g = orders[bf]
