@@ -643,7 +643,7 @@ def test_coverage_bound_is_computed_only_for_a_positive_threshold(monkeypatch):
 
 
 def test_growing_a_tree_never_predicts_the_training_set(monkeypatch):
-    """The split search reads no whole-tree prediction of X; the Gini path only extracts the node list."""
+    """The split search reads no whole-tree prediction of X."""
     X, y = _gini_data(n=300, seed=4)
     calls = []
     for name in ("_predict_all_nodes", "predict_with_path"):
@@ -657,13 +657,77 @@ def test_growing_a_tree_never_predicts_the_training_set(monkeypatch):
     gini = FERL(n_partitions=3, max_rules=30, min_improvement=0.02, target_metric="purity", random_state=0)
     gini.fit(X, y, patience=2)
     assert calls == []
-    # A fit that stops by patience keeps the node list of its last iteration, whose root still carries the
-    # placeholder prediction: the gated and winner prediction modes read the root from it.
+    # A fit that stops by patience leaves no node list behind: the one made during its last scan holds the root's
+    # placeholder prediction, which the gated and winner prediction modes would read.
     assert gini.tree_rules < 30
-    assert [node["prediction"] for node in gini._cached_all_nodes if node["path_length"] == 0] == [-1]
+    assert not hasattr(gini, "_cached_all_nodes")
+    gini.predict(X)
+    assert [node["prediction"] for node in gini._cached_all_nodes if node["path_length"] == 0] == [gini._root["prediction"]]
     FERL(n_partitions=3, max_rules=4, target_metric="purity", random_state=0).fit(X, y)
     FERL(n_partitions=3, max_rules=4, random_state=0).fit(X, y)
     assert "_predict_all_nodes" not in calls
+
+
+@pytest.mark.parametrize("metric", ["purity", "cci"])
+@pytest.mark.parametrize("mode", ["soft", "soft_gate", "hard_gate", "winner"])
+def test_a_fitted_tree_predicts_what_a_rebuilt_node_list_predicts(metric, mode):
+    """The node list a fit used for its last scan holds the root's placeholder prediction (-1): neither a fit that
+    stops early nor one that reaches ``max_rules`` may leave it behind, in any prediction mode."""
+    X, y = _gini_data(n=300, seed=4)
+    for stops_early, kwargs, patience in ((True, dict(max_rules=30, min_improvement=0.02), 2),
+                                          (False, dict(max_rules=6, min_improvement=-1.0), 6)):
+        model = FERL(n_partitions=3, target_metric=metric, prediction_mode=mode, random_state=0, **kwargs)
+        model.fit(X, y, patience=patience)
+        assert (model.tree_rules < kwargs["max_rules"]) == stops_early
+        assert not hasattr(model, "_cached_all_nodes")
+        without_list = pickle.dumps(model)
+        predicted, proba = model.predict(X), model.predict_proba(X)
+        assert np.isin(predicted, model.classes_).all()
+        assert [node["prediction"] for node in model._cached_all_nodes if node["path_length"] == 0] == \
+            [model._root["prediction"]]
+        model._invalidate_leaf_cache()
+        np.testing.assert_array_equal(model.predict(X), predicted)
+        np.testing.assert_array_equal(model.predict_proba(X), proba)
+        # and a pickle round trip, from the model with or without its node list
+        model.predict(X)
+        for blob in (without_list, pickle.dumps(model)):
+            back = pickle.loads(blob)
+            np.testing.assert_array_equal(back.predict(X), predicted)
+            np.testing.assert_array_equal(back.predict_proba(X), proba)
+
+
+def test_pruning_and_restoring_keep_the_node_list_in_step_with_the_tree():
+    X, y = _gini_data(n=300, seed=4)
+    model = FERL(n_partitions=3, max_rules=8, min_improvement=-1.0, target_metric="purity",
+                 prediction_mode="hard_gate", random_state=0).fit(X, y, patience=8)
+    model.predict(X)                                              # the list of the full tree exists
+    backup = model._deep_copy_tree()
+    model.cost_complexity_pruning(X, y, alpha=np.inf)
+    assert len(model.node_dict_access) < len(backup["node_dict"])
+    for _ in ("pruned", "restored"):
+        proba = model.predict_proba(X)
+        assert {node["name"] for node in model._cached_all_nodes} == set(model.node_dict_access)
+        model._invalidate_leaf_cache()
+        np.testing.assert_array_equal(model.predict_proba(X), proba)
+        model._restore_tree(backup)
+
+
+@pytest.mark.parametrize("mode", ["hard_gate", "winner"])
+def test_a_pickle_with_a_stale_node_list_predicts_from_the_tree(mode):
+    """Models pickled before the list was kept in step with the tree carry one whose root predicts -1."""
+    X, y = _gini_data(n=300, seed=4)
+    kwargs = dict(n_partitions=3, max_rules=30, min_improvement=0.02, target_metric="purity", prediction_mode=mode,
+                  random_state=0)
+    model = FERL(**kwargs).fit(X, y, patience=2)
+    expected = model.predict(X)
+    model.predict(X)
+    for node in model._cached_all_nodes:
+        if node["path_length"] == 0:
+            node["prediction"] = -1
+    back = pickle.loads(pickle.dumps(model))
+    assert not hasattr(back, "_cached_all_nodes")
+    np.testing.assert_array_equal(back.predict(X), expected)
+    assert np.isin(back.predict(X), back.classes_).all()
 
 
 def _ramp_partitions(n_features, dead_first=False):
