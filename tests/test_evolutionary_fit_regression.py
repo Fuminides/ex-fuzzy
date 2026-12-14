@@ -1024,3 +1024,72 @@ class TestSearchObjectiveAgainstSlowReference:
             active = problem._condition_active_mask(conditions)
             assert firing.flags.f_contiguous and not firing.flags.c_contiguous
             assert firing[:, active].tobytes() == slow[:, active].tobytes()
+
+
+class TestPopulationDecode:
+    """Decoding and scoring a whole population gives what decoding and scoring each candidate alone gives."""
+
+    @staticmethod
+    def _problem(**kwargs):
+        rng = np.random.default_rng(31)
+        X = rng.uniform(size=(150, 6))
+        y = np.cos(2 * X[:, 0]) + X[:, 3]
+        return evr.FitRuleBaseRegression(X, y, 12, 3, _partitions(X), **kwargs)
+
+    @staticmethod
+    def _mixed_population(problem, count=24, seed=0):
+        """Random chromosomes, some with few conditions per rule, some without any, some with repeated features."""
+        rng = np.random.default_rng(seed)
+        population = rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(count, problem.n_var))
+        slots = problem.nRules * problem.nAnts
+        population[0, slots : 2 * slots] = -1                                  # no active rule
+        population[1, slots + 1 : 2 * slots : problem.nAnts] = -1              # one valid slot per rule at most
+        population[1, slots + 2 : 2 * slots : problem.nAnts] = -1
+        population[2, : slots] = 0                                             # one feature chosen in every slot
+        population[3] = population[4]                                          # a repeated candidate
+        return population
+
+    @pytest.mark.parametrize("unique", [False, True])
+    def test_population_decode_equals_the_decode_of_each_candidate(self, unique):
+        problem = self._problem(unique_antecedents=unique)
+        population = self._mixed_population(problem)
+        decoded = problem._decode(problem._rounded_population(population))
+        for ix, chromosome in enumerate(population):
+            conditions = problem._rule_conditions(chromosome)
+            width = conditions.features.shape[1]
+            present = conditions.features >= 0
+            alone = (np.where(present, conditions.features, 0) * problem._table_stride
+                     + np.where(present, conditions.codes, problem._dont_care))
+            assert decoded.widths[ix] == width
+            np.testing.assert_array_equal(decoded.table_rows[ix, :width].T, alone)
+            np.testing.assert_array_equal(decoded.active[ix], problem._condition_active_mask(conditions))
+
+    @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
+    @pytest.mark.parametrize("rule_mode", ["additive", "sufficient"])
+    def test_scoring_a_population_equals_scoring_each_candidate_alone(self, consequent_type, rule_mode):
+        problem = self._problem(consequent_type=consequent_type, rule_mode=rule_mode, tolerance=0.1)
+        population = self._mixed_population(problem, seed=5)
+        whole = {}
+        problem._evaluate(population, whole)
+        for ix, chromosome in enumerate(population):
+            alone = {}
+            problem._evaluate(chromosome[None, :], alone)
+            assert alone["F"].tobytes() == whole["F"][ix : ix + 1].tobytes()
+            assert problem._fitness(problem._fast_predict(chromosome)) == -whole["F"][ix, 0]
+        shuffled = {}
+        order = np.random.default_rng(6).permutation(len(population))
+        problem._evaluate(population[order], shuffled)
+        assert shuffled["F"].tobytes() == whole["F"][order].tobytes()
+
+    def test_population_shapes_and_errors_are_those_of_the_loop_over_candidates(self):
+        problem = self._problem()
+        out = {}
+        problem._evaluate(np.zeros((0, problem.n_var)), out)
+        assert out["F"].shape == (0, 1)
+        problem._evaluate(np.zeros(problem.n_var), out)
+        assert out["F"].shape == (1, 1)
+        for wrong in (np.zeros(problem.n_var + 1), np.zeros((3, problem.n_var - 1)), np.zeros((2, 2, problem.n_var))):
+            with pytest.raises(ValueError, match="chromosome must have shape"):
+                problem._evaluate(wrong, {})
+        with pytest.raises(ValueError, match="chromosome must have shape"):
+            problem._fast_predict(np.zeros((2, problem.n_var)))

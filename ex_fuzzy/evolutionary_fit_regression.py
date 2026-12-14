@@ -491,6 +491,12 @@ def _mamdani_defuzzify(
     return prediction
 
 
+class _DecodedPopulation:
+    """A population decoded for the objective (see :meth:`FitRuleBaseRegression._decode`)."""
+
+    __slots__ = ("rounded", "table_rows", "widths", "active", "consequents", "consequent_ix")
+
+
 class FitRuleBaseRegression(Problem):
     """
     Optimizer-independent problem for fast optimization of a fixed Type-1 partition.
@@ -524,18 +530,17 @@ class FitRuleBaseRegression(Problem):
     ``rule_format`` is ``'dense'``, ``'sparse'`` or ``'auto'`` (``rules.resolve_rule_format`` for ``nRules``
     rules over the inputs), kept resolved in ``rule_format``.  It sets the rules of the fitted rule base
     (``rules.RuleSimple`` or ``rules.SparseRule``) and how the PyTorch population objective holds them.  The
-    NumPy objective decodes each rule into its conditions, at most ``nAnts``, in either format (as ``(rules,
-    features)`` term matrices on narrow data), and gives the same values either way.  The PyTorch objective
+    NumPy objective decodes each rule into its conditions, at most ``nAnts``, in either format, and gives
+    the same values either way.  The PyTorch objective
     holds ``(population, rules, features)`` term matrices in the dense format and only the conditions in the
     sparse one; the two agree up to float32 rounding.
     """
 
     #: 'dense' or 'sparse' (set by the constructor from its ``rule_format``).
     rule_format = "dense"
-    #: The NumPy objective gathers the memberships of each rule's conditions (at most ``nAnts``) when the rules
-    #: are sparse or the inputs beyond ``nAnts`` would add more than this many gathered memberships
-    #: (samples x rules x (inputs - nAnts)), and of every input otherwise: decoding the conditions costs more
-    #: than it saves on small problems.  Both give the same values.
+    #: Kept for the tests that compare the two gathers: the NumPy objective always gathers the memberships of
+    #: each rule's conditions now, whatever this limit says (the dense gather of every input measured slower at
+    #: every size once the population is decoded at once), and both gave the same values.
     condition_gather_elements = 2 ** 15
 
     def __init__(
@@ -650,9 +655,6 @@ class FitRuleBaseRegression(Problem):
             table[feature * stride + self._dont_care] = 1.0
         self._membership_table = table
         self._table_stride = stride
-        self._feature_gather_index = np.broadcast_to(
-            np.arange(n_features)[None, :], (self.nRules, n_features)
-        )
         self._target_ss = float(np.sum((self.y - self.y_mean) ** 2))
         # Output sets are scaled into the target range, so the range is exactly
         # the universe the centroid needs to integrate over.
@@ -699,6 +701,21 @@ class FitRuleBaseRegression(Problem):
             active_rules &= ~_repeated_rows(rule_terms)
         return active_rules
 
+    def _slot_genes(self, chromosomes: np.ndarray) -> tuple:
+        """
+        The antecedent genes of rounded chromosomes ``(..., n_var)`` as ``(features, terms, valid)``.
+
+        Each is ``(..., nRules, nAnts)``: the feature of a slot (clipped into range), its term gene, and whether
+        that term exists for that feature.
+        """
+        n_rules, n_ants, n_features = self.nRules, self.nAnts, self.X.shape[1]
+        slot_count = n_rules * n_ants
+        shape = chromosomes.shape[:-1] + (n_rules, n_ants)
+        chosen_features = np.clip(chromosomes[..., :slot_count].reshape(shape), 0, n_features - 1)
+        chosen_terms = chromosomes[..., slot_count : 2 * slot_count].reshape(shape)
+        valid = (chosen_terms >= 0) & (chosen_terms < self.n_lv[chosen_features])
+        return chosen_features, chosen_terms, valid
+
     def _rule_conditions(self, chromosome: np.ndarray) -> rules._ConditionRows:
         """
         Decode antecedent genes into each rule's conditions, sorted by feature (``rules._ConditionRows``).
@@ -710,14 +727,8 @@ class FitRuleBaseRegression(Problem):
         if chromosome.ndim != 1 or chromosome.shape[0] != self.n_var:
             raise ValueError(f"chromosome must have shape ({self.n_var},).")
 
-        n_rules, n_ants, n_features = self.nRules, self.nAnts, self.X.shape[1]
-        slot_count = n_rules * n_ants
-        chosen_features = np.clip(
-            chromosome[:slot_count].reshape(n_rules, n_ants), 0, n_features - 1
-        )
-        chosen_terms = chromosome[slot_count : 2 * slot_count].reshape(n_rules, n_ants)
-        valid = (chosen_terms >= 0) & (chosen_terms < self.n_lv[chosen_features])
-        features, codes = _slot_conditions(chosen_features, chosen_terms, valid, n_features)
+        n_features = self.X.shape[1]
+        features, codes = _slot_conditions(*self._slot_genes(chromosome), n_features)
         return rules._ConditionRows(features, codes, n_features)
 
     def _condition_active_mask(self, conditions: rules._ConditionRows) -> np.ndarray:
@@ -738,40 +749,40 @@ class FitRuleBaseRegression(Problem):
         present = conditions.features >= 0
         features = np.where(present, conditions.features, 0)
         codes = np.where(present, conditions.codes, self._dont_care)
-        return self._gather_firing(features * self._table_stride + codes)
+        return self._gather_firing((features * self._table_stride + codes).T)
 
-    def _gather_firing(self, rows: np.ndarray) -> np.ndarray:
+    def _gather_firing(self, slot_rows: np.ndarray) -> np.ndarray:
         """
-        Product of the table rows ``rows[:, slot]`` over the slots, as the transpose of a ``(rules, samples)`` buffer.
+        Product of the table rows ``slot_rows[slot]`` over the slots, as the transpose of a ``(rules, samples)`` buffer.
 
         Same multiplications in the same slot order as multiplying the memberships of the samples one column at a
         time, and the result is a transposed view of a C-ordered buffer (samples x rules, F-ordered): the row
         sums and products downstream add and multiply the rule columns in the order they always did.
         """
         table = self._membership_table
-        firing = np.take(table, rows[:, 0], axis=0)
-        for slot in range(1, rows.shape[1]):
-            firing *= np.take(table, rows[:, slot], axis=0)
+        firing = np.take(table, slot_rows[0], axis=0)
+        for slot in range(1, slot_rows.shape[0]):
+            firing *= np.take(table, slot_rows[slot], axis=0)
         return firing.T
 
     def _gathers_conditions(self) -> bool:
-        """Whether the NumPy objective gathers memberships per condition (see ``condition_gather_elements``)."""
+        """What ``condition_gather_elements`` would have chosen: gathering per condition rather than per input."""
         n_samples, n_features = self.X.shape
         return (self.rule_format == "sparse"
                 or n_samples * self.nRules * (n_features - self.nAnts) > self.condition_gather_elements)
 
     def _decode_consequents(self, chromosome: np.ndarray) -> np.ndarray:
-        """Decode consequent genes into the target range."""
+        """Decode consequent genes (of one chromosome, or ``(..., n_var)`` of several) into the target range."""
         start = 2 * self.nRules * self.nAnts
-        encoded = np.clip(np.rint(chromosome[start : start + self.nRules]), 0, 100)
+        encoded = np.clip(np.rint(chromosome[..., start : start + self.nRules]), 0, 100)
         if self.y_range == 0:
-            return np.full(self.nRules, self.y_min, dtype=float)
+            return np.full(encoded.shape, self.y_min, dtype=float)
         return self.y_min + (encoded / 100.0) * self.y_range
 
     def _decode_consequent_indices(self, chromosome: np.ndarray) -> np.ndarray:
         """Decode which output set each rule points at."""
         start = 2 * self.nRules * self.nAnts
-        encoded = np.rint(chromosome[start : start + self.nRules]).astype(int)
+        encoded = np.rint(chromosome[..., start : start + self.nRules]).astype(int)
         return np.clip(encoded, 0, self.n_output_lvs - 1)
 
     def _decode_output_sets(self, chromosome: np.ndarray) -> np.ndarray:
@@ -792,18 +803,56 @@ class FitRuleBaseRegression(Problem):
             ]
         )
 
-    def _fast_predict(self, chromosome: np.ndarray) -> np.ndarray:
-        """Predict all training samples without constructing rule objects."""
-        chromosome = np.rint(np.asarray(chromosome)).astype(int)
-        if self._gathers_conditions():
-            conditions = self._rule_conditions(chromosome)
-            active_rules = self._condition_active_mask(conditions)
-            firing = self._condition_firing(conditions)
+    def _rounded_population(self, population) -> np.ndarray:
+        """The genes of a population rounded to integers, ``(candidates, n_var)``."""
+        population = np.asarray(population)
+        if population.ndim == 1:
+            population = population.reshape(1, -1)
+        elif population.ndim == 0:
+            iter(population)  # raises, as the loop over the candidates did
+        rounded = np.rint(population).astype(int)
+        if rounded.shape[0] == 0:
+            return rounded.reshape(0, self.n_var)
+        if rounded.ndim != 2 or rounded.shape[1] != self.n_var:
+            raise ValueError(f"chromosome must have shape ({self.n_var},).")
+        return rounded
+
+    def _decode(self, rounded: np.ndarray) -> "_DecodedPopulation":
+        """
+        Decode a rounded population ``(candidates, n_var)`` at once.
+
+        The conditions of every rule of every candidate come from one :func:`_slot_conditions` call; each
+        candidate then uses the first ``widths[i]`` slots, the width it would have had alone (the others hold
+        nothing and would multiply by exact ones).
+        """
+        n_features = self.X.shape[1]
+        features, codes = _slot_conditions(*self._slot_genes(rounded), n_features)
+        present = features >= 0
+        # Table row of each slot, slots first: a candidate's block (width, rules) is contiguous.
+        table_rows = (np.where(present, features, 0) * self._table_stride
+                      + np.where(present, codes, self._dont_care)).transpose(0, 2, 1)
+        decoded = _DecodedPopulation()
+        decoded.rounded = rounded
+        decoded.table_rows = np.ascontiguousarray(table_rows)
+        decoded.widths = np.maximum(present.sum(axis=2).max(axis=1), 1)
+        active = np.ascontiguousarray(present[:, :, 0])
+        if self.unique_antecedents:
+            for ix in range(len(rounded)):
+                width = decoded.widths[ix]
+                active[ix] &= ~_repeated_rows(
+                    np.concatenate((features[ix, :, :width], codes[ix, :, :width]), axis=1)
+                )
+        decoded.active = active
+        if self.consequent_type == "fuzzy":
+            decoded.consequent_ix = self._decode_consequent_indices(rounded)
         else:
-            rule_terms = self._rule_term_matrix(chromosome)
-            active_rules = self._active_rule_mask(rule_terms)
-            gathered = self._membership_array[:, self._feature_gather_index, rule_terms]
-            firing = np.prod(gathered, axis=2)
+            decoded.consequents = self._decode_consequents(rounded)
+        return decoded
+
+    def _predict_decoded(self, decoded: "_DecodedPopulation", ix: int) -> np.ndarray:
+        """Predict all training samples with candidate ``ix`` of a decoded population."""
+        active_rules = decoded.active[ix]
+        firing = self._gather_firing(decoded.table_rows[ix, : decoded.widths[ix]])
         firing[:, ~active_rules] = 0.0
         firing = _apply_rule_mode(firing, self.rule_mode, self.tolerance)
 
@@ -812,13 +861,13 @@ class FitRuleBaseRegression(Problem):
             # already ignores them exactly as dropping them would.
             return _mamdani_defuzzify(
                 firing,
-                self._decode_consequent_indices(chromosome),
-                self._decode_output_curves(chromosome),
+                decoded.consequent_ix[ix],
+                self._decode_output_curves(decoded.rounded[ix]),
                 self._universe,
                 self.y_mean,
             )
 
-        consequents = self._decode_consequents(chromosome)
+        consequents = decoded.consequents[ix].copy()  # its own buffer: the product below is a BLAS call
         denominator = np.sum(firing, axis=1)
         prediction = np.full(self.X.shape[0], self.y_mean, dtype=float)
         covered = denominator > 1e-10
@@ -830,6 +879,13 @@ class FitRuleBaseRegression(Problem):
             )
         return prediction
 
+    def _fast_predict(self, chromosome: np.ndarray) -> np.ndarray:
+        """Predict all training samples without constructing rule objects."""
+        chromosome = np.rint(np.asarray(chromosome)).astype(int)
+        if chromosome.ndim != 1 or chromosome.shape[0] != self.n_var:
+            raise ValueError(f"chromosome must have shape ({self.n_var},).")
+        return self._predict_decoded(self._decode(chromosome[None, :]), 0)
+
     def _fitness(self, prediction: np.ndarray) -> float:
         """Return full-training R-squared for a prediction vector."""
         if self._target_ss <= 0:
@@ -839,11 +895,10 @@ class FitRuleBaseRegression(Problem):
 
     def _evaluate(self, X: np.ndarray, out: dict, *args, **kwargs) -> None:
         """Score a Pymoo population using the vectorized rule-inference path."""
-        population = np.asarray(X)
-        if population.ndim == 1:
-            population = population.reshape(1, -1)
+        rounded = self._rounded_population(X)
+        decoded = self._decode(rounded) if len(rounded) else None
         fitness = np.array(
-            [self._fitness(self._fast_predict(individual)) for individual in population],
+            [self._fitness(self._predict_decoded(decoded, ix)) for ix in range(len(rounded))],
             dtype=float,
         )
         out["F"] = -fitness[:, None]
