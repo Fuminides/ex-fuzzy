@@ -435,6 +435,32 @@ def _additive_run_sum(rows: np.ndarray, chosen, start: int, plan):
     return first if plan is None else _add(first, _pairwise_selected(rows, chosen, plan))
 
 
+def _group_identical_rows(rows: np.ndarray, memory_budget: int):
+    """
+    Group the samples whose columns of ``rows`` (one pool rule per row) are bit-identical.
+
+    Returns ``(first, inverse)``, the first sample of each group and every sample's group, or ``None`` when fewer
+    than a tenth of the samples repeat another. A hash proposes the groups and the bytes confirm them, so a
+    collision only means no grouping.
+    """
+    n_rules, n = rows.shape
+    bits = rows.view(np.uint64)
+    multipliers = np.random.default_rng(0x9E3779B9).integers(1, 2 ** 63, n_rules, dtype=np.uint64) * 2 + 1
+    block = max(1, memory_budget // max(1, n))
+    digest = np.zeros(n, dtype=np.uint64)
+    for start in range(0, n_rules, block):                   # integer arithmetic modulo 2**64: order-free
+        digest += (bits[start:start + block] * multipliers[start:start + block, None]).sum(0, dtype=np.uint64)
+    _, first, inverse = np.unique(digest, return_index=True, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    if n - len(first) < 0.1 * n:
+        return None
+    representative = first[inverse]
+    for start in range(0, n_rules, block):
+        if not np.array_equal(bits[start:start + block][:, representative], bits[start:start + block]):
+            return None
+    return first, inverse
+
+
 def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: np.ndarray,
                  y_index: np.ndarray, n_classes: int, default_class: int, rule_mode: str,
                  memory_budget: int = MEMORY_BUDGET):
@@ -442,10 +468,11 @@ def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: n
     Return ``score(masks)``: the training macro F1 of each rule mask, a ``(m, n_rules)`` bool array.
 
     ``association`` is ``(n_rules, n_samples)``, the pool's weighted firing, rule-major and C-contiguous. Every
-    mask is scored from its selected rules only (see ``_additive_run_sum`` for the additive order), and the class
-    counts are integers. Memory is a few ``(n_classes, n_samples)`` vectors, whatever the population size;
-    ``memory_budget`` bounds the dense fallback, used when a value is not finite (``mask * nan`` is ``nan``
-    there, not zero) or the array is not float64.
+    mask is scored from its selected rules only (see ``_additive_run_sum`` for the additive order), on the
+    distinct association columns when enough repeat, with integer counts per (distinct column, class). Memory is
+    a few ``(n_classes, n_samples)`` vectors, whatever the population size; ``memory_budget`` bounds the grouping
+    and the dense fallback, used when a value is not finite (``mask * nan`` is ``nan`` there, not zero) or the
+    array is not float64.
     """
     n_rules, n = association.shape
     actual = np.bincount(y_index, minlength=n_classes)
@@ -467,7 +494,15 @@ def _mask_scorer(association: np.ndarray, run_starts: np.ndarray, run_classes: n
             return score
         return score_dense
 
-    rows, pair_row, pair_class, pair_count = association, np.arange(n), y_index, None
+    grouping = _group_identical_rows(association, memory_budget)
+    if grouping is None:
+        rows, pair_row, pair_class, pair_count = association, np.arange(n), y_index, None
+    else:
+        first, inverse = grouping
+        rows = np.ascontiguousarray(association[:, first])
+        per_pair = np.bincount(inverse * n_classes + y_index, minlength=len(first) * n_classes)
+        pairs = np.flatnonzero(per_pair)
+        pair_row, pair_class, pair_count = pairs // n_classes, pairs % n_classes, per_pair[pairs]
     additive = rule_mode != "sufficient"
     plans = [(int(c), int(s), int(e), _additive_run_plan(int(s), int(e)) if additive else None)
              for c, s, e in zip(run_classes, run_starts, run_ends)]
