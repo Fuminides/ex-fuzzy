@@ -190,6 +190,21 @@ Performance
 
 Fixed
 -----
+- **Stability of fits on shared partitions**: ``pattern_stability.check_shared_variables`` (and with it
+  ``rule_set_stability_summary`` and the symbolic level of the stability protocol) took categorical sets,
+  whose parameters read as NaN, as different from themselves, so fits on the same partitions of a task with
+  categorical variables never shared their variables; it raised ``AttributeError`` for interval and general
+  Type-2 sets. A set is now compared by its class and what defines it, and variables also by their ordinal
+  conditions and compound terms, which give the condition codes their meaning. A set of a class the check
+  cannot describe raises ``UndescribedSetError`` (a ``ValueError``) naming it.
+- **Random rules of the bootstrap tests**: ``bootstrapping_test.generate_random_rules`` read the first
+  variable's number of terms for every variable, so ``generate_null_distribution`` and
+  ``p_bootstrapping_rules_validation`` raised ``IndexError`` when a later variable had fewer terms, and drew
+  from too few terms when it had more. Each antecedent is drawn below its own variable's count; with equal
+  counts the draws are those of before.
+- **Loading compound conditions**: when ``persistence.load_fuzzy_rules`` gave a variable its ordinal
+  conditions part way through a text, a compound condition read earlier kept a code that then meant
+  ``at least`` a term, and two rules could be merged. Those codes are renumbered.
 - **Bootstrap statistics of a DataFrame**: ``evalRuleBase.bootstrap_support_rules`` and
   ``bootstrap_confidence_rules``, and the confidence intervals built on them, raised ``KeyError`` when ``X``
   was a DataFrame, because the rows drawn indexed the frame itself. They give the statistics of its values.
