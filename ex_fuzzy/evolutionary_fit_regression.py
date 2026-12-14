@@ -862,9 +862,9 @@ class FitRuleBaseRegression(Problem):
         active_rules = decoded.active[ix]
         firing = self._gather_firing(decoded.table_rows[ix, : decoded.widths[ix]])
         firing[:, ~active_rules] = 0.0
-        firing = _apply_rule_mode(firing, self.rule_mode, self.tolerance)
 
         if self.consequent_type == "fuzzy":
+            firing = _apply_rule_mode(firing, self.rule_mode, self.tolerance)
             # Zeroed rules contribute min(curve, 0) = 0, so the max aggregation
             # already ignores them exactly as dropping them would.
             return _mamdani_defuzzify(
@@ -875,6 +875,11 @@ class FitRuleBaseRegression(Problem):
                 self.y_mean,
             )
 
+        if self.rule_mode == "sufficient" and self.y_range != 0:
+            return self._sufficient_prediction(firing, decoded.consequents[ix], active_rules)
+        # A constant target keeps the matrix: its consequents can be -0.0, and the sign of a zero product
+        # depends on the BLAS call (and on the shape), which the vector form does not reproduce.
+        firing = _apply_rule_mode(firing, self.rule_mode, self.tolerance)
         consequents = decoded.consequents[ix].copy()  # its own buffer: the product below is a BLAS call
         denominator = np.sum(firing, axis=1)
         prediction = np.full(self.X.shape[0], self.y_mean, dtype=float)
@@ -884,6 +889,33 @@ class FitRuleBaseRegression(Problem):
             active_consequents = consequents[active_rules]
             prediction[covered] = np.clip(
                 prediction[covered], active_consequents.min(), active_consequents.max()
+            )
+        return prediction
+
+    def _sufficient_prediction(
+        self, firing: np.ndarray, consequents: np.ndarray, active_rules: np.ndarray
+    ) -> np.ndarray:
+        """
+        Crisp prediction of the ``sufficient`` mode: each sample takes the consequent of its strongest rule.
+
+        Same numbers as scattering the winner into a samples x rules matrix, summing its rows and multiplying
+        it by the consequents (what :func:`_apply_rule_mode` and the additive formula do), without the matrix.
+        A row of that matrix holds one non-zero ``peak`` and exact zeros: its sum is ``peak`` and its product
+        with the consequents is ``peak * consequent`` plus exact zeros, which any summation order and any
+        BLAS kernel return as the one rounded product.  The division by ``peak`` stays, because
+        ``(peak * c) / peak`` is not always ``c``.  ``firing`` has its inactive rules zeroed.
+        """
+        n_samples = firing.shape[0]
+        strongest = firing.argmax(axis=1)
+        peak = firing[np.arange(n_samples), strongest]
+        covered = (peak > self.tolerance) & (peak > 1e-10)
+        prediction = np.full(n_samples, self.y_mean, dtype=float)
+        if np.any(covered):
+            weight = peak[covered]
+            active_consequents = consequents[active_rules]
+            prediction[covered] = np.clip(
+                (weight * consequents[strongest[covered]]) / weight,
+                active_consequents.min(), active_consequents.max(),
             )
         return prediction
 

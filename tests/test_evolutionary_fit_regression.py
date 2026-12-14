@@ -1137,3 +1137,69 @@ class TestMamdaniRunningMaximum:
         curves = np.array([[0.0, 1.0, 0.0]])
         result = evr._mamdani_defuzzify(np.zeros((4, 0)), np.zeros(0, dtype=int), curves, np.arange(3.0), 2.5)
         np.testing.assert_array_equal(result, np.full(4, 2.5))
+
+
+class TestSufficientModeWithoutTheWinnerMatrix:
+    """Sufficient mode keeps the strongest rule of a sample as two vectors instead of a samples x rules matrix."""
+
+    @pytest.mark.parametrize("layout", ["C", "F"])
+    def test_product_of_a_one_winner_row_is_the_rounded_product(self, layout):
+        # What the vector form rests on: a BLAS product of a row with one non-zero and exact zeros is the one
+        # rounded product, whatever order the library sums in. Compared with NumPy's own matrix product here, on
+        # shapes the objective meets and on awkward ones, so a BLAS that summed such rows differently fails.
+        rng = np.random.default_rng(0)
+        for n_rows in (1, 2, 3, 7, 8, 9, 31, 100, 1000, 5000):
+            for n_rules in (1, 2, 3, 4, 5, 8, 9, 16, 17, 30, 31, 64):
+                weights = np.zeros((n_rows, n_rules), order=layout)
+                winner = rng.integers(0, n_rules, size=n_rows)
+                peak = rng.uniform(1e-9, 1.0, size=n_rows) ** rng.integers(1, 4)
+                weights[np.arange(n_rows), winner] = peak
+                weights[rng.random(n_rows) < 0.2] = 0.0
+                kept = weights.any(axis=1)
+                consequents = rng.normal(scale=rng.choice([1e-3, 1.0, 1e5]), size=n_rules)
+                consequents[rng.random(n_rules) < 0.2] = 0.0
+                product = np.ascontiguousarray(weights)[kept] @ consequents
+                expected = weights[np.arange(n_rows), winner][kept] * consequents[winner[kept]]
+                assert product.tobytes() == expected.tobytes()
+
+    def test_the_division_by_the_peak_is_kept(self):
+        # (peak * c) / peak is not always c: the prediction must be the quotient, bit for bit.
+        rng = np.random.default_rng(4)
+        peak = c = None
+        for _ in range(1000):
+            peak, c = rng.uniform(0.01, 1.0), rng.uniform(1.0, 9.0)
+            if (peak * c) / peak != c:
+                break
+        assert (peak * c) / peak != c
+        X = np.array([[0.2], [0.7]])
+        problem = evr.FitRuleBaseRegression(
+            X, np.array([1.0, 9.0]), 3, 1, _partitions(X), rule_mode="sufficient", tolerance=0.0
+        )
+        firing = np.zeros((2, 3), order="F")                     # samples x rules, F-ordered like the objective's
+        firing[0, 1] = peak
+        prediction = problem._sufficient_prediction(
+            firing, np.array([0.0, c, 100.0]), np.array([True, True, True])
+        )
+        assert prediction[0] == (peak * c) / peak != c
+        assert prediction[1] == problem.y_mean
+
+    @pytest.mark.parametrize("value", [-0.0, 0.0, 3.5])
+    @pytest.mark.parametrize("n_rules", [1, 2, 3, 30])
+    def test_a_constant_target_keeps_the_signs_of_the_winner_matrix(self, value, n_rules):
+        # Consequents of a constant target can be -0.0, and the sign of a zero BLAS sum depends on the shape.
+        rng = np.random.default_rng(n_rules)
+        X = rng.uniform(size=(40, 3))
+        problem = evr.FitRuleBaseRegression(
+            X, np.full(40, value), n_rules, 2, _partitions(X), rule_mode="sufficient", tolerance=0.0
+        )
+        for chromosome in rng.integers(problem.xl.astype(int), problem.xu.astype(int) + 1, size=(10, problem.n_var)):
+            assert problem._fast_predict(chromosome).tobytes() == _slow_crisp_prediction(problem, chromosome).tobytes()
+
+    def test_samples_below_the_tolerance_or_without_a_winner_keep_the_mean(self):
+        X = np.array([[0.2], [0.7], [0.4]])
+        problem = evr.FitRuleBaseRegression(
+            X, np.array([1.0, 9.0, 4.0]), 2, 1, _partitions(X), rule_mode="sufficient", tolerance=0.3
+        )
+        firing = np.asfortranarray(np.array([[0.2, 0.1], [0.0, 0.9], [0.0, 0.0]]))
+        prediction = problem._sufficient_prediction(firing, np.array([2.0, 5.0]), np.array([True, True]))
+        np.testing.assert_array_equal(prediction, [problem.y_mean, 5.0, problem.y_mean])
