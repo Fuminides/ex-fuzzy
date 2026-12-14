@@ -1629,26 +1629,18 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_coverage_achievable = 1.0
         bad_cuts = 0
 
-        # OPTIMIZATION: Cache baseline prediction to avoid repeated computation
-        baseline_prediction = None
-
         while self.tree_rules < self.max_rules and best_coverage_achievable >= self.coverage_threshold:
             # OPTIMIZATION: Clear caches and update cached memberships
             self._clear_all_split_caches()
             # Pre-warm the membership cache for this iteration
             self._get_cached_memberships(X)
 
-            # OPTIMIZATION: Only compute predictions when tree structure changes
-            if baseline_prediction is None:
-                skeleton_prediction, skeleton_memberships, paths = self.predict_with_path(X)
-                baseline_prediction = skeleton_prediction.copy()
-            else:  # pragma: no cover - every completed split invalidates this cache
-                skeleton_prediction = baseline_prediction.copy()
-
-            # print('Accuracy:', np.mean(skeleton_prediction == y), 'Rules:', self.tree_rules, 'Best achievable coverage:', best_coverage_achievable)
-
-
             if index == 'purity':
+                # The scan reads no prediction. The node list is still extracted here (the CCI path does it in
+                # _build_cci_context): a fit that ends by `break` keeps this list, with the root's placeholder
+                # prediction, and the gated and winner prediction modes read the root from it.
+                if not hasattr(self, '_cached_all_nodes'):
+                    self._cached_all_nodes = self._extract_all_nodes()
                 best_purity, best_node = self._get_best_node_split(self._root, X, y)
                 _best_cci = None
                 best_result = best_purity
@@ -1677,11 +1669,8 @@ class FERL(BaseEstimator, ClassifierMixin):
                 # A coverage is never negative, so with no positive threshold the bound cannot stop the loop.
                 if self.coverage_threshold > 0:
                     best_coverage_achievable = self._get_best_possible_coverage(X, y)
-                # Invalidate cached prediction since tree structure changed
-                baseline_prediction = None
 
         # Change the prediction in root node to majority class
-        #          <self._majority_class(y, skeleton_memberships)>
         self._root['prediction'] = self._majority_class(y)
         # Update root probabilities after tree construction
         self._root['class_probabilities'] = self._class_probabilities(y)
