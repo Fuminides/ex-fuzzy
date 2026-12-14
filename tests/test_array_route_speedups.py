@@ -404,6 +404,54 @@ def test_rule_row_keys_hold_the_conditions_and_their_partitions_without_the_padd
     assert arrfit.rule_row_keys(other, lambda feature: bytes([feature]))[0] != keys[0]
 
 
+def test_a_stored_firing_row_is_a_copy_that_owns_its_bytes():
+    # The rows stored when a table is computed are copies of its rows: writing to that table (a scorer may) cannot
+    # change them, and each owns its bytes, so the bytes the cache counts are the bytes it keeps alive (a view
+    # would hold the whole table of its candidate).
+    rng = np.random.default_rng(3)
+    n_samples, n_features, n_terms = 50, 5, 3
+    truth = [[rng.random(n_samples) for _ in range(n_terms)] for _ in range(n_features)]
+    rows = _rows_with_conditions(rng, 9, 3, n_features, n_terms)
+    keys = arrfit.rule_row_keys(rows, lambda feature: b'p')
+    cache = _fitness._RuleRowCache()
+    cache.fit_to(n_samples)
+    first = arrfit.cached_rule_major_firing(rows, keys, cache, lambda used: (lambda f, c: truth[f][c]), n_samples)
+    expected = first.copy()
+    assert cache.entries and all(row.base is None and not np.shares_memory(row, first) for row in cache.entries.values())
+    assert cache.bytes == sum(row.nbytes for row in cache.entries.values())
+    first[:] = -1.0
+
+    def nothing_is_missing(used):
+        raise AssertionError('every row is stored')
+
+    again = arrfit.cached_rule_major_firing(rows, keys, cache, nothing_is_missing, n_samples)
+    assert again.tobytes() == expected.tobytes()
+
+
+def test_a_rule_without_conditions_fires_zero_from_the_cache_too():
+    # rules._rule_major_firing gives a rule without conditions a row of zeros. The decoder of the search drops such
+    # rules before a table is built, so only a direct call reaches this: the cached builder gives the same table,
+    # computed and then served from the cache.
+    rng = np.random.default_rng(5)
+    n_samples = 40
+    truth = [[rng.random(n_samples) + 0.1 for _ in range(3)] for _ in range(4)]
+    rows = rules._ConditionRows(np.array([[0, 2, -1], [-1, -1, -1], [1, -1, -1], [-1, -1, -1]]),
+                                np.array([[1, 0, -1], [-1, -1, -1], [2, -1, -1], [-1, -1, -1]]), 4)
+    expected = rules._rule_major_firing(rows, lambda f, c: truth[f][c], n_samples)
+    assert not expected[1].any() and not expected[3].any() and expected[0].all() and expected[2].all()
+    keys = arrfit.rule_row_keys(rows, lambda feature: b'p')
+    cache = _fitness._RuleRowCache()
+    cache.fit_to(n_samples)
+    computed = arrfit.cached_rule_major_firing(rows, keys, cache, lambda used: (lambda f, c: truth[f][c]), n_samples)
+    assert computed.tobytes() == expected.tobytes()
+
+    def nothing_is_missing(used):
+        raise AssertionError('every row is stored')
+
+    served = arrfit.cached_rule_major_firing(rows, keys, cache, nothing_is_missing, n_samples)
+    assert served.tobytes() == expected.tobytes()
+
+
 @pytest.mark.parametrize('n_samples', [1, 9, 130, 2000])
 @pytest.mark.parametrize('width', [1, 3, 5])
 def test_cached_rule_major_firing_is_the_left_to_right_product(n_samples, width):
@@ -772,10 +820,11 @@ def test_condition_rows_decline_terms_below_minus_one_and_consequents_out_of_ran
     x[consequent_at:] = [0, 1, 0]
     assert arrfit.decode_rule_arrays(x, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
                                      sparse=True) is not None
-    below = x.copy()
-    below[n_rules * n_ants + 1] = -3
-    assert arrfit.decode_rule_arrays(below, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
-                                     sparse=True) is None
+    for value in (-2, -3):                                  # negative genes reach the decoder as they are
+        below = x.copy()
+        below[n_rules * n_ants + 1] = value
+        assert arrfit.decode_rule_arrays(below, n_rules, n_ants, n_features, n_classes, term_counts, 0,
+                                         consequent_at, sparse=True) is None
     above = x.copy()
     above[consequent_at] = n_classes
     assert arrfit.decode_rule_arrays(above, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
