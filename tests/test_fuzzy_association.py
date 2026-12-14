@@ -89,7 +89,7 @@ def test_selection_keeps_a_minority_rule_that_accuracy_would_drop():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Rule selection scores each mask from its selected rules only, once per distinct mask.
+# Rule selection scores each mask from its selected rules only, on the distinct samples, once per distinct mask.
 # The references below are slow and dense: they multiply every mask by the whole pool and reduce with NumPy.
 
 def _dense_reference(pool, y_index, n_classes, default_class, rule_mode, masks):
@@ -204,6 +204,25 @@ def test_additive_sums_in_a_run_that_does_not_start_at_zero():
             plan = association._additive_run_plan(int(start), int(start + length))
             total = association._additive_run_sum(rows, mask.tolist(), int(start), plan)
             np.testing.assert_array_equal(np.zeros(6) if total is None else total, expected[i, :, j])
+
+
+def test_grouping_finds_the_identical_samples_and_declines_when_few_repeat():
+    pool, _ = _synthetic_pool([4, 6], n=200, prototypes=12, seed=2)
+    rows = np.ascontiguousarray(pool['firing'] * pool['weight'][:, None])
+    first, inverse = association._group_identical_rows(rows, association.MEMORY_BUDGET)
+    np.testing.assert_array_equal(rows[:, first][:, inverse], rows)
+    assert len(first) == len(np.unique(rows, axis=1).T)
+    # A small budget works through the rules in blocks and finds the same groups.
+    again = association._group_identical_rows(rows, 400)
+    np.testing.assert_array_equal(again[0], first)
+    np.testing.assert_array_equal(again[1], inverse)
+
+    distinct, _ = _synthetic_pool([4, 6], n=200, seed=2)
+    assert association._group_identical_rows(np.ascontiguousarray(distinct['firing']), 10 ** 6) is None
+    # Samples differing only in the sign of a zero have different bytes and are not merged.
+    signed = np.array([[0.0, -0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]])
+    first, inverse = association._group_identical_rows(signed, 10 ** 6)
+    assert len(first) == 3 and inverse[0] != inverse[1] and len(set(inverse[2:])) == 1
 
 
 def _reference_selection(pool, y_index, n_classes, default_class, rule_mode, max_rules, rule_penalty, n_gen,
