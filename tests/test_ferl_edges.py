@@ -870,3 +870,78 @@ def test_support_rows_include_memberships_that_are_positive_but_tiny():
 
     model._build_cci_context = nothing_fires
     _check_scan_against_slow(model, node, X, y)
+
+
+def _slow_gini_choice(model, node, X, y):
+    """(best improvement, feature, fuzzy set) scoring every allowed candidate on its own, first strict maximum."""
+    memberships = model._get_cached_memberships(X)
+    father = ferl_module.compute_fuzzy_purity(node["existing_membership"], y, model.coverage_threshold)
+    best = (-np.inf, -1, -1)
+    for feature, sets in enumerate(memberships.values()):
+        for index in range(len(sets)):
+            if node["father_path"][feature][index] and node["child_splits"][feature][index]:
+                truth = sets[index] * node["existing_membership"]
+                gain = father - ferl_module.compute_fuzzy_purity(truth, y, model.coverage_threshold)
+                if gain > best[0]:
+                    best = (gain, feature, index)
+    return best
+
+
+@pytest.mark.parametrize("extra", [dict(), dict(multiway_splits=True), dict(coverage_threshold=0.05)])
+def test_gini_scan_of_a_split_node_reuses_what_it_kept(monkeypatch, extra):
+    X, y = _gini_data(n=400, seed=11)
+    kwargs = dict(n_partitions=4, max_rules=30, max_depth=5, min_improvement=0.0, target_metric="purity",
+                  random_state=0, **extra)
+    seen = {"scans": 0, "rescans": 0}
+    original = FERL._node_purity_checks
+    scanned = set()
+
+    def checked(self, node, X_, y_):
+        improvement = original(self, node, X_, y_)
+        if node["depth"] < self.max_depth:
+            seen["scans"] += 1
+            seen["rescans"] += node["name"] in scanned
+            scanned.add(node["name"])
+            best, feature, index = _slow_gini_choice(self, node, X, y)
+            assert improvement == best
+            aux = node["aux_purity_cache"]
+            assert (aux["feature"], aux["fuzzy_set"]) == (feature, index)
+            if feature != -1:
+                truth = self._get_cached_memberships(X)[feature][index] * node["existing_membership"]
+                assert aux["coverage"] == ferl_module._calculate_coverage(truth, len(y))
+                assert aux["child_decision"] == self._majority_class(y, truth)
+        return improvement
+
+    monkeypatch.setattr(FERL, "_node_purity_checks", checked)
+    kept = FERL(**kwargs).fit(X, y, patience=30)
+    assert seen["rescans"] > 2                              # parents were scanned again after their splits
+    assert not hasattr(kept, "_gini_scans") and b"_gini_scans" not in pickle.dumps(kept)
+
+    def forgetting(self, node, X_, y_):
+        self._gini_scans = {}
+        return original(self, node, X_, y_)
+
+    monkeypatch.setattr(FERL, "_node_purity_checks", forgetting)
+    fresh = FERL(**kwargs).fit(X, y, patience=30)
+    assert kept.tree_rules == fresh.tree_rules > 5
+    assert list(kept.node_dict_access) == list(fresh.node_dict_access)
+    np.testing.assert_array_equal(kept.predict_proba(X), fresh.predict_proba(X))
+
+
+def test_sampled_gini_scans_are_not_kept_and_every_scan_draws(monkeypatch):
+    X, y = _gini_data(n=400, seed=12)
+    sizes, draws, scans = [], [], []
+    original = FERL._node_purity_checks
+
+    def spy(self, node, X_, y_):
+        before = self._rng.bit_generator.state
+        result = original(self, node, X_, y_)
+        scans.append(node["depth"] < self.max_depth)
+        draws.append(self._rng.bit_generator.state != before)
+        sizes.append(len(self._gini_scans))
+        return result
+
+    monkeypatch.setattr(FERL, "_node_purity_checks", spy)
+    FERL(n_partitions=3, max_rules=10, target_metric="purity", sample_for_splits=True, sample_size=150,
+         random_state=0).fit(X, y)
+    assert draws == scans and any(scans) and set(sizes) == {0}
