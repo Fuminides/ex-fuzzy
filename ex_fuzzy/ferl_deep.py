@@ -43,6 +43,27 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
     return _cut_sorted(x[order], y_oh[order], w[order], parent, W, criterion)
 
 
+def _gains(l, r, Wl, Wr, tot, parent, W, criterion):
+    """
+    Gain of every candidate cut: ``l`` and ``r`` are the ``(m, C)`` class weights left and right of each cut,
+    ``Wl`` and ``Wr`` their totals, ``tot`` the node's class weights (``(C,)``, or ``(m, C)`` when the candidates
+    come from several nodes or features) and ``W`` its total weight. Every term is elementwise, so batching
+    candidates from different features or resamples changes no value.
+    """
+    gini_l = 1.0 - ((l / Wl[:, None]) ** 2).sum(1)
+    gini_r = 1.0 - ((r / Wr[:, None]) ** 2).sum(1)
+    gini_gain = parent - (Wl / W * gini_l + Wr / W * gini_r)  # (m,)
+    if criterion != "cci":
+        return gini_gain
+    classes = np.arange(l.shape[1])
+    hit_l = l.argmax(1)[:, None] == classes                      # (m, C): each child's majority class
+    hit_r = r.argmax(1)[:, None] == classes
+    children = _macro_f1(l * hit_l + r * hit_r, Wl[:, None] * hit_l + Wr[:, None] * hit_r, tot)
+    hit = classes == np.expand_dims(tot.argmax(-1), -1)
+    before = _macro_f1(tot * hit, W * hit, tot)
+    return np.clip(children - before, 0.0, None) + 1e-6 * np.clip(gini_gain, 0.0, None)
+
+
 def _cut_sorted(xs, ys, ws, parent, W, criterion="gini"):
     """:func:`_best_cut` on a feature already in stable ascending order, with its class rows and weights."""
     cum = np.cumsum(ys * ws[:, None], axis=0)                 # (n, C)
@@ -58,21 +79,7 @@ def _cut_sorted(xs, ys, ws, parent, W, criterion="gini"):
         return 0.0, None
     bnd, Wl, Wr = bnd[ok], Wl[ok], Wr[ok]
     l = cum[bnd]                                              # (m, C)
-    r = tot[None, :] - l
-    gini_l = 1.0 - ((l / Wl[:, None]) ** 2).sum(1)
-    gini_r = 1.0 - ((r / Wr[:, None]) ** 2).sum(1)
-    gini_gain = parent - (Wl / W * gini_l + Wr / W * gini_r)  # (m,)
-    if criterion == "cci":
-        classes = np.arange(tot.shape[0])
-        hit_l = l.argmax(1)[:, None] == classes                  # (m, C): each child's majority class
-        hit_r = r.argmax(1)[:, None] == classes
-        children = _macro_f1(l * hit_l + r * hit_r, Wl[:, None] * hit_l + Wr[:, None] * hit_r,
-                             np.broadcast_to(tot, l.shape))
-        hit = classes == tot.argmax()
-        before = _macro_f1(tot * hit, W * hit, tot)
-        gain = np.clip(children - before, 0.0, None) + 1e-6 * np.clip(gini_gain, 0.0, None)
-    else:
-        gain = gini_gain
+    gain = _gains(l, tot[None, :] - l, Wl, Wr, tot, parent, W, criterion)
     k = int(np.argmax(gain))
     if gain[k] <= 0.0:
         return 0.0, None
@@ -105,6 +112,53 @@ def _resamples(rng, pw, n_boot, budget=1 << 21):
     block = max(1, budget // n_eff)
     for first in range(0, n_boot, block):
         yield cdf.searchsorted(rng.random((min(block, n_boot - first), n_eff)), side="right")
+
+
+def _bootstrap_thresholds(xs, codes, local, pw, rng, n_boot, n_classes, criterion, budget=1 << 22):
+    """
+    The cut ``_best_cut`` finds on each of ``n_boot`` bootstrap resamples with unit weights, replicates with no
+    usable cut left out, in replicate order.
+
+    ``xs`` is the node's chosen feature in stable ascending order, ``codes`` the class index of each of those rows
+    and ``local`` the position of each among the node's rows by row number, which is what the draws index.
+    A resample matters only through how often each row was drawn, so all replicates are histogrammed at once over
+    ``(replicate, distinct value, class)``. The cumulative class counts are integers, exact in any order and equal
+    to ``_best_cut``'s ``cum`` at the same cuts; a replicate's candidate cuts are its present values but the
+    largest, in ascending order, so ``argmax`` keeps the same first maximum; the threshold joins the same two
+    values. Replicates are processed in blocks of at most ``budget`` array elements.
+    """
+    n_eff = len(xs)
+    new = np.ones(n_eff, dtype=bool)
+    new[1:] = xs[1:] != xs[:-1]
+    values = xs[new]
+    n_values = len(values)
+    cell = np.empty(n_eff, dtype=np.intp)                         # (distinct value, class) cell of each node row
+    cell[local] = (np.cumsum(new) - 1) * n_classes + codes
+    W = float(n_eff)
+    per_replicate = 3 * n_eff + 12 * n_values * n_classes
+    thetas = []
+    for idx in _resamples(rng, pw, n_boot, budget=max(1, budget // per_replicate) * n_eff):
+        k = len(idx)
+        draws = cell[idx] + (np.arange(k) * (n_values * n_classes))[:, None]
+        hist = np.bincount(draws.ravel(), minlength=k * n_values * n_classes).reshape(k, n_values, n_classes)
+        cum = np.cumsum(hist.astype(float), axis=1)
+        rep, pos = np.nonzero(hist.sum(2) > 0)                    # present values, replicate-major, ascending
+        last = np.ones(len(rep), dtype=bool)                      # a replicate's largest value allows no cut
+        last[:-1] = rep[1:] != rep[:-1]
+        cand = np.flatnonzero(~last)
+        if cand.size == 0:
+            continue
+        rep_c, pos_c = rep[cand], pos[cand]
+        l = cum[rep_c, pos_c]
+        tot = cum[rep_c, -1]
+        Wl = l.sum(1)
+        gain = _gains(l, tot - l, Wl, W - Wl, tot, 1.0, W, criterion)
+        starts = np.flatnonzero(np.r_[True, rep_c[1:] != rep_c[:-1]])
+        for begin, end in zip(starts, np.r_[starts[1:], len(rep_c)]):
+            j = begin + int(np.argmax(gain[begin:end]))
+            if gain[j] > 0.0:
+                thetas.append(0.5 * (values[pos_c[j]] + values[pos[cand[j] + 1]]))
+    return thetas
 
 
 def _ramp(x, center, h):
@@ -230,13 +284,14 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         self.classes_, y_index = np.unique(y, return_inverse=True)
         self.n_features_in_ = X.shape[1]
         self._y_oh = np.eye(len(self.classes_))[y_index]
+        self._y_idx = y_index
         self._XT = np.ascontiguousarray(X.T)                   # one contiguous row per feature
         self._rng = np.random.default_rng(self.random_state)
         self.n_leaves_ = 0
         try:
             self.root_ = self._build(np.ones(len(X)), 0, _feature_orders(self._XT))
         finally:                                               # release training references
-            self._XT = self._y_oh = self._rng = None
+            self._XT = self._y_oh = self._y_idx = self._rng = None
         return self
 
     def _leaf(self, w, W, cls=None):
@@ -274,23 +329,20 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
                 bf, bg, bthr = f, gain, thr
         if bf < 0:
             return self._leaf(w, W, cls)
-        xr = self._XT[bf][region]
+        g = orders[bf]
+        xs = self._XT[bf][g]                                   # the chosen feature in ascending order
         if self.width == "bootstrap":
-            pw = wr / Wr
-            thetas = []
-            for block in _resamples(self._rng, pw, self.n_boot):
-                for idx in block:
-                    _g, tb = _best_cut(xr[idx], yr[idx], np.ones(n_eff), 1.0, float(n_eff), self.criterion)
-                    if tb is not None:
-                        thetas.append(tb)
+            thetas = _bootstrap_thresholds(xs, self._y_idx[g], np.searchsorted(np.flatnonzero(region), g), wr / Wr,
+                                           self._rng, self.n_boot, self._y_oh.shape[1], self.criterion)
             if len(thetas) < 2:
                 return self._leaf(w, W, cls)
             center, h = float(np.mean(thetas)), float(np.std(thetas))
         else:
+            xr = self._XT[bf][region]
             mean = (wr * xr).sum() / Wr
             std = float(np.sqrt((wr * (xr - mean) ** 2).sum() / Wr))
             center, h = bthr, float(self.width) * std
-        h = max(h, 1e-3 * (float(xr.max() - xr.min()) + EPS))
+        h = max(h, 1e-3 * (float(xs[-1] - xs[0]) + EPS))
         ml = _ramp(self._XT[bf], center, h)
         wl, wR = w * ml, w * (1.0 - ml)
         Wl, WR = wl.sum(), wR.sum()                            # the children's own ``w.sum()``
@@ -298,7 +350,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
             return self._leaf(w, W, cls)
         cnt = cls + 1.0                                        # internal-node consequent
         return {"leaf": False, "f": bf, "center": center, "h": h,
-                "lo": float(xr.min()), "hi": float(xr.max()),
+                "lo": float(xs[0]), "hi": float(xs[-1]),
                 "dist": cnt / cnt.sum(), "support": float(W),
                 "L": self._build(wl, depth + 1, orders, Wl), "R": self._build(wR, depth + 1, orders, WR)}
 

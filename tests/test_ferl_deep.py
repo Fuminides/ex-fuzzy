@@ -524,3 +524,35 @@ def test_batched_resamples_equal_generator_choice_and_leave_the_generator_in_the
             assert np.array_equal(got, expected)
             assert batched.bit_generator.state == by_choice.bit_generator.state
             assert batched.random() == by_choice.random()
+
+
+@pytest.mark.parametrize("criterion", ["gini", "cci"])
+@pytest.mark.parametrize("n_classes", [2, 3, 8])
+@pytest.mark.parametrize("budget", [1 << 22, 3000, 1])
+def test_bootstrap_histogram_gives_the_thresholds_of_resampling_one_replicate_at_a_time(criterion, n_classes, budget):
+    from ex_fuzzy import ferl_deep
+
+    for n_eff, distinct, seed in [(4, 3, 0), (9, 2, 1), (40, 40, 2), (120, 7, 3), (300, 300, 4), (60, 1, 5)]:
+        rng = np.random.default_rng(seed)
+        x = np.round(rng.random(n_eff) * distinct) if distinct > 1 else np.full(n_eff, 2.5)
+        if distinct == 300:
+            x = rng.normal(size=n_eff)
+        codes = rng.integers(0, n_classes, size=n_eff)
+        y_oh = np.eye(n_classes)[codes]
+        weights = rng.random(n_eff) + 0.05
+        pw = weights / weights.sum()
+        n_boot = 25
+        by_hand, batched = np.random.default_rng(seed), np.random.default_rng(seed)
+
+        expected = []
+        for _ in range(n_boot):
+            idx = by_hand.choice(n_eff, n_eff, p=pw)
+            _gain, threshold = ferl_deep._best_cut(x[idx], y_oh[idx], np.ones(n_eff), 1.0, float(n_eff), criterion)
+            if threshold is not None:
+                expected.append(threshold)
+        order = np.argsort(x, kind="mergesort")
+        got = ferl_deep._bootstrap_thresholds(x[order], codes[order], order, pw, batched, n_boot, n_classes,
+                                              criterion, budget=budget)
+
+        assert got == expected                                       # same floats, same replicate order
+        assert batched.bit_generator.state == by_hand.bit_generator.state
