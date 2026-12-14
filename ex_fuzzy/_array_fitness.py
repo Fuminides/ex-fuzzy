@@ -234,7 +234,11 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     ``_fitness.score_rulebase`` does.
 
     Mirrors ``_fitness.score_rulebase`` step by step, including pruning on the
-    pre-removal winners and the second dominance pass over the survivors.
+    pre-removal winners. For Type-1 the survivors keep the scores and association
+    columns of the first pass (every sum of the dominance is per rule, so a second
+    pass would repeat them bit for bit) and only the winners among them are
+    recomputed, when a rule was pruned; Type-2 runs the second pass, whose pooled
+    denominator is laid out per rule.
     """
     n_rules = len(decoded.consequents)
     if n_rules == 0:
@@ -253,7 +257,8 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     scores = _dominance(firing, y, consequents, mask_cache)
     association = _association(firing, scores, weights, ds_mode)
     winners = np.argmax(association, axis=1)
-    eligible = np.max(association, axis=1) != 0.0
+    best = np.max(association, axis=1)
+    eligible = best != 0.0
     correct = (consequents[winners] == y) & eligible
     correct_wins = np.bincount(winners[correct], minlength=n_rules)
     wins = np.bincount(winners[eligible], minlength=n_rules)
@@ -265,12 +270,19 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     if not keep.any():
         return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta,
                                               pareto))
-    firing = np.ascontiguousarray(firing[:, keep])
     consequents = consequents[keep]
-    scores = _dominance(firing, y, consequents, mask_cache)
-    association = _association(firing, scores, weights[keep], ds_mode)
-    winners = np.argmax(association, axis=1)
-    best = np.max(association, axis=1)
+    if interval:
+        firing = np.ascontiguousarray(firing[:, keep])
+        scores = _dominance(firing, y, consequents, mask_cache)
+        association = _association(firing, scores, weights[keep], ds_mode)
+        winners = np.argmax(association, axis=1)
+        best = np.max(association, axis=1)
+    elif not keep.all():
+        # Type-1: every sum of the dominance is per rule, so a survivor keeps its score, and its association
+        # column is the same product (a column of the first pass); only the winners among the survivors are new.
+        association = association[:, keep]
+        winners = np.argmax(association, axis=1)
+        best = np.max(association, axis=1)
     prediction = consequents[winners]
     prediction[best == 0.0] = _uncovered_class(y, n_classes, labels, allow_unknown)
     return _objective(prediction, consequents, decoded.antecedents[keep], y, n_classes, labels, max_conditions,

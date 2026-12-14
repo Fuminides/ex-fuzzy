@@ -282,3 +282,65 @@ def test_fit_constants_are_read_only_and_bounded():
     assert small.term_row(variables, 0, 1).tobytes() == first.tobytes()
     assert small.term_row(variables, 2, 1).tobytes() == categorical.tobytes()
     assert not small.columns and not small.fixed and small.bytes == 0
+
+
+# ---------------------------------------------------------------------------------------------------- GA-14
+def _single_rule_variants(problem, genes):
+    """Chromosomes with one active rule (nothing is pruned when it wins a sample it gets right)."""
+    pointer = problem._consequent_pointer(problem.fuzzy_type)
+    out = []
+    for gene in genes[:6]:
+        for rule in range(problem.nRules):
+            for consequent in range(problem.n_classes):
+                single = gene.copy()
+                single[pointer:pointer + problem.nRules] = -1
+                single[pointer + rule] = consequent
+                out.append(single)
+    return out
+
+
+@pytest.mark.parametrize('kind', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+@pytest.mark.parametrize('ds_mode', [0, 1, 2])
+@pytest.mark.parametrize('fixed', [True, False])
+def test_survivors_keep_the_scores_of_the_first_pass(monkeypatch, kind, ds_mode, fixed):
+    """Type-1: one dominance pass whatever is pruned; Type-2 keeps its second pass. Same scores as the objects."""
+    from ex_fuzzy import utils
+    X, y = _data(150, 6, categorical=())
+    partitions = utils.construct_partitions(X, kind) if fixed else None
+    seen = {'passes': 0, 'before': None, 'after': None}
+    dominance, objective = arrfit._dominance, arrfit._objective
+
+    def counted(*args, **kwargs):
+        seen['passes'] += 1
+        return dominance(*args, **kwargs)
+
+    def recording_objective(prediction, consequents, antecedents, *args):
+        seen['after'] = len(consequents)
+        return objective(prediction, consequents, antecedents, *args)
+
+    def wrap(function):
+        def wrapped(decoded, *args, **kwargs):
+            seen['before'] = len(decoded.consequents)
+            return function(decoded, *args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(arrfit, '_dominance', counted)
+    monkeypatch.setattr(arrfit, '_objective', recording_objective)
+    monkeypatch.setattr(arrfit, 'score_candidate', wrap(arrfit.score_candidate))
+    monkeypatch.setattr(arrfit, 'score_candidate_rule_major', wrap(arrfit.score_candidate_rule_major))
+    pruned = set()
+    for tolerance in (0.0, 0.05, 0.3):
+        problem = evf.FitRuleBase(X, y, 12, 3, 3, linguistic_variables=partitions, fuzzy_type=kind, ds_mode=ds_mode,
+                                  tolerance=tolerance)
+        genes = _variants(problem, 20, 6)
+        for gene in genes + _single_rule_variants(problem, genes):
+            seen.update(passes=0, before=None, after=None)
+            actual = problem._array_score(gene.copy())
+            assert actual == _reference(problem, gene)
+            if seen['after'] is not None:       # some rule survived: the objective was computed
+                pruned.add('none' if seen['after'] == seen['before'] else 'some')
+                if kind == fs.FUZZY_SETS.t1:
+                    assert seen['passes'] == 1
+                elif kind == fs.FUZZY_SETS.t2:
+                    assert seen['passes'] == 2
+    assert pruned == {'none', 'some'}
