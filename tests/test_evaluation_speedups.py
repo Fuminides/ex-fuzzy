@@ -913,3 +913,140 @@ class TestConformalSets:
         clf, X, _ = fitted
         with pytest.raises(ValueError, match='not calibrated'):
             cf.ConformalFuzzyClassifier(clf).predict_set(X)
+
+
+def _slow_predict_set_with_rules(conf, X, alpha):
+    """predict_set_with_rules as it was: a p-value per sample and class, a confidence per firing rule."""
+    X = np.asarray(X)
+    rule_scores = conf.clf.predict_proba_rules(X, truth_degrees=False)
+    rule_consequents = conf.clf.rule_base.get_consequents()
+    nonconformity = conf._class_nonconformity(X)
+    results = []
+    for i in range(X.shape[0]):
+        result = {'prediction_set': set(), 'rule_contributions': [], 'class_p_values': {}}
+        selected = set()
+        for c in range(conf.clf.nclasses_):
+            p_value = conf._compute_p_value(nonconformity[i, c], c)
+            result['class_p_values'][conf._class_label(c)] = p_value
+            if p_value > alpha:
+                selected.add(c)
+                result['prediction_set'].add(conf._class_label(c))
+        for rule_idx, consequent in enumerate(rule_consequents):
+            if consequent in selected:
+                rule_score = rule_scores[i, rule_idx]
+                if rule_score > 0:
+                    result['rule_contributions'].append({
+                        'rule_index': rule_idx, 'class': conf._class_label(consequent),
+                        'firing_strength': float(rule_score), 'rule_confidence': conf._get_rule_confidence(rule_idx, rule_score)})
+        result['rule_contributions'].sort(key=lambda x: x['firing_strength'], reverse=True)
+        results.append(result)
+    return results
+
+
+def _deep_same(a, b):
+    """Equal, with the same types all the way down (a Python float is not a NumPy one)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_deep_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_deep_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return a == b or (a != a and b != b)
+    return a == b
+
+
+class TestConformalRuleExplanations:
+    """EVAL-17: rule-level explanations fire the rule base once and count the confidences without a sum per rule."""
+
+    @pytest.mark.parametrize('how', ['as calibrated', 'ties', 'nan', 'missing class', 'rules without calibration'])
+    @pytest.mark.parametrize('n', [1, 2, 3, 5, 40])
+    @pytest.mark.parametrize('loop_below', [0, 3], ids=['vectorised', 'default'])
+    def test_the_explanations_equal_the_loop(self, calibrated, monkeypatch, how, n, loop_below):
+        monkeypatch.setattr(cf, '_LOOP_BELOW_SAMPLES', loop_below)
+        conf, X, _ = calibrated
+        conf = _tampered(conf, how if how != 'rules without calibration' else 'as calibrated')
+        if how in ('ties', 'nan'):
+            conf._rule_calibration = {k: (np.round(v * 4) / 4 if how == 'ties' else np.append(v, np.nan))
+                                      for k, v in conf._rule_calibration.items()}
+        if how == 'rules without calibration':
+            conf._rule_calibration = dict(list(conf._rule_calibration.items())[::2])
+        X = np.vstack([X, X])[:n]
+        for alpha in (0.0, 0.1, 0.5, 1.0):
+            expected = _slow_predict_set_with_rules(conf, X, alpha)
+            assert _deep_same(conf.predict_set_with_rules(X, alpha=alpha), expected)
+            if loop_below == 0:
+                assert conf._explain_with_rules(X, alpha, *self._pieces(conf, X)) is not None  # the fast path ran
+
+    @staticmethod
+    def _pieces(conf, X):
+        return (conf.clf.predict_proba_rules(X, truth_degrees=False), conf.clf.rule_base.get_consequents(),
+                conf._class_nonconformity(X))
+
+    @pytest.mark.parametrize('score_type', ['association', 'entropy'])
+    def test_other_score_types(self, fitted, score_type):
+        clf, X, y = fitted
+        conf = cf.ConformalFuzzyClassifier(clf, score_type=score_type).calibrate(X[::2], y[::2])
+        assert _deep_same(conf.predict_set_with_rules(X[1::2], alpha=0.2), _slow_predict_set_with_rules(conf, X[1::2], 0.2))
+
+    def test_one_firing(self, calibrated, monkeypatch):
+        conf, X, _ = calibrated
+        fired = []
+        original = rl.MasterRuleBase._firing_from_truth
+        monkeypatch.setattr(rl.MasterRuleBase, '_firing_from_truth',
+                            lambda self, *args, **kwargs: fired.append(1) or original(self, *args, **kwargs))
+        conf.predict_set_with_rules(X, alpha=0.1)
+        assert len(fired) == 1
+        assert not hasattr(conf.clf.rule_base, '_scoped_firing_cache')
+
+    def test_the_cache_scope_is_left_when_it_fails(self, calibrated, monkeypatch):
+        conf, X, _ = calibrated
+        monkeypatch.setattr(conf, '_class_nonconformity', lambda X: (_ for _ in ()).throw(RuntimeError('boom')))
+        with pytest.raises(RuntimeError):
+            conf.predict_set_with_rules(X)
+        assert not hasattr(conf.clf.rule_base, '_scoped_firing_cache')
+
+    def test_a_subclass_with_its_own_confidence_keeps_the_loop(self, calibrated):
+        conf, X, _ = calibrated
+
+        class Sure(cf.ConformalFuzzyClassifier):
+            def _get_rule_confidence(self, rule_idx, score):
+                return 1.0
+
+        sure = copy.copy(conf)
+        sure.__class__ = Sure
+        results = sure.predict_set_with_rules(X, alpha=0.5)
+        assert any(r['rule_contributions'] for r in results)
+        assert all(c['rule_confidence'] == 1.0 for r in results for c in r['rule_contributions'])
+
+    def test_ties_and_odd_firing_strengths_on_a_hand_made_classifier(self):
+        consequents = [0, 1, 2, 1, 0, 5, -1]  # the last two are not classes of the prediction sets
+
+        class Rules:
+            def get_consequents(self):
+                return consequents
+
+        class Stub:
+            rule_base = Rules()
+            classes_ = np.array(['a', 'b', 'c'])
+            nclasses_ = 3
+
+            def predict_membership_class(self, X):
+                return evf._class_beliefs(np.clip(X[:, :5], 0, 1), consequents[:5], 3)
+
+            def predict_proba_rules(self, X, truth_degrees=True):
+                return X
+
+        rng = np.random.default_rng(0)
+        X_cal = np.round(rng.random((60, 7)), 1)
+        y_cal = np.array(['a', 'b', 'c'] * 20)
+        conf = cf.ConformalFuzzyClassifier.__new__(cf.ConformalFuzzyClassifier)
+        conf.estimator, conf.score_type, conf._calibrated, conf._owns_clf = Stub(), 'membership', False, False
+        conf.calibrate(X_cal, y_cal)
+        X = np.round(rng.random((25, 7)), 1)  # equal strengths among rules, and exact zeros
+        X[3, 2] = np.nan
+        X[::5, 1] = 0.0
+        for alpha in (0.05, 0.3, 0.7):
+            fast = conf.predict_set_with_rules(X, alpha=alpha)
+            assert _deep_same(fast, _slow_predict_set_with_rules(conf, X, alpha))
+            assert any(len({c['firing_strength'] for c in r['rule_contributions']}) < len(r['rule_contributions']) for r in fast)
