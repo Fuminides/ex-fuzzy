@@ -524,3 +524,66 @@ def test_one_vs_rest_rules_against_their_class_are_measured_on_the_other_labels(
         observed = int((firing[:, index] * speaks_for[:, index]).sum())
         assert row['base_rate'] == pytest.approx(n_target / len(y))
         assert row['p_value'] == pytest.approx(hypergeom.sf(observed - 1, len(y), n_target, int(totals[index])))
+
+
+def _gathered_monte_carlo(kept, classes, for_class, observed, y_index, n_permutations, rng, chunk):
+    """The Monte Carlo test as its definition reads: permute an index matrix chunk by chunk, gather the labels,
+    and count rule by rule and permutation by permutation (exact for firing that is a multiple of 1/8)."""
+    n_samples = len(y_index)
+    at_least = np.zeros(len(observed))
+    tolerance = 1e-9 * np.maximum(1.0, np.abs(observed))
+    done = 0
+    while done < n_permutations:
+        size = min(chunk, n_permutations - done)
+        order = rng.permuted(np.tile(np.arange(n_samples), (size, 1)), axis=1)
+        for row in order:
+            shuffled = y_index[row]
+            for rule in range(len(observed)):
+                target = shuffled == classes[rule] if for_class[rule] else shuffled != classes[rule]
+                count = float((kept[:, rule] * target).sum())
+                at_least[rule] += count >= observed[rule] - tolerance[rule]
+        done += size
+    return np.log10((1.0 + at_least) / (n_permutations + 1.0))
+
+
+@pytest.mark.parametrize('chunk_rows', [None, 1, 4])
+@pytest.mark.parametrize('n_samples', [9, 40])
+def test_monte_carlo_p_values_equal_the_gathered_permutation_count(monkeypatch, n_samples, chunk_rows):
+    rng = np.random.default_rng(n_samples)
+    n_rules, n_classes = 6, 3
+    kept = rng.integers(0, 9, size=(n_samples, n_rules)) / 8.0
+    kept[rng.random((n_samples, n_rules)) < 0.5] = 0.0
+    y_index = rng.integers(0, n_classes, size=n_samples)
+    y_index[rng.random(n_samples) < 0.2] = -1  # a label the model does not know
+    classes = np.array([0, 1, 2, 0, 1, 2])
+    for_class = np.array([True, True, False, True, False, True])
+    speaks_for = np.where(for_class[None, :], y_index[:, None] == classes[None, :], y_index[:, None] != classes[None, :])
+    observed = (kept * speaks_for).sum(axis=0)
+    chunk = chunk_rows or 25
+    if chunk_rows:
+        monkeypatch.setattr(rp, '_CHUNK_ELEMENTS', 8 * n_samples * chunk_rows)
+    for seed in range(3):
+        stream = np.random.default_rng(seed)
+        got = rp._monte_carlo_log10_p(kept, classes, for_class, observed, y_index, 25, stream)
+        reference = np.random.default_rng(seed)
+        want = _gathered_monte_carlo(kept, classes, for_class, observed, y_index, 25, reference, chunk)
+        assert np.array_equal(got, want)
+        assert stream.bit_generator.state == reference.bit_generator.state
+
+
+@pytest.mark.parametrize('dtype', [np.int64, np.int32, np.int8])
+def test_shuffling_labels_draws_what_shuffling_an_index_matrix_draws(dtype):
+    # The Monte Carlo test relies on NumPy: Generator.permuted draws one bounded integer per element whatever the
+    # items are, so the labels can be shuffled themselves, and the chunk split does not change the stream.
+    rng = np.random.default_rng(0)
+    for n_samples in (1, 2, 17, 300):
+        labels = rng.integers(-1, 5, size=n_samples).astype(dtype)
+        for seed in range(3):
+            by_index, by_label = np.random.default_rng(seed), np.random.default_rng(seed)
+            expected = [labels[by_index.permuted(np.tile(np.arange(n_samples), (size, 1)), axis=1)]
+                        for size in (5, 1, 17)]
+            got = [by_label.permuted(np.tile(labels, (size, 1)), axis=1) for size in (5, 1, 17)]
+            assert all(np.array_equal(a, b) for a, b in zip(expected, got))
+            assert by_index.bit_generator.state == by_label.bit_generator.state
+            whole = np.random.default_rng(seed).permuted(np.tile(labels, (23, 1)), axis=1)
+            assert np.array_equal(np.concatenate(got), whole)

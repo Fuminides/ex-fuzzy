@@ -421,19 +421,30 @@ def _monte_carlo_log10_p(kept: np.ndarray, kept_classes: np.ndarray, kept_for_cl
     at_least = np.zeros(len(observed))
     tolerance = 1e-9 * np.maximum(1.0, np.abs(observed))
     chunk = max(1, min(int(n_permutations), _CHUNK_ELEMENTS // 8 // max(n_samples, 1)))
+    # The firing columns and thresholds of each (label, direction) group are the same in every chunk.
+    groups = []
+    for label in np.unique(kept_classes):
+        by_direction = []
+        for direction in (True, False):
+            rules_of = np.flatnonzero((kept_classes == label) & (kept_for_class == direction))
+            if len(rules_of):
+                by_direction.append((direction, rules_of, kept[:, rules_of].T,
+                                     (observed[rules_of] - tolerance[rules_of])[:, None]))
+        groups.append((label, by_direction))
+    # The labels themselves are shuffled, as int64 (NumPy's shuffle has a fast path for 8-byte items). Generator.permuted
+    # draws one bounded integer per element whatever the items are, so this is the permutation of an index matrix
+    # followed by a gather, with the same stream (the generator ends in the same state).
+    rows = np.tile(np.asarray(y_index, dtype=np.int64), (chunk, 1))
     done = 0
     while done < n_permutations:
         size = min(chunk, int(n_permutations) - done)
-        permuted = y_index[rng.permuted(np.tile(np.arange(n_samples), (size, 1)), axis=1)]  # size x samples
-        for label in np.unique(kept_classes):
+        permuted = rng.permuted(rows[:size], axis=1)  # size x samples
+        for label, by_direction in groups:
             is_label = permuted == label
-            for direction in (True, False):
-                rules_of = np.flatnonzero((kept_classes == label) & (kept_for_class == direction))
-                if len(rules_of) == 0:
-                    continue
+            for direction, rules_of, columns, threshold in by_direction:
                 target = is_label if direction else ~is_label
-                counts = kept[:, rules_of].T @ target.T.astype(float)  # rules x permutations
-                at_least[rules_of] += (counts >= (observed[rules_of] - tolerance[rules_of])[:, None]).sum(axis=1)
+                counts = columns @ target.T.astype(float)  # rules x permutations
+                at_least[rules_of] += (counts >= threshold).sum(axis=1)
         done += size
     return np.log10((1.0 + at_least) / (int(n_permutations) + 1.0))
 
