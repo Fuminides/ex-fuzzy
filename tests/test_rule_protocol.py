@@ -693,3 +693,46 @@ def test_evidence_fires_the_rules_once_and_takes_a_firing_matrix(wine, partition
         rp.rule_evidence(model, X, y, firing=model.firing(X)[:-1])
     with pytest.raises(ValueError):
         rp.rule_report(model, X, y, firing=model.firing(X)[:, :-1])
+
+
+def test_a_firing_handed_in_with_another_layout_gives_the_same_report_and_evidence(wine, partitions):
+    """A column-major firing matrix, one cut out of a larger array and a list are read as the model's own matrix."""
+    X, y = wine
+    models = (ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions),
+              ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=0).fit(X, y)))
+    for model in models:
+        firing = model.firing(X)
+        report = rp.rule_report(model, X, y)
+        evidence = rp.rule_evidence(model, X, y, n_permutations=49, random_state=0)
+        larger = np.zeros((len(X) + 3, firing.shape[1] + 2))
+        larger[2:-1, 1:-1] = firing
+        for given in (np.asfortranarray(firing), larger[2:-1, 1:-1], firing.tolist()):
+            assert rp.rule_report(model, X, y, firing=given) == report
+            assert rp.rule_evidence(model, X, y, n_permutations=49, random_state=0, firing=given) == evidence
+        for given in (np.asfortranarray(firing), larger[2:-1, 1:-1]):
+            checked = rp._checked_firing(model, given, len(X))
+            assert checked.flags.c_contiguous and np.array_equal(checked, firing)
+        assert rp._checked_firing(model, firing, len(X)) is firing  # the model's own matrix is not copied
+
+
+def test_the_blocks_of_a_firing_handed_in_lie_in_memory_of_their_own(wine, monkeypatch):
+    """A block cut from the whole matrix starts at another alignment than a block that was just fired, and some BLAS
+    round differently for it: the products get a copy, as they got a fresh block before the firing was shared."""
+    X, y = wine
+    model = ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=0).fit(X, y))
+    firing = model.firing(X)
+    scores = model.decision_scores(X)
+    (start, stop, whole), = rp._firing_blocks(model, X, firing)
+    assert (start, stop) == (0, len(X)) and whole is firing  # one block: the matrix itself, no copy
+    assert model._scores_from(firing).tolist() == scores.tolist()
+
+    monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * len(model.rule_base.get_rules()) * 30)  # blocks of 30 samples
+    blocks = list(rp._firing_blocks(model, X, firing))
+    assert len(blocks) == -(-len(X) // 30)
+    for start, stop, block in blocks:
+        assert block.base is None and block.flags.c_contiguous and np.array_equal(block, firing[start:stop])
+    multiplied = []
+    product = model.mixture.scores
+    monkeypatch.setattr(model.mixture, 'scores', lambda block: multiplied.append(block) or product(block))
+    assert model._scores_from(firing).tolist() == scores.tolist()
+    assert len(multiplied) == len(blocks) and all(block.base is None for block in multiplied)

@@ -552,11 +552,13 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 
 
     def _scores_from(self, firing: np.ndarray) -> np.ndarray:
-        """``decision_scores`` of a firing matrix, over the same blocks of samples (so BLAS receives the same shapes)."""
+        """``decision_scores`` of a firing matrix, over the same blocks of samples. Each block is copied, so that BLAS
+        receives what ``decision_scores`` gives it: an array of that shape in memory of its own (a slice of the whole
+        matrix starts at another alignment, and some BLAS round differently for it)."""
         rows = rl.FIRING_BLOCK_BYTES // (8 * max(len(self.rule_base.get_rules()), 1))
         if rows >= firing.shape[0]:
             return self.mixture.scores(firing)
-        return np.concatenate([self.mixture.scores(firing[start:stop])
+        return np.concatenate([self.mixture.scores(np.array(firing[start:stop]))
                                for start, stop in rl._block_bounds(firing.shape[0], rows)])
 
 

@@ -372,18 +372,23 @@ def _checked_firing(model: rule_import.RuleBasedClassifier, firing, n_samples: i
     shape = (n_samples, len(model.rule_base.get_rules()))
     if firing.shape != shape:
         raise ValueError(f'firing has shape {firing.shape}; this model and these samples give {shape}.')
-    return firing
+    # Row-major and in one piece, as the model's own firing is: the matrix products then take the same route.
+    return np.ascontiguousarray(firing)
 
 
 def _firing_blocks(model: rule_import.RuleBasedClassifier, X, firing=None):
     """The firing matrix in blocks of samples of about ``rules.FIRING_BLOCK_BYTES``: ``(start, stop, block)``.
-    A ``firing`` matrix already computed is cut into the same blocks instead of firing the rules."""
+    A ``firing`` matrix already computed is cut into the same blocks instead of firing the rules; a block that is
+    not the whole matrix is copied, so that it lies in memory of its own as a block that was just fired does."""
     X = _array(X)
     rows = max(1, rl.FIRING_BLOCK_BYTES // (8 * max(len(model.rule_base.get_rules()), 1)))
     for start in range(0, X.shape[0], rows):
         stop = min(start + rows, X.shape[0])
-        yield start, stop, (np.asarray(_firing(model, X[start:stop]), dtype=float) if firing is None
-                            else firing[start:stop])
+        if firing is None:
+            block = np.asarray(_firing(model, X[start:stop]), dtype=float)
+        else:
+            block = firing if stop - start == X.shape[0] else np.array(firing[start:stop])
+        yield start, stop, block
 
 
 def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray,
