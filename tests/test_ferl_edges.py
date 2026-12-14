@@ -1791,3 +1791,38 @@ def test_a_fit_computes_the_membership_table_once(split_mode, metric, monkeypatc
     model = FERL(**_prune_kwargs(split_mode, metric, "soft", max_rules=8)).fit(X, y)
     assert model.tree_rules > 3
     assert len(built) == 1
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_a_fit_does_not_start_from_a_membership_table_the_model_carries(split_mode, metric):
+    # A model saved by a version that kept the table of the last array it was asked about still carries it.
+    X, y, _, _ = _pruning_data()
+    X_other, y_other = _gini_data(len(X), 8)
+    kwargs = _prune_kwargs(split_mode, metric, "soft", max_rules=8)
+    expected = FERL(**kwargs).fit(X_other, y_other)
+
+    model = FERL(**kwargs).fit(X, y)
+    model._membership_cache = ferl_module._membership_table(model.fuzzy_partitions_, X)
+    model.fit(X_other, y_other)
+    assert _tree_state(model) == _tree_state(expected)
+    assert _learned_sets(model) == _learned_sets(expected)
+    np.testing.assert_array_equal(model.predict_proba(X_other), expected.predict_proba(X_other))
+    assert len(model._membership_cache) == 0 and model._membership_source is None
+
+
+def test_during_a_fit_the_membership_table_is_served_for_the_training_array_alone():
+    X, y, _, _ = _pruning_data()
+    model = FERL(**_prune_kwargs("fixed", "cci", "soft")).fit(X, y)
+    other = np.random.default_rng(2).random(X.shape)
+    model._membership_source = X                                          # as inside fit
+    try:
+        kept = model._get_cached_memberships(X)
+        assert model._get_cached_memberships(X) is kept                   # the training array: one table, served again
+        fresh = model._get_cached_memberships(other)                      # another array of its shape: a table of its own
+        assert fresh is not kept
+        np.testing.assert_array_equal(fresh[1][0], model.fuzzy_partitions_[1][0].membership(other[:, 1]))
+        assert model._get_cached_memberships(X.copy()) is not kept        # an equal copy is still another array
+        assert model._get_cached_memberships(X) is kept
+    finally:
+        model._membership_cache = {}
+        model._membership_source = None
