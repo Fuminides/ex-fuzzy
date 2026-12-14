@@ -333,7 +333,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         if n_gen < 0 or pop_size < 2 or patience < 1:
             raise ValueError("n_gen must be non-negative, pop_size at least 2 and patience at least 1.")
 
-    def _feature_scores(self, X, y_index, seed):
+    def _feature_scores(self, X, y_index, seed, discrete=None):
         if callable(self.feature_selector):
             return np.asarray(self.feature_selector(X, y_index), dtype=float)
         if self.feature_selector == 'f_classif':
@@ -341,8 +341,31 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             scores = f_classif(X, y_index)[0]
             return np.nan_to_num(scores, nan=0.0, posinf=np.finfo(float).max)
         from sklearn.feature_selection import mutual_info_classif
-        discrete = utils.detect_categorical_mask(X) > 0
+        if discrete is None:
+            discrete = utils.detect_categorical_mask(X) > 0
         return mutual_info_classif(X, y_index, discrete_features=discrete, random_state=seed)
+
+    def _class_feature_scores(self, X, y_index, n_classes, seed):
+        """One-vs-rest feature scores of every class."""
+        mutual_info = not callable(self.feature_selector) and self.feature_selector == 'mutual_info'
+        discrete = utils.detect_categorical_mask(X) > 0 if mutual_info else None   # depends on X only
+        scores = []
+        for c in range(n_classes):
+            target = (y_index == c).astype(int)
+            if mutual_info and n_classes == 2 and c == 1:
+                # Class 1 against the rest is the complement of class 0 against the rest. For a continuous column
+                # the estimator computes the same radii and counts and draws the same noise, so class 0's scores
+                # stand. A discrete column sums its contingency terms in another order and is computed again; that
+                # call draws no random numbers.
+                from sklearn.feature_selection import mutual_info_classif
+                score = scores[0].copy()
+                if discrete.any():
+                    score[discrete] = mutual_info_classif(X[:, discrete], target, discrete_features=True,
+                                                          random_state=seed)
+                scores.append(score)
+            else:
+                scores.append(self._feature_scores(X, target, seed, discrete))
+        return scores
 
     def fit(self, X, y, n_gen: int = None, pop_size: int = None, checkpoints: int = 0, **kwargs):
         """
@@ -409,8 +432,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         capped = self.max_features_ is not None and X.shape[1] > self.max_features_
         if capped and self.feature_selection == 'per_class':
             self.class_features_ = []
-            for c in range(n_classes):
-                scores = self._feature_scores(X, (y_index == c).astype(int), score_seed)
+            for scores in self._class_feature_scores(X, y_index, n_classes, score_seed):
                 order = np.argsort(-scores, kind='stable')[:self.max_features_]
                 self.class_features_.append(np.sort(order))
             self.selected_features_ = np.unique(np.concatenate(self.class_features_))

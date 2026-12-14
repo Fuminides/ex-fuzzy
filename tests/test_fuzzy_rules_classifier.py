@@ -352,3 +352,117 @@ def test_rule_form_is_exact_over_the_input_columns(rule_mode):
     assert report["size"]["n_rules"] == model.n_rules_
     loaded = rule_import.load_rule_classifier(rule_import.save_rule_classifier(imported))
     np.testing.assert_array_equal(loaded.predict_proba(probes), imported.predict_proba(probes))
+
+
+def _mixed_task(n=240, n_columns=14, n_classes=3, seed=0):
+    """Continuous, two-valued and four-valued columns that carry a little of the label."""
+    rng = np.random.default_rng(seed)
+    signal = rng.normal(size=n)
+    columns = []
+    for j in range(n_columns):
+        values = signal * (0.8 if j % 3 == 0 else 0.1) + rng.normal(size=n)
+        if j % 3 == 1:
+            values = (values > np.median(values)).astype(float)
+        elif j % 3 == 2:
+            values = np.digitize(values, np.quantile(values, [0.25, 0.5, 0.75])).astype(float)
+        columns.append(values)
+    labels = np.digitize(signal, np.quantile(signal, np.linspace(0, 1, n_classes + 1)[1:-1]))
+    return np.column_stack(columns), labels
+
+
+def _one_vs_rest_mutual_information(X, y, seed):
+    """The per-class feature scores of a fit, each class computed on its own as the estimator defines them."""
+    from sklearn.feature_selection import mutual_info_classif
+    score_seed = int(np.random.default_rng(seed).integers(2 ** 31 - 1))
+    discrete = utils.detect_categorical_mask(X) > 0
+    return [mutual_info_classif(X, (np.unique(y, return_inverse=True)[1] == c).astype(int),
+                                discrete_features=discrete, random_state=score_seed)
+            for c in range(len(np.unique(y)))]
+
+
+@pytest.mark.parametrize('n_classes', [2, 3, 4])
+def test_class_features_are_the_top_mutual_information_columns_of_each_class(n_classes):
+    X, y = _mixed_task(n_classes=n_classes)
+    model = FuzzyRulesClassifier(max_features=4, n_gen=2, pop_size=10, random_state=1).fit(X, y)
+
+    for features, scores in zip(model.class_features_, _one_vs_rest_mutual_information(X, y, 1)):
+        np.testing.assert_array_equal(features, np.sort(np.argsort(-scores, kind='stable')[:4]))
+
+
+@pytest.mark.parametrize('n_classes', [2, 3])
+def test_categorical_columns_are_detected_once_per_fit(monkeypatch, n_classes):
+    X, y = _mixed_task(n_classes=n_classes)
+    detected_on = []
+    original = utils.detect_categorical_mask
+
+    def spy(data, *args, **kwargs):
+        detected_on.append(np.shape(data)[1])
+        return original(data, *args, **kwargs)
+
+    monkeypatch.setattr(utils, 'detect_categorical_mask', spy)
+    FuzzyRulesClassifier(max_features=4, n_gen=2, pop_size=10, random_state=0).fit(X, y)
+
+    assert detected_on.count(X.shape[1]) == 1       # the later calls see only the selected columns
+
+
+def _task_of_columns(kind, n=430, n_columns=12, seed=0, rare=False):
+    """Two classes; the columns are all continuous, all whole-numbered (so categorical), or a mix."""
+    rng = np.random.default_rng(seed)
+    signal = rng.normal(size=n)
+    columns = []
+    for j in range(n_columns):
+        values = signal * (0.8 if j % 3 == 0 else 0.1) + rng.normal(size=n)
+        if kind == 'discrete' or (kind == 'mixed' and j % 2):
+            values = np.digitize(values, np.quantile(values, [0.3, 0.6])).astype(float)
+        elif kind == 'five_levels':
+            values = np.digitize(values, np.quantile(values, [0.2, 0.4, 0.6, 0.8])).astype(float)
+        columns.append(values)
+    labels = (signal > np.quantile(signal, 0.4)).astype(int)
+    if rare:
+        labels = np.zeros(n, dtype=int)
+        labels[[5, 9]] = 1
+    return np.column_stack(columns), labels
+
+
+@pytest.mark.parametrize('kind', ['continuous', 'discrete', 'mixed', 'five_levels'])
+@pytest.mark.parametrize('rare', [False, True])
+@pytest.mark.parametrize('seed', [0, 1])
+def test_two_class_feature_scores_equal_the_estimators_one_vs_rest_scores_bit_for_bit(kind, rare, seed):
+    """The second class's scores reuse the first class's continuous columns: the same bits as a full call.
+
+    The five-level columns are ones whose scores differ in the last bit between a labelling and its complement, so
+    reusing the first class's scores for the discrete columns too would be caught."""
+    from sklearn.feature_selection import mutual_info_classif
+    X, y = _task_of_columns(kind, seed=seed, rare=rare)
+    model = FuzzyRulesClassifier(max_features=4)
+    discrete = utils.detect_categorical_mask(X) > 0
+
+    got = model._class_feature_scores(X, y, 2, 123 + seed)
+
+    for c in range(2):
+        full = mutual_info_classif(X, (y == c).astype(int), discrete_features=discrete, random_state=123 + seed)
+        np.testing.assert_array_equal(got[c], full)
+    # the two facts the reuse rests on, stated on scikit-learn itself
+    first = mutual_info_classif(X, (y == 0).astype(int), discrete_features=discrete, random_state=9)
+    second = mutual_info_classif(X, (y == 1).astype(int), discrete_features=discrete, random_state=9)
+    np.testing.assert_array_equal(first[~discrete], second[~discrete])
+    if discrete.any():
+        alone = mutual_info_classif(X[:, discrete], (y == 1).astype(int), discrete_features=True, random_state=9)
+        np.testing.assert_array_equal(alone, second[discrete])
+
+
+def test_a_callable_selector_is_called_once_per_class_and_never_reused():
+    X, y = _mixed_task(n_classes=2)
+    calls = []
+
+    def selector(data, labels):
+        calls.append(labels.copy())
+        return np.cos(np.arange(data.shape[1]) * (1 + 4 * labels[0]))
+
+    model = FuzzyRulesClassifier(max_features=4, feature_selector=selector, n_gen=2, pop_size=10).fit(X, y)
+
+    assert len(calls) == 2 and np.array_equal(calls[0], 1 - calls[1])
+    assert not np.array_equal(model.class_features_[0], model.class_features_[1])
+    for c in range(2):
+        scores = np.cos(np.arange(X.shape[1]) * (1 + 4 * (y == c)[0]))
+        np.testing.assert_array_equal(model.class_features_[c], np.sort(np.argsort(-scores, kind='stable')[:4]))
