@@ -414,7 +414,11 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         A sample whose split feature is unobserved sends half of its weight
         down each branch, so leaf weights still sum to its total routing mass.
         """
-        xf = X[:, node["f"]]
+        missing = None if observed is None else ~observed[:, node["f"]]
+        return self._route(node, X[:, node["f"]], missing)
+
+    def _route(self, node, xf, missing):
+        """:meth:`_split` on the split feature's values ``xf`` and the mask ``missing`` of its unobserved cells."""
         ml = _ramp(xf, node["center"], node["h"])
         if self.bounded_support:
             lo, hi = node["lo"], node["hi"]
@@ -423,20 +427,38 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
             left, right = ml * gate, (1.0 - ml) * gate
         else:
             left, right = ml, 1.0 - ml
-        if observed is not None:
-            missing = ~observed[:, node["f"]]
-            if missing.any():
-                left = np.where(missing, 0.5, left)
-                right = np.where(missing, 0.5, right)
+        if missing is not None and missing.any():
+            left = np.where(missing, 0.5, left)
+            right = np.where(missing, 0.5, right)
         return left, right
 
-    def _accumulate(self, node, X, m, out, observed):
+    def _descend(self, node, X, rows, m, observed, nan_rows):
+        """
+        ``(child, rows, m)`` of the two branches of an internal node, for the rows with ``m`` and their weights.
+
+        Only rows with a nonzero path weight go on: a row with ``m == 0`` has weight ``0.0 * left == 0.0`` in
+        every descendant (the routing weights are finite and non-negative), which adds nothing to a leaf's total.
+        Rows with a NaN cell (``nan_rows``, unmasked NaN propagates through ``0.0 * nan``) are never dropped.
+        """
+        f = node["f"]
+        left, right = self._route(node, X[rows, f], None if observed is None else ~observed[rows, f])
+        for child, share in ((node["L"], m * left), (node["R"], m * right)):
+            keep = share != 0.0
+            if nan_rows is not None:
+                keep |= nan_rows[rows]
+            yield child, rows[keep], share[keep]
+
+    @staticmethod
+    def _nan_rows(X):
+        nan_rows = np.isnan(X).any(axis=1)
+        return nan_rows if nan_rows.any() else None
+
+    def _accumulate(self, node, X, rows, m, out, observed, nan_rows):
         if node["leaf"]:
-            out += m[:, None] * node["dist"]
+            out[rows] += m[:, None] * node["dist"]
             return
-        left, right = self._split(node, X, observed)
-        self._accumulate(node["L"], X, m * left, out, observed)
-        self._accumulate(node["R"], X, m * right, out, observed)
+        for child, child_rows, child_m in self._descend(node, X, rows, m, observed, nan_rows):
+            self._accumulate(child, X, child_rows, child_m, out, observed, nan_rows)
 
     def predict_proba(self, X, observed_mask=None) -> np.ndarray:
         """
@@ -458,7 +480,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         X, observed = self._prepare(X, observed_mask)
         C = len(self.classes_)
         out = np.zeros((len(X), C))
-        self._accumulate(self.root_, X, np.ones(len(X)), out, observed)
+        self._accumulate(self.root_, X, np.arange(len(X)), np.ones(len(X)), out, observed, self._nan_rows(X))
         s = out.sum(1)
         out[s <= EPS] = 1.0 / C
         return out / out.sum(1, keepdims=True)
@@ -477,13 +499,15 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         from .rule_import import import_deep_ferl
         return import_deep_ferl(self, feature_names=feature_names)
 
-    def _collect(self, node, X, m, name, acc, observed):
+    def _collect(self, node, X, rows, m, name, acc, observed, nan_rows):
         if name != "r":
-            acc.append((name, m, node["dist"], node["support"]))
+            full = np.zeros(len(X))                              # rows that stopped have weight 0.0 from here down
+            full[rows] = m
+            acc.append((name, full, node["dist"], node["support"]))
         if not node["leaf"]:
-            left, right = self._split(node, X, observed)
-            self._collect(node["L"], X, m * left, name + "_0", acc, observed)
-            self._collect(node["R"], X, m * right, name + "_1", acc, observed)
+            for suffix, (child, child_rows, child_m) in zip(
+                    ("_0", "_1"), self._descend(node, X, rows, m, observed, nan_rows)):
+                self._collect(child, X, child_rows, child_m, name + suffix, acc, observed, nan_rows)
 
     def node_activation_matrix(self, X, observed_mask=None):
         """
@@ -498,7 +522,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         """
         X, observed = self._prepare(X, observed_mask)
         acc = []
-        self._collect(self.root_, X, np.ones(len(X)), "r", acc, observed)
+        self._collect(self.root_, X, np.arange(len(X)), np.ones(len(X)), "r", acc, observed, self._nan_rows(X))
         if not acc:
             return (np.zeros((len(X), 0)), np.zeros((0, len(self.classes_))), [],
                     np.zeros(0))
