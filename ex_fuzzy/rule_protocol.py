@@ -137,12 +137,12 @@ def _summary(values: list) -> dict:
 # One model on one evaluation set
 # ----------------------------------------------------------------------------------------------------------
 
-def _predictive(model: rule_import.RuleBasedClassifier, X, y: np.ndarray, y_index: np.ndarray) -> dict:
+def _predictive(model: rule_import.RuleBasedClassifier, fired, y: np.ndarray, y_index: np.ndarray) -> dict:
     from sklearn.metrics import log_loss, roc_auc_score
 
     classes = model.classes_
-    predicted = np.asarray(model.predict(X))
-    proba = np.asarray(model.predict_proba(X), dtype=float)
+    predicted = np.asarray(model._predict_of(fired))
+    proba = np.asarray(model._proba_of(fired), dtype=float)
     known = y_index >= 0
     present = [c for c in range(len(classes)) if np.any(y_index == c)]
 
@@ -195,10 +195,25 @@ def _coverage(firing: np.ndarray) -> dict:
         fuzzy_overlap=float(firing.sum(axis=1)[covered].mean()) if n_covered else 0.0)
 
 
-def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, firing: np.ndarray) -> list:
+class _FiredRuleBase:
+    """A rule base whose firing strengths on the samples under evaluation are already computed: what
+    ``eval_rules.evalRuleBase`` asks it to fire it gets from them, and everything else from the rule base."""
+
+    def __init__(self, rule_base, raw_firing: np.ndarray):
+        self._rule_base, self._raw_firing = rule_base, raw_firing
+
+    def compute_firing_strengths(self, X, precomputed_truth=None) -> np.ndarray:
+        return self._raw_firing
+
+    def __getattr__(self, name):
+        return getattr(self._rule_base, name)
+
+
+def _rule_rows(model: rule_import.RuleBasedClassifier, fired, y_index: np.ndarray) -> list:
     rules_list = model.rule_base.get_rules()
     if not rules_list:
         return []
+    firing = fired.matrix
     additive = model.mixture is not None
     consequents = np.asarray(model.rule_base.get_consequents(), dtype=int)
     class_indexes = _rule_class_indexes(model)
@@ -207,7 +222,7 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
 
     coverage = firing.mean(axis=0)
     if np.array_equal(class_indexes, consequents) and for_class.all():
-        evaluator = eval_rules.evalRuleBase(model.rule_base, model.prepare_inputs(X), y_index)
+        evaluator = eval_rules.evalRuleBase(_FiredRuleBase(model.rule_base, fired.raw), fired.prepared, y_index)
         support = np.asarray(evaluator.compute_pattern_support(), dtype=float)
         confidence = np.asarray(evaluator.compute_pattern_confidence(), dtype=float)
     else:
@@ -220,12 +235,12 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
         confidence = np.divide(matched, totals, out=np.zeros_like(matched), where=totals > 0)
 
     if isinstance(model, rule_import.OneVsRestRuleClassifier):
-        importance_name, importance = model.rule_importance(X)
+        importance_name, importance = model._importance_of(fired.members)
     elif additive:
         importance = coverage * np.abs(np.asarray(model.mixture.coef_, dtype=float)).mean(axis=1)
         importance_name = 'mean_abs_contribution'
     else:
-        winners = np.asarray(model.explainable_predict(X)[1], dtype=int)
+        winners = model._winners_of(fired)
         importance = np.bincount(winners[winners >= 0], minlength=len(rules_list)) / firing.shape[0]
         importance_name = 'win_share'
 
@@ -247,7 +262,7 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, f
     return rows
 
 
-def rule_report(model, X, y, per_rule: bool = True) -> dict:
+def rule_report(model, X, y, per_rule: bool = True, firing=None) -> dict:
     """
     Size, predictive quality, coverage and per-rule evaluation of one fitted rule model on ``(X, y)``.
 
@@ -257,6 +272,9 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
         y: their labels, in the model's label space (``classes_``).
         per_rule: if False, the ``rules`` list is left out (it has one row per rule, which is long for an
             imported ensemble).
+        firing: the model's firing matrix on ``X``, if the caller has it (``RuleBasedClassifier.firing(X)`` of the
+            model given, which must then be a ``RuleBasedClassifier``): the report uses it instead of firing the
+            rules. It must be exactly what that call returns; the report is the same either way.
 
     Returns:
         dict with:
@@ -319,7 +337,9 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
     lookup = {label: index for index, label in enumerate(model.classes_.tolist())}
     y_index = np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
 
-    firing = _firing(model, X)
+    # The rules fire once, and the predictions, probabilities, coverage, support, confidence and importance of the
+    # rules are derived from that one firing.
+    fired = model._fire(X, _checked_firing(model, firing, n_samples))
     report = dict(
         inference=_inference_kind(model),
         link=model.link if model.mixture is not None else None,
@@ -327,10 +347,10 @@ def rule_report(model, X, y, per_rule: bool = True) -> dict:
         n_samples=int(n_samples),
         n_classes=int(model.nclasses_),
         size=model.complexity(),
-        predictive=_predictive(model, X, y, y_index),
-        coverage=_coverage(firing))
+        predictive=_predictive(model, fired, y, y_index),
+        coverage=_coverage(fired.matrix))
     if per_rule:
-        report['rules'] = _rule_rows(model, X, y_index, firing)
+        report['rules'] = _rule_rows(model, fired, y_index)
     return report
 
 
@@ -344,17 +364,30 @@ def _labels_index(model: rule_import.RuleBasedClassifier, y) -> np.ndarray:
     return np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
 
 
-def _firing_blocks(model: rule_import.RuleBasedClassifier, X):
-    """The firing matrix in blocks of samples of about ``rules.FIRING_BLOCK_BYTES``: ``(start, stop, block)``."""
+def _checked_firing(model: rule_import.RuleBasedClassifier, firing, n_samples: int):
+    """The firing matrix a caller gave, as an array, or None; it must have a row per sample and a column per rule."""
+    if firing is None:
+        return None
+    firing = np.asarray(firing, dtype=float)
+    shape = (n_samples, len(model.rule_base.get_rules()))
+    if firing.shape != shape:
+        raise ValueError(f'firing has shape {firing.shape}; this model and these samples give {shape}.')
+    return firing
+
+
+def _firing_blocks(model: rule_import.RuleBasedClassifier, X, firing=None):
+    """The firing matrix in blocks of samples of about ``rules.FIRING_BLOCK_BYTES``: ``(start, stop, block)``.
+    A ``firing`` matrix already computed is cut into the same blocks instead of firing the rules."""
     X = _array(X)
     rows = max(1, rl.FIRING_BLOCK_BYTES // (8 * max(len(model.rule_base.get_rules()), 1)))
     for start in range(0, X.shape[0], rows):
         stop = min(start + rows, X.shape[0])
-        yield start, stop, np.asarray(_firing(model, X[start:stop]), dtype=float)
+        yield start, stop, (np.asarray(_firing(model, X[start:stop]), dtype=float) if firing is None
+                            else firing[start:stop])
 
 
 def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray,
-                     keep_fired: bool = False) -> dict:
+                     keep_fired: bool = False, firing=None) -> dict:
     """The sums the enrichment statistics need, accumulated over blocks of samples.
 
     ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test); with ``keep_fired``
@@ -368,7 +401,7 @@ def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndar
     covered = np.zeros(n_rules, dtype=np.int64)
     crisp = np.ones(n_rules, dtype=bool)
     kept, fired = [], []
-    for start, stop, block in _firing_blocks(model, X):
+    for start, stop, block in _firing_blocks(model, X, firing):
         labels = y_index[start:stop]
         onehot = np.zeros((stop - start, n_classes))
         known = labels >= 0
@@ -456,7 +489,7 @@ def _monte_carlo_log10_p(kept: np.ndarray, kept_classes: np.ndarray, kept_for_cl
 
 
 def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDENCE_PERMUTATIONS,
-                  max_kept_entries: int = _CHUNK_ELEMENTS, random_state=None) -> dict:
+                  max_kept_entries: int = _CHUNK_ELEMENTS, random_state=None, firing=None) -> dict:
     """
     Tests, for every rule, whether the samples it fires on hold more of its class than chance would give.
 
@@ -485,6 +518,9 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
         max_kept_entries: largest ``samples x fuzzy rules`` firing matrix kept for the Monte Carlo test;
             above it the fuzzy rules get no p-value (``p_method`` 'none') and the result says why.
         random_state: seed of the permutations.
+        firing: the model's firing matrix on ``X``, if the caller has it (``RuleBasedClassifier.firing(X)`` of the
+            model given, which must then be a ``RuleBasedClassifier``): the test uses it instead of firing the
+            rules. It must be exactly what that call returns; the result is the same either way.
 
     Returns:
         dict with:
@@ -523,6 +559,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
         raise ValueError(f'X has {n_samples} samples and y {len(y_index)}; both must be the same, and not empty.')
     rules_list = model.rule_base.get_rules()
     n_rules = len(rules_list)
+    firing = _checked_firing(model, firing, n_samples)
 
     # The Monte Carlo test needs the whole firing column of every fuzzy rule. When every column fits, one pass
     # keeps them all; otherwise a first pass finds the fuzzy rules and a second keeps theirs, if they fit.
@@ -530,7 +567,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
     # The samples covered by a significant rule are read off the first pass's ``firing > 0``, a byte per entry, which
     # is kept when it takes no more bytes than ``max_kept_entries`` floats; above that a last pass fires the model again.
     keep_fired = n_samples * n_rules <= 8 * max_kept_entries
-    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all), keep_fired=keep_fired)
+    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all), keep_fired=keep_fired, firing=firing)
     fired_matrix = sums['fired']
     fuzzy = ~sums['crisp'] & (sums['covered'] > 0)
     skipped = None
@@ -542,7 +579,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
                    f'{max_kept_entries}: their Monte Carlo test was not run.')
         fuzzy = np.zeros(n_rules, dtype=bool)
     elif fuzzy.any():
-        sums = _enrichment_sums(model, X, y_index, keep=fuzzy)
+        sums = _enrichment_sums(model, X, y_index, keep=fuzzy, firing=firing)
     kept_rules = fuzzy
 
     class_indexes, for_class = sums['class_indexes'], sums['for_class']
@@ -577,7 +614,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
             fired = fired_matrix[:, significant].any(axis=1)
         else:
             fired = np.zeros(n_samples, dtype=bool)
-            for start, stop, block in _firing_blocks(model, X):
+            for start, stop, block in _firing_blocks(model, X, firing):
                 fired[start:stop] = (block[:, significant] > 0).any(axis=1)
         coverage_significant = float(fired.mean())
 

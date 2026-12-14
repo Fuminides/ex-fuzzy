@@ -328,3 +328,76 @@ def test_forest_probabilities_stay_probabilities_after_rounding():
     np.testing.assert_allclose(proba, forest.predict_proba(X), atol=1e-12)
     from ex_fuzzy import rule_protocol
     assert np.isfinite(rule_protocol.rule_report(imported, X, y, per_rule=False)['predictive']['log_loss'])
+
+
+def _protocol_models(X, y):
+    """One model of each kind of inference the protocol's entry points serve."""
+    from sklearn.multiclass import OneVsRestClassifier
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    tree = DecisionTreeClassifier(max_leaf_nodes=9, random_state=0).fit(X, y)
+    ordered, _ = ri.rule_base_from_intervals(
+        [({0: (-np.inf, 12.5)}, 0), ({6: (-np.inf, 1.5), 0: (12.5, np.inf)}, 1), ({6: (1.5, np.inf)}, 2)],
+        n_features=X.shape[1], n_classes=3, ordered=True, class_priors=[0.2, 0.5, 0.3])
+    members = [GradientBoostingClassifier(n_estimators=3, max_depth=2, random_state=0)]
+    interval_type2 = ex_fuzzy.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=fs.FUZZY_SETS.t2)
+    interval_type2.fit(X, y, n_gen=3, pop_size=10, random_state=0)
+    return dict(
+        tree=ri.import_tree(tree),
+        decision_list=ri.RuleBasedClassifier(ordered),
+        snapped_tree=ri.import_tree(tree, X=X, y=y, partitions=partitions),
+        boosting=ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=0).fit(X, y)),
+        forest=ri.as_rule_classifier(RandomForestClassifier(n_estimators=4, max_depth=3, random_state=0).fit(X, y)),
+        ovr_trees=ri.as_rule_classifier(OneVsRestClassifier(DecisionTreeClassifier(max_depth=2, random_state=0)).fit(X, y)),
+        ovr_boosting=ri.as_rule_classifier(OneVsRestClassifier(members[0]).fit(X, y)),
+        interval_type2=ri.as_rule_classifier(interval_type2),
+    )
+
+
+@pytest.mark.parametrize('blocks', [False, True])
+def test_protocol_entry_points_equal_the_public_methods(wine, monkeypatch, blocks):
+    X, y = wine
+    models = _protocol_models(X, y)
+    probes = np.vstack([X, X * 1.1 - 0.3])
+    if blocks:
+        monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * 40)  # a few samples per block
+    for name, model in models.items():
+        fired = model._fire(probes)
+        assert np.array_equal(fired.matrix, model.firing(probes)), name
+        predicted, proba = model._predict_of(fired), model._proba_of(fired)
+        assert predicted.dtype == model.predict(probes).dtype and np.array_equal(predicted, model.predict(probes)), name
+        assert proba.dtype == model.predict_proba(probes).dtype and np.array_equal(proba, model.predict_proba(probes)), name
+        if model.mixture is not None:
+            assert np.array_equal(model._scores_of(fired), model.decision_scores(probes)), name
+        elif not isinstance(model, ri.OneVsRestRuleClassifier):
+            assert np.array_equal(model._winners_of(fired), model.explainable_predict(probes)[1]), name
+        # A caller that has the firing matrix hands it in.
+        again = model._fire(probes, firing=model.firing(probes))
+        assert np.array_equal(model._predict_of(again), predicted) and np.array_equal(model._proba_of(again), proba), name
+
+
+def test_one_vs_rest_importance_comes_from_each_member_alone(wine):
+    X, y = wine
+    for name in ('ovr_trees', 'ovr_boosting'):
+        model = _protocol_models(X, y)[name]
+        per_member = []
+        for member in model.members:  # what each member says on its own, through its public methods
+            if member.mixture is not None:
+                per_member.append(member.firing(X).mean(axis=0) * np.abs(member.mixture.coef_).mean(axis=1))
+            else:
+                winners = np.asarray(member.explainable_predict(X)[1], dtype=int)
+                n_rules = len(member.rule_base.get_rules())
+                per_member.append(np.bincount(winners[winners >= 0], minlength=n_rules) / len(winners))
+        expected = np.array([per_member[k][index] for k, index in model.member_rule_])
+        kind, values = model.rule_importance(X)
+        assert kind in ('win_share', 'mean_abs_contribution') and np.array_equal(values, expected)
+        assert np.array_equal(model._importance_of(model._fire(X).members)[1], expected)
+
+
+def test_a_model_without_rules_still_answers_the_protocol(wine):
+    X, y = wine
+    master, _ = ri.rule_base_from_intervals([({}, 1)], n_features=X.shape[1], n_classes=3, class_priors=[0.1, 0.7, 0.2])
+    model = ri.RuleBasedClassifier(master)
+    fired = model._fire(X)
+    assert fired.matrix.shape == (len(X), 0)
+    assert np.array_equal(model._predict_of(fired), model.predict(X))
+    assert np.array_equal(model._proba_of(fired), model.predict_proba(X))

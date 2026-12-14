@@ -617,3 +617,75 @@ def test_evidence_counts_the_samples_covered_by_significant_rules_in_every_pass_
     assert covered and exact['coverage_significant'] == (tree.firing(wine[0])[:, covered] > 0).any(axis=1).mean()
     for entries in (1, 12 * len(wine[1]) // 8 - 1, 12 * len(wine[1])):
         assert rp.rule_evidence(tree, *wine, max_kept_entries=entries) == exact
+
+
+def _count_firings(monkeypatch):
+    calls = []
+    original = rl.MasterRuleBase.compute_firing_strengths
+
+    def counted(self, *args, **kwargs):
+        calls.append(len(args))
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(rl.MasterRuleBase, 'compute_firing_strengths', counted)
+    return calls
+
+
+@pytest.mark.parametrize('kind', ['tree', 'boosting', 'snapped', 'one_vs_rest', 'interval_type2'])
+def test_report_fires_the_rules_once_and_its_rows_are_those_of_eval_rules(wine, partitions, monkeypatch, kind):
+    import ex_fuzzy
+    X, y = wine
+    if kind == 'tree':
+        model = ri.import_tree(_tree(X, y))
+    elif kind == 'boosting':
+        model = ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=0).fit(X, y))
+    elif kind == 'snapped':
+        model = ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions)
+    elif kind == 'one_vs_rest':
+        from sklearn.multiclass import OneVsRestClassifier
+        model = ri.as_rule_classifier(OneVsRestClassifier(_tree(X, y)).fit(X, y))
+    else:
+        native = ex_fuzzy.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=fs.FUZZY_SETS.t2)
+        model = ri.as_rule_classifier(native.fit(X, y, n_gen=3, pop_size=10, random_state=0))
+
+    calls = _count_firings(monkeypatch)
+    report = rp.rule_report(model, X, y)
+    members = len(model.members) if kind == 'one_vs_rest' else 0
+    assert len(calls) == 1 + members  # the model's own rule base, and each member of a one-vs-rest model
+    del calls[:]
+    given = rp.rule_report(model, X, y, firing=model.firing(X))
+    # The firing the test computes for the argument, the members' (a one-vs-rest model fires them itself), and an
+    # interval Type-2 model fires itself again: its winners need the unaveraged strengths.
+    assert given == report and len(calls) == 1 + members + (kind == 'interval_type2')
+    monkeypatch.undo()
+
+    # Against the evaluation tools on their own firing, rule by rule.
+    class_indexes = rp._rule_class_indexes(model)
+    if rp._rule_for_class(model).all() and np.array_equal(class_indexes, model.rule_base.get_consequents()):
+        evaluator = eval_rules.evalRuleBase(model.rule_base, model.prepare_inputs(X), rp._labels_index(model, y))
+        assert [row['support'] for row in report['rules']] == evaluator.compute_pattern_support().tolist()
+        assert [row['confidence'] for row in report['rules']] == evaluator.compute_pattern_confidence().tolist()
+    assert report['predictive']['accuracy'] == float(np.mean(model.predict(X) == y))
+    assert [row['coverage'] for row in report['rules']] == model.firing(X).mean(axis=0).tolist()
+    if kind in ('tree', 'snapped', 'interval_type2'):
+        winners = model.explainable_predict(X)[1]
+        shares = np.bincount(winners[winners >= 0], minlength=len(report['rules'])) / len(X)
+        assert [row['win_share'] for row in report['rules']] == shares.tolist()
+
+
+def test_evidence_fires_the_rules_once_and_takes_a_firing_matrix(wine, partitions, monkeypatch):
+    X, y = wine
+    for model in (ri.import_tree(_tree(X, y)), ri.import_tree(_tree(X, y), X=X, y=y, partitions=partitions)):
+        calls = _count_firings(monkeypatch)
+        evidence = rp.rule_evidence(model, X, y, n_permutations=49, random_state=0)
+        assert len(calls) == 1 and evidence['n_significant'] > 0
+        del calls[:]
+        given = rp.rule_evidence(model, X, y, n_permutations=49, random_state=0, firing=model.firing(X))
+        assert given == evidence and len(calls) == 1  # the one call is the test's own `model.firing(X)`
+        monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * len(model.rule_base.get_rules()) * 30)  # blocks of 30 samples
+        blocked = rp.rule_evidence(model, X, y, n_permutations=49, random_state=0)
+        assert rp.rule_evidence(model, X, y, n_permutations=49, random_state=0, firing=model.firing(X)) == blocked
+        monkeypatch.undo()
+    with pytest.raises(ValueError):
+        rp.rule_evidence(model, X, y, firing=model.firing(X)[:-1])
+    with pytest.raises(ValueError):
+        rp.rule_report(model, X, y, firing=model.firing(X)[:, :-1])
