@@ -64,11 +64,21 @@ def generate_bootstrap_samples(X: np.array, y: np.array, n_samples: int):
         may appear multiple times in a single bootstrap sample.
     """
     samples = []
-    for i in range(n_samples):
-        idx = np.random.choice(X.shape[0], X.shape[0], replace=True)
+    for idx in bootstrap_indices(X.shape[0], n_samples):
         samples.append((X[idx], y[idx]))
-    
+
     return samples
+
+
+def bootstrap_indices(n_rows: int, n_samples: int):
+    """
+    Row indexes of ``n_samples`` bootstrap samples of ``n_rows`` rows, drawn one sample at a time.
+
+    These are the draws of :func:`generate_bootstrap_samples`, in the same order from NumPy's global generator,
+    without the resampled copies of the data.
+    """
+    for _ in range(n_samples):
+        yield np.random.choice(n_rows, n_rows, replace=True)
 
 
 def generate_random_rules(nAnts: int, nRules: int, n_linguistic_variables: int, class_names: np.array):
