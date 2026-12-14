@@ -587,3 +587,33 @@ def test_shuffling_labels_draws_what_shuffling_an_index_matrix_draws(dtype):
             assert by_index.bit_generator.state == by_label.bit_generator.state
             whole = np.random.default_rng(seed).permuted(np.tile(labels, (23, 1)), axis=1)
             assert np.array_equal(np.concatenate(got), whole)
+
+
+def test_evidence_counts_the_samples_covered_by_significant_rules_in_every_pass_layout(wine, partitions):
+    X, y = wine
+    # Class 0 and a third of class 2: some rules fire nowhere, so fewer fuzzy columns are kept than there are rules.
+    rows = (y == 0) | ((y == 2) & (np.arange(len(y)) % 3 == 0))
+    X, y = X[rows], y[rows]
+    snapped = ri.import_tree(_tree(*wine), X=wine[0], y=wine[1], partitions=partitions)
+    firing = snapped.firing(X)
+    n_rules, n_fuzzy = firing.shape[1], int((firing > 0).any(axis=0).sum())
+    assert 0 < n_fuzzy < n_rules
+
+    default = rp.rule_evidence(snapped, X, y, n_permutations=99, random_state=0)
+    significant = [index for index, row in enumerate(default['rules'])
+                   if row['q_value'] is not None and row['q_value'] <= default['alpha']]
+    assert significant and default['monte_carlo_skipped'] is None
+    assert default['coverage_significant'] == (firing[:, significant] > 0).any(axis=1).mean()
+
+    n_samples = len(y)
+    # Two passes (the fuzzy columns fit, the whole matrix does not), the fired matrix kept; and, with a limit too
+    # small for it, a last pass that fires the model again.
+    for entries in (n_samples * n_fuzzy, n_samples * n_rules - 1):
+        assert rp.rule_evidence(snapped, X, y, n_permutations=99, random_state=0, max_kept_entries=entries) == default
+
+    tree = ri.as_rule_classifier(DecisionTreeClassifier(max_leaf_nodes=12, random_state=0).fit(*wine))
+    exact = rp.rule_evidence(tree, *wine)
+    covered = [index for index, row in enumerate(exact['rules']) if row['q_value'] <= exact['alpha']]
+    assert covered and exact['coverage_significant'] == (tree.firing(wine[0])[:, covered] > 0).any(axis=1).mean()
+    for entries in (1, 12 * len(wine[1]) // 8 - 1, 12 * len(wine[1])):
+        assert rp.rule_evidence(tree, *wine, max_kept_entries=entries) == exact
