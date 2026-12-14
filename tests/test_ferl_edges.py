@@ -806,3 +806,67 @@ def test_sampled_splits_keep_no_candidate_statics(monkeypatch):
     assert sizes and set(sizes) == {0}
     FERL(n_partitions=3, max_rules=8, random_state=0).fit(X, y)
     assert sizes[-1] > 0
+
+
+def test_scores_on_the_support_rows_equal_scoring_every_row():
+    """Deep nodes whose membership is exactly 0 on most rows, in several configurations of the scan."""
+    rng = np.random.default_rng(5)
+    X = rng.random((300, 4))
+    y = np.digitize(X[:, 0] + 0.5 * X[:, 1] + 0.2 * rng.normal(size=300), [0.6, 1.0])
+    for kwargs in (dict(), dict(coverage_threshold=0.03), dict(max_depth=3, n_partitions=5), dict(coverage_weight=0.5)):
+        model = FERL(**{**dict(max_rules=14, random_state=0, n_partitions=4, min_improvement=0.0), **kwargs}).fit(X, y, patience=8)
+        sparse = [node for node in model.node_dict_access.values()
+                  if 2 <= node["depth"] < model.max_depth and (node["existing_membership"] == 0).mean() > 0.3]
+        assert sparse
+        for node in sparse[:4]:
+            node.pop("aux_purity_cache", None)
+            if kwargs.get("coverage_weight"):
+                continue                                  # the slow scan has no coverage reward
+            _check_scan_against_slow(model, node, X, y)
+
+
+def test_a_scan_computes_its_baseline_macro_f1_once(monkeypatch):
+    X, y = _cci_data(n=200)
+    model = FERL(n_partitions=3, max_rules=6, random_state=0).fit(X, y)
+    ctx = model._build_cci_context(X, y)
+    baseline = ctx["base_counts"]
+    seen = []
+    original = ferl_module._macro_f1
+
+    def spy(true_positive, predicted, actual):
+        seen.append(true_positive is baseline[0])
+        return original(true_positive, predicted, actual)
+
+    monkeypatch.setattr(ferl_module, "_macro_f1", spy)
+    for node in model.node_dict_access.values():
+        model._node_cci_checks(node, X, y, ctx)
+    assert sum(seen) == 1 and len(seen) > 10                 # candidates were scored: only one used the baseline
+    # given or recomputed, the baseline gives the same CCI
+    rng = np.random.default_rng(0)
+    codes, after = rng.integers(3, size=90), rng.integers(3, size=90)
+    truth = rng.integers(3, size=90)
+    counts, actual = ferl_module._f1_counts(truth, codes, 3), np.bincount(truth, minlength=3)
+    before = float(original(counts[0], counts[1], actual))
+    assert ferl_module._cci_from_codes(truth, codes, after, actual, counts, before) == \
+        ferl_module._cci_from_codes(truth, codes, after, actual, counts)
+
+
+def test_support_rows_include_memberships_that_are_positive_but_tiny():
+    """A membership of 1e-12 still moves a row whose votes are all 0 (nothing fires there yet): the support test is
+    strictly > 0, not a tolerance."""
+    X, y = _cci_data(n=240, seed=7)
+    model = FERL(n_partitions=3, max_rules=3, random_state=0).fit(X, y)
+    rng = np.random.default_rng(0)
+    existing = np.where(rng.random(len(y)) < 0.5, 0.0, np.where(rng.random(len(y)) < 0.5, 1e-12, 1.0))
+    node = {**model._root, "existing_membership": existing}
+    original = model._build_cci_context
+
+    def nothing_fires(X_, y_):
+        ctx = original(X_, y_)
+        ctx["base_votes"] = np.zeros_like(ctx["base_votes"])
+        ctx["base_codes"] = np.argmax(ctx["base_votes"], axis=1)
+        ctx["base_counts"] = ferl_module._f1_counts(ctx["y_codes"], ctx["base_codes"], len(model.classes_))
+        return ctx
+
+    model._build_cci_context = nothing_fires
+    _check_scan_against_slow(model, node, X, y)

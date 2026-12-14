@@ -163,11 +163,12 @@ def _f1_counts(y_codes: np.ndarray, yhat_codes: np.ndarray, n_classes: int) -> t
 
 
 def _cci_from_codes(y_codes: np.ndarray, pre_codes: np.ndarray, new_codes: np.ndarray, actual: np.ndarray,
-                    pre_counts: tuple) -> float:
+                    pre_counts: tuple, before: float = None) -> float:
     """
     :func:`_complete_classification_index` from class codes, with the previous prediction's counts
     (:func:`_f1_counts`) given: only the samples whose prediction changed are recounted. The counts are
-    integers, so the result is the same to the bit.
+    integers, so the result is the same to the bit. ``before`` is the macro F1 of those counts when the
+    caller has it already (a scan scores many candidates against one baseline).
     """
     changed = np.flatnonzero(pre_codes != new_codes)
     if changed.size == 0:
@@ -178,7 +179,8 @@ def _cci_from_codes(y_codes: np.ndarray, pre_codes: np.ndarray, new_codes: np.nd
     new_predicted = predicted - np.bincount(old, minlength=n_classes) + np.bincount(new, minlength=n_classes)
     new_true_positive = (true_positive - np.bincount(truth[truth == old], minlength=n_classes)
                          + np.bincount(truth[truth == new], minlength=n_classes))
-    before = float(_macro_f1(true_positive, predicted, actual))
+    if before is None:
+        before = float(_macro_f1(true_positive, predicted, actual))
     after = float(_macro_f1(new_true_positive, new_predicted, actual))
     if before == 0.0:
         return after
@@ -1006,7 +1008,16 @@ class FERL(BaseEstimator, ClassifierMixin):
         if _calculate_coverage(truth_values, len(truth_values)) < self.coverage_threshold:
             return float(-1.0)
         return _cci_from_codes(ctx['y_codes'], ctx[f'{baseline}_codes'], new_codes, ctx['class_counts'],
-                               ctx[f'{baseline}_counts'])
+                               ctx[f'{baseline}_counts'], self._baseline_f1(ctx, baseline))
+
+    @staticmethod
+    def _baseline_f1(ctx: dict, baseline: str) -> float:
+        """The macro F1 of the scan's ``baseline`` predictions, computed once per scan."""
+        key = f'{baseline}_f1'
+        if key not in ctx:
+            true_positive, predicted = ctx[f'{baseline}_counts']
+            ctx[key] = float(_macro_f1(true_positive, predicted, ctx['class_counts']))
+        return ctx[key]
 
     def _candidate_vote_codes(self, base_votes, membership, probabilities):
         """Class codes (positions in ``classes_``) of one simulated candidate's soft-vote predictions."""
@@ -1097,6 +1108,20 @@ class FERL(BaseEstimator, ClassifierMixin):
         if sample_indices is None and scans is not None:
             known = scans.setdefault(node['name'], {})
 
+        if consistent:
+            # Where the node's membership is 0 a candidate adds 0 to the votes and no prediction changes, so its
+            # CCI is scored on the rows with a membership above 0 (strictly: no tolerance). The products, the
+            # votes and the argmax of those rows are the elementwise operations of the full scan, and the counts
+            # are integers.
+            rows = np.flatnonzero(existing_membership > 0)
+            if rows.size == n:
+                rows = slice(None)
+            existing_rows = existing_membership[rows]
+            votes_rows = base_votes[rows]
+            y_rows = y_codes[rows]
+            base_rows = ctx['base_codes'][rows]
+            before = self._baseline_f1(ctx, 'base')
+
         if self.tree_rules <= 3:
             best_cci = float('-inf')
         else:
@@ -1135,12 +1160,13 @@ class FERL(BaseEstimator, ClassifierMixin):
                     elif consistent:
                         # Simulate adding this candidate node in the soft-vote space:
                         # add its membership-weighted class distribution and re-argmax.
-                        if full_path_membership is None:
-                            full_path_membership = memberships * existing_membership
                         if candidate.probabilities is None:
+                            if full_path_membership is None:
+                                full_path_membership = memberships * existing_membership
                             candidate.probabilities = self._class_probabilities(y_sample, full_path_membership)
-                        new_codes = self._candidate_vote_codes(base_votes, full_path_membership, candidate.probabilities)
-                        cci = self._split_cci(ctx, full_path_membership, new_codes, 'base')
+                        new_rows = self._candidate_vote_codes(
+                            votes_rows, memberships[rows] * existing_rows, candidate.probabilities)
+                        cci = _cci_from_codes(y_rows, base_rows, new_rows, ctx['class_counts'], ctx['base_counts'], before)
                     else:
                         # Legacy: hard override of predictions for samples with
                         # significant membership in the candidate node.
