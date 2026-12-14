@@ -693,3 +693,90 @@ def test_membership_rows_from_parameters_are_those_of_the_variables(dtype):
                     row = constants.parameter_row(parameters[feature], feature, code)
                 reference = constants.term_row(variables, feature, code)
                 assert row.dtype == reference.dtype and row.tobytes() == reference.tobytes()
+
+
+# ---------------------------------------------------------------------------------------------------- GA-15
+def _condition_rows_by_scanning(features, codes, consequents, raw_weights, n_classes, ds_mode):
+    """
+    The rules of a chromosome as ``(consequent, ((feature, code), ...), weight)`` in class-major order, by the
+    definition: slots are written left to right (a feature chosen twice keeps its last slot, a slot of -1 makes the
+    feature a don't-care), a rule without conditions or consequent is dropped, and of the rules of a class with the
+    same conditions the first is kept.
+    """
+    out = []
+    for klass in range(n_classes):
+        seen = set()
+        for rule in range(len(features)):
+            if consequents[rule] != klass:
+                continue
+            slots = {}
+            for feature, code in zip(features[rule], codes[rule]):
+                slots[int(feature)] = int(code)
+            conditions = tuple(sorted((f, c) for f, c in slots.items() if c != -1))
+            if not conditions or conditions in seen:
+                continue
+            seen.add(conditions)
+            out.append((klass, conditions, float(raw_weights[rule]) if ds_mode == 2 else 1.0))
+    return out
+
+
+@pytest.mark.parametrize('ds_mode', [0, 2])
+@pytest.mark.parametrize('shape', [(3, 2, 2, 3), (4, 3, 3, 5), (6, 4, 3, 40), (1, 4, 2, 6), (12, 1, 2, 8)])
+def test_condition_rows_are_the_rules_of_the_definition(ds_mode, shape):
+    n_features, n_ants, n_classes, n_rules = shape
+    rng = np.random.default_rng(sum(shape) + ds_mode)
+    term_counts = rng.integers(2, 5, size=n_features)
+    pointer = 2 * n_rules * n_ants
+    consequent_at = pointer + 7
+    for trial in range(200):
+        x = np.zeros(consequent_at + 2 * n_rules, dtype=np.int64)
+        x[:n_rules * n_ants] = rng.integers(0, n_features, size=n_rules * n_ants)
+        x[n_rules * n_ants:pointer] = rng.integers(-1, 4, size=n_rules * n_ants)
+        x[consequent_at:consequent_at + n_rules] = rng.integers(-1, n_classes, size=n_rules)
+        x[consequent_at + n_rules:consequent_at + 2 * n_rules] = rng.integers(0, 100, size=n_rules)
+        if trial % 7 == 0:                                           # many repeats of the same rule
+            x[:n_ants] = x[n_ants:2 * n_ants] if n_rules > 1 else x[:n_ants]
+            x[n_rules * n_ants:n_rules * n_ants + n_ants] = x[n_rules * n_ants + n_ants:n_rules * n_ants + 2 * n_ants] \
+                if n_rules > 1 else x[n_rules * n_ants:n_rules * n_ants + n_ants]
+        decoded = arrfit.decode_rule_arrays(x, n_rules, n_ants, n_features, n_classes, term_counts, ds_mode,
+                                            consequent_at, sparse=True)
+        features = x[:n_rules * n_ants].reshape(n_rules, n_ants)
+        codes = _fitness.remap_terms(x[n_rules * n_ants:pointer].reshape(n_rules, n_ants), term_counts[features],
+                                     int(term_counts.max()))
+        expected = _condition_rows_by_scanning(features, codes, x[consequent_at:consequent_at + n_rules],
+                                               x[consequent_at + n_rules:consequent_at + 2 * n_rules] / 100,
+                                               n_classes, ds_mode)
+        actual = [(int(klass), tuple((int(f), int(c)) for f, c in zip(row_f, row_c) if f >= 0), float(weight))
+                  for klass, row_f, row_c, weight in zip(decoded.consequents, decoded.antecedents.features,
+                                                         decoded.antecedents.codes, decoded.weights)]
+        assert actual == expected
+        # the padding, dtypes and layout the rest of the route reads
+        assert decoded.antecedents.features.dtype == np.int64 and decoded.antecedents.codes.dtype == np.int64
+        assert decoded.antecedents.features.flags.c_contiguous and decoded.antecedents.codes.flags.c_contiguous
+        assert decoded.consequents.dtype == np.dtype(int) and decoded.weights.dtype == np.float64
+        assert np.array_equal(decoded.antecedents.features >= 0, decoded.antecedents.codes >= 0)
+        # the dense decoder gives the same rules
+        dense = arrfit.decode_rule_arrays(x, n_rules, n_ants, n_features, n_classes, term_counts, ds_mode,
+                                          consequent_at, sparse=False)
+        assert [(int(k), tuple((f, int(c)) for f, c in enumerate(row) if c >= 0), float(w))
+                for k, row, w in zip(dense.consequents, dense.antecedents, dense.weights)] == expected
+
+
+def test_condition_rows_decline_terms_below_minus_one_and_consequents_out_of_range():
+    n_features, n_ants, n_classes, n_rules = 4, 2, 2, 3
+    term_counts = np.array([3, 3, 3, 3])
+    consequent_at = 2 * n_rules * n_ants
+    x = np.zeros(consequent_at + n_rules, dtype=np.int64)
+    x[:n_rules * n_ants] = [0, 1, 2, 3, 1, 2]
+    x[n_rules * n_ants:consequent_at] = [0, 1, 2, 0, 1, 2]
+    x[consequent_at:] = [0, 1, 0]
+    assert arrfit.decode_rule_arrays(x, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
+                                     sparse=True) is not None
+    below = x.copy()
+    below[n_rules * n_ants + 1] = -3
+    assert arrfit.decode_rule_arrays(below, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
+                                     sparse=True) is None
+    above = x.copy()
+    above[consequent_at] = n_classes
+    assert arrfit.decode_rule_arrays(above, n_rules, n_ants, n_features, n_classes, term_counts, 0, consequent_at,
+                                     sparse=True) is None
