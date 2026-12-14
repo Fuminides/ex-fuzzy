@@ -188,8 +188,8 @@ These are not speed-ups. They are recorded here because the audit found them, an
 
 | ID | Defect | Evidence |
 | --- | --- | --- |
-| REG-18 | The memo of `mixture_search` ignores the fuzzy partitions, so with optimised partitions a candidate can receive another candidate's score. | Measured: 48 of 178 memo hits returned a wrong score (largest difference 0.0041 in macro F1); 0 wrong with fixed partitions. |
-| REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. |
+| REG-18 | The memo of `mixture_search` ignores the fuzzy partitions, so with optimised partitions a candidate can receive another candidate's score. | Measured: 48 of 178 memo hits returned a wrong score (largest difference 0.0041 in macro F1); 0 wrong with fixed partitions. **Fixed in 884d911** (2026-12-14): the key holds the fuzzy sets the rules read; 0 wrong hits; seeded fits with fixed partitions unchanged to the bit on 21 cases. |
+| REG-23 | `centroid.consequent_centroid_r` / `_l` do not terminate on ordinary Type-2 rule bases: the estimate cycles. | Measured: 3 of the first 8 samples of a 12-rule base did not return; the estimates repeat with period 3. **Fixed in 0fde300** (2026-12-14): end points by sorted switch points, equal to a brute force over the corners on 3,960 random rule sets; `compute_centroid_t2_l` / `_r` had the same loop (80 of 3,000 random sets hung) and use the same computation. |
 | HARN-03 | A benchmark unit that ends its process without a result stops its worker, or is rerun without end when the exit code is 1; two workers can take over the same dead claim. | Code reading only; no occurrence in the pilot or the grids. |
 
 ## Decisions that are the maintainer's
