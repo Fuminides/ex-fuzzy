@@ -143,10 +143,17 @@ def test_legacy_leaf_prediction_and_path_apis(small_tree, monkeypatch):
     assert model._get_path_to_leaf({"name": "root_bad_F0_L1"})[-1] == {
         "type": "split", "feature": 0, "fuzzy_set": 1
     }
-    uncached = model._calculate_membership_to_leaf(X, leaf, observed)
-    monkeypatch.setattr(model, "_get_cached_memberships", lambda _X: (_ for _ in ()).throw(RuntimeError()))
-    fallback = model._calculate_membership_to_leaf(X, leaf, observed)
-    np.testing.assert_allclose(fallback, uncached)
+    alone = model._calculate_membership_to_leaf(X, leaf, observed)
+    shared = {}
+    np.testing.assert_array_equal(model._calculate_membership_to_leaf(X, leaf, observed, shared), alone)
+    assert shared
+    np.testing.assert_array_equal(model._calculate_membership_to_leaf(X, leaf, observed, shared), alone)
+    # An error in a fuzzy set is not hidden.
+    path = model._get_path_to_leaf(leaf)
+    fuzzy_set = model.fuzzy_partitions_[path[0]["feature"]][path[0]["fuzzy_set"]]
+    monkeypatch.setattr(fuzzy_set, "membership", lambda values: (_ for _ in ()).throw(RuntimeError("broken set")))
+    with pytest.raises(RuntimeError, match="broken set"):
+        model._calculate_membership_to_leaf(X, leaf, observed)
 
 
 def test_recursive_probability_fallbacks_and_prediction_modes(small_tree):
@@ -1653,3 +1660,134 @@ def test_the_leaf_matrix_keeps_the_type_of_the_labels():
         assert predictions.dtype == np.asarray(labels).dtype
         np.testing.assert_array_equal(predictions, [expected[name] for name in names])
         assert matrix.shape == (len(X), len(names))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# membership tables are those of the array they are asked for
+
+def _leaf_memberships_by_hand(model, X):
+    """The membership of the rows of ``X`` to each leaf: the product along the leaf's path of its fuzzy sets."""
+    result = {}
+    for name, leaf in model._get_all_leaf_nodes().items():
+        membership = np.ones(len(X))
+        for feature, fuzzy_set in leaf.get("_cached_path", []):
+            membership = membership * model.fuzzy_partitions_[feature][fuzzy_set].membership(X[:, feature])
+        result[name] = membership
+    return result
+
+
+def _assert_leaf_memberships(model, X, memberships):
+    expected = _leaf_memberships_by_hand(model, X)
+    assert memberships.keys() == expected.keys()
+    for name, values in memberships.items():
+        np.testing.assert_array_equal(values, expected[name])
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_leaf_memberships_are_those_of_the_array_given_not_of_an_earlier_one(split_mode, metric):
+    X, y, _, _ = _pruning_data()
+    model = FERL(**_prune_kwargs(split_mode, metric, "soft", max_rules=8)).fit(X, y)
+    assert model.tree_rules > 3
+    untouched = copy.deepcopy(model)
+    rng = np.random.default_rng(0)
+    first, second = rng.random((50, 4)), rng.random((50, 4))
+
+    memberships, _ = model.predict_all_leaves(first)
+    _assert_leaf_memberships(model, first, memberships)
+    later, _ = model.predict_all_leaves(second)
+    _assert_leaf_memberships(model, second, later)
+    fresh, _ = untouched.predict_all_leaves(second)
+    for name in fresh:
+        np.testing.assert_array_equal(later[name], fresh[name])
+    # the training array too, which the fit itself used
+    again, _ = model.predict_all_leaves(X)
+    _assert_leaf_memberships(model, X, again)
+    matrix, _, names = model.predict_all_leaves_matrix(second)
+    np.testing.assert_array_equal(matrix, np.column_stack([fresh[name] for name in names]))
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_leaf_memberships_follow_an_array_changed_in_place(split_mode, metric):
+    X, y, _, _ = _pruning_data()
+    model = FERL(**_prune_kwargs(split_mode, metric, "soft", max_rules=8)).fit(X, y)
+    new_data = np.random.default_rng(1).random((50, 4))
+    data = new_data.copy()
+    before, _ = model.predict_all_leaves(data)
+    before = {name: values.copy() for name, values in before.items()}
+    data *= 0.5
+    after, _ = model.predict_all_leaves(data)
+    _assert_leaf_memberships(model, data, after)
+    assert any(not np.array_equal(before[name], after[name]) for name in after)
+    # and the original again
+    data[:] = new_data
+    again, _ = model.predict_all_leaves(data)
+    for name in again:
+        np.testing.assert_array_equal(again[name], before[name])
+
+
+def test_the_membership_table_of_other_data_is_not_kept_nor_does_it_keep_the_data():
+    import gc
+    import weakref
+
+    X, y, _, _ = _pruning_data()
+    model = FERL(**_prune_kwargs("fixed", "cci", "soft")).fit(X, y)
+    other = np.random.default_rng(2).random(X.shape)
+    table = model._get_cached_memberships(other)
+    np.testing.assert_array_equal(table[1][0], model.fuzzy_partitions_[1][0].membership(other[:, 1]))
+    # a table of the training array is not served for another array of its shape, nor kept
+    assert model._get_cached_memberships(X) is not table
+    assert len(model._membership_cache) == 0 and model._membership_source is None
+
+    watched = np.random.default_rng(3).random(X.shape)
+    model.predict_all_leaves(watched)
+    model._get_cached_memberships(watched)
+    reference = weakref.ref(watched)
+    del watched, table
+    gc.collect()
+    assert reference() is None
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_a_fit_after_membership_lookups_is_a_fit_without_them(split_mode, metric):
+    X, y, _, _ = _pruning_data()
+    X_other, y_other = _gini_data(len(X), 8)
+    assert X_other.shape == X.shape
+    kwargs = _prune_kwargs(split_mode, metric, "soft", max_rules=8)
+    expected = FERL(**kwargs).fit(X_other, y_other)
+
+    model = FERL(**kwargs).fit(X, y)
+    model.predict_all_leaves(X)
+    model.predict_all_leaves(np.random.default_rng(0).random(X.shape))
+    model._get_cached_memberships(X)
+    model.fit(X_other, y_other)
+    assert _tree_state(model) == _tree_state(expected)
+    assert _learned_sets(model) == _learned_sets(expected)
+    np.testing.assert_array_equal(model.predict_proba(X_other), expected.predict_proba(X_other))
+    assert len(model._membership_cache) == 0 and model._membership_source is None
+
+
+def test_a_failed_fit_leaves_no_membership_table_behind(monkeypatch):
+    X, y, _, _ = _pruning_data()
+    X_other, y_other = _gini_data(len(X), 8)
+    kwargs = _prune_kwargs("fixed", "cci", "soft", max_rules=8)
+    expected = FERL(**kwargs).fit(X_other, y_other)
+
+    model = FERL(**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(FERL, "_split_node", lambda *args: (_ for _ in ()).throw(RuntimeError("stop")))
+        with pytest.raises(RuntimeError, match="stop"):
+            model.fit(X, y)
+    assert len(model._membership_cache) == 0 and model._membership_source is None
+    model.fit(X_other, y_other)
+    assert _tree_state(model) == _tree_state(expected)
+
+
+@pytest.mark.parametrize("split_mode, metric", _PRUNE_SETTINGS)
+def test_a_fit_computes_the_membership_table_once(split_mode, metric, monkeypatch):
+    X, y, _, _ = _pruning_data()
+    built = []
+    original = ferl_module._membership_table
+    monkeypatch.setattr(ferl_module, "_membership_table", lambda *args: built.append(1) or original(*args))
+    model = FERL(**_prune_kwargs(split_mode, metric, "soft", max_rules=8)).fit(X, y)
+    assert model.tree_rules > 3
+    assert len(built) == 1
