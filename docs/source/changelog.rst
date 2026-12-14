@@ -67,6 +67,15 @@ Performance
     Against the code before the three rounds, a fit takes 0.11 to 0.51 of its former time with CCI (16
     fits), 0.14 to 0.79 with Gini (9 fits) and 0.42 to 0.79 with learned splits (5 fits). Timings on idle
     cores are pending.
+- **FERL**, prediction. Every prediction is identical to the bit, in the four prediction modes and the
+  evidence outputs, with and without a mask:
+
+  - The tree is walked once: a node's product of memberships is its parent's times one membership, and the
+    membership of a (feature, set) is computed once per call. ``predict_proba`` is 1.5 to 2.4 times quicker
+    in the soft modes and 1.9 to 3.7 times in the hard-gate and winner modes on 20,000 rows, ``predict_ds``
+    1.3 to 1.6 times, a call on 200 rows 1.6 to 2.6 times (CPU time at background priority).
+  - With ``backend='cython'`` the kernel module is resolved once per fit, not once per candidate: at most 3%
+    of a fit.
 - **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
   ties, string labels and missing values.
 
