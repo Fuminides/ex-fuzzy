@@ -374,18 +374,18 @@ log), *decision* (waits for the maintainer).
 | [MINE-13](speedup_audit/deep_mine.md) | bit-identical | measured | the `(N, K, C)` array is built for every rule and is the memory ceiling | open |
 | [MINE-14](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | `hybrid` recomputes the cautious mass of shared ancestors for every leaf | open |
 | [GA-01](speedup_audit/ga_classifier.md) | bit-identical | measured | The partitions of every feature are decoded for each candidate, although only the used ones are read | done |
-| [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | open |
-| [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | open |
+| [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | exact, not faster: dropped |
+| [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | done |
 | [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | done (with GA-13) |
 | [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | open |
 | [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | open |
 | [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | open |
 | [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | open |
 | [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | open |
-| [GA-09](speedup_audit/ga_classifier.md) | bit-identical | measured | Each decoded term is built twice as a Python object (raw, then normalised) | open |
+| [GA-09](speedup_audit/ga_classifier.md) | bit-identical | measured | Each decoded term is built twice as a Python object (raw, then normalised) | done |
 | [GA-13](speedup_audit/ga_classifier.md) | bit-identical | measured | Score the candidate on a rule-major table built by left-to-right products of membership rows | done |
 | [GA-14](speedup_audit/ga_classifier.md) | bit-identical | measured | The second dominance and association pass after pruning recomputes what the first pass holds (Type-1) | done |
-| [GA-15](speedup_audit/ga_classifier.md) | bit-identical | measured | `_decode_condition_rows` overhead on small data | open |
+| [GA-15](speedup_audit/ga_classifier.md) | bit-identical | measured | `_decode_condition_rows` overhead on small data | done |
 | [GA-16](speedup_audit/ga_classifier.md) | bit-identical | measured | `_dominance` copies the firing table three times per pass; class masks are rebuilt per candidate | done (with GA-13) |
 | [GA-11](speedup_audit/ga_classifier.md) | bit-identical | measured | The Type-2 denominator's per-rule strided sums have an exact vectorised form | open |
 | [GA-18](speedup_audit/ga_classifier.md) | bit-identical | code reading | Duplicate-rule detection in `_decode_population` is quadratic in the rules | open |
@@ -570,6 +570,9 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | REG-05 | 1aa4377 | As above. | Crisp sufficient fits 1.24x (800 x 10) and 1.52x (20,000 x 8). |
 | 2026-12-14 | REG-06 | db5eeb8 | As above. | Whole fits 1.02x to 1.17x; the objective alone 1.01x to 1.28x. Through this commit, whole fits 1.14x to 3.26x against the start of the wave. |
 | 2026-12-14 | REG-09 | d8912bf, tests c47ae5e, knob removed 442c4c4 | As above; 11 of the fits with `unique_antecedents`, two of them on wide data where the row comparison runs for every population. | The objective alone with `unique_antecedents`: 1.01x (10,000 x 8) to 1.54x (200 x 8). |
+| 2026-12-14 | GA-03 | c1f1757 | `ga_verify.py`: 31 whole fits against 27242fd (chromosomes asked, rule base leaf by leaf, predictions, probabilities, about 200 rescored chromosomes per fit) on each snapshot; `ga2_model_walk.py`: every attribute of 12 fitted classifiers and their problems, and the warnings; inside the fit scope, about 125,000 scores in five orders and three cache budgets on 13 cases, with gene changes that must and must not invalidate a row. | Per candidate 1.17x to 1.67x (six cases); whole fits 1.15x to 1.36x (four tasks, five rounds); the wave as a whole 1.19x to 1.47x on those fits. |
+| 2026-12-14 | GA-09 | c6bcdf8 | As GA-03. The divide warning of a degenerate partition comes once per feature, not per term (2,726 instead of 8,046 over 6,253 rescored chromosomes); values equal. | Per candidate 1.02x to 1.24x on four cases; credit-g 0.96x to 1.08x over six alternating rounds (0.99x minimum against minimum), with ds_mode=2 1.02x to 1.08x. |
+| 2026-12-14 | GA-15 | 574a237 | As GA-03. | Decoding 1.24x to 1.36x (six cases), 1.30x to 1.41x on fixed partitions and under 100 rows, where the score is 1.04x to 1.06x (five alternating rounds; whole fits there read 0.84x to 0.90x at this step and 1.40x at GA-03, which does not act there: noise). |
 | 2026-12-14 | EVAL-05 | f683d77 | `eval_verify.py`: the function run on 27242fd and on the new code with the same seeds on real tasks (results by bits and type, errors by type and message, attributes left on the rules, the global generator's state), with repeated calls on other data, on the array changed in place and on a changed model: 136 cases (20 the same error). Implementer: 302. | 3.4x to 6.7x (133 to 3,000 rows, 30 and 100 draws). |
 | 2026-12-14 | EVAL-09 | 89e9208 | As above: 240 cases for the four permutation tests (5 the same error). Implementer: 379. | `permutation_labels_test` 2.1x to 3.6x; `rulewise_label_permutation_test` 4.4x to 10.2x. |
 | 2026-12-14 | EVAL-10 | 9e09bc4 | As EVAL-09. | 1.5x to 2.2x. |
@@ -635,6 +638,10 @@ Notes on the log:
   that is what was measured; pruned fits were also affected in `'soft_gate'`, whose gate asks the tree for a node's
   children while the stale list still names the pruned ones. The oracle for pruned fits is the old class with
   `_build_tree`, `_prune_subtree` and `_restore_tree` patched to drop the list.
+- Second genetic wave: GA-02 was dropped by its implementer (implementer-reported: 0.98x on a whole fit of credit-g,
+  0.96x to 0.97x at 600 features). 21 mutations of GA-03, GA-09 and GA-15: 17 failed a test of the implementer, one is
+  equivalent (the row key leaves out the last gene of a Type-1 partition, which the decoder never reads) and three
+  are caught by tests added in 80231e2. The row key holds that dead gene too: exact, and a possible tightening.
 - Evaluation wave (EVAL-05 to EVAL-23, fourteen items): 1,121 cases of `eval_verify.py` on the final state and each
   earlier snapshot's own group again, all identical; the implementer's battery, 3,433 cases on the final state, all
   identical. 33 mutations: 32 failed a test of the implementer, the last (the compound names of the first variable

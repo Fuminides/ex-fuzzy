@@ -87,9 +87,16 @@ Performance
     by samples built from the membership rows its conditions read. What no candidate changes (the columns
     clipped to their domain, the memberships of categorical variables, the class masks) is kept for the fit.
   - After pruning, the surviving rules keep their scores; fits with fixed partitions gain from this too.
-  - Measured in CPU time at background priority, a fit with optimised partitions takes 0.26 to 0.55 of its
-    former time on ten tasks of 479 to 25,000 rows and 0.83 at 100 rows; a fit with fixed partitions takes
-    0.81 to 0.93; Type-2 fits take what they took. Timings on idle cores are pending.
+  - With optimised partitions a rule's firing row is kept from one candidate to the next, under its
+    conditions and the genes of the partitions they read (at most 1,024 rows and 128 MiB, dropped when the
+    fit ends). A partition's terms are decoded and normalised in one expression, and a candidate's
+    conditions are decoded in fewer passes.
+  - Measured in CPU time at background priority (one run per fit), a fit with optimised partitions takes
+    0.22 to 0.52 of its former time on seventeen fits of 479 to 25,000 rows, 0.51 to 0.68 with a few short
+    rules, 0.71 at 100 rows and 0.83 at 99; a fit with fixed partitions takes 0.81 to 0.92; Type-2 fits take
+    what they took. Timings on idle cores are pending.
+  - A candidate whose partition has all its genes equal emits the RuntimeWarning of a division of 0 by 0
+    once per feature rather than once per term; the default warning filter shows it once either way.
 - **BaseFuzzyRulesRegressor** (genetic search), scoring of a candidate. Every score, the search, the fitted
   model and its predictions are identical to the bit, and so is the PyTorch objective:
 
