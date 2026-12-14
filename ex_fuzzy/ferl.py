@@ -772,7 +772,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         if use_sampling is None:
             use_sampling = X.shape[0] > 50000
 
-        if use_sampling and X.shape[0] > self.sample_size:
+        sampled = use_sampling and X.shape[0] > self.sample_size
+        if sampled:
             # Sample for split evaluation
             n_samples = min(self.sample_size, X.shape[0])
             sample_indices = self._rng.choice(X.shape[0], n_samples, replace=False)
@@ -796,10 +797,16 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_fuzzy_set = -1
         best_coverage = 0.0
         child_decision = None
-        father_purity = compute_fuzzy_purity(existing_membership, y_sample, self.coverage_threshold)
+
+        # A node's membership is fixed once it exists, so after its first scan the only change is that the fuzzy
+        # sets it has split on are no longer allowed: every other candidate's improvement and coverage are the
+        # numbers a new scan would compute, and the selection runs again over the kept ones. Not with sampled
+        # splits: each scan draws a new sample (and the draw must happen).
+        scans = getattr(self, '_gini_scans', None)
+        kept = None if sampled or scans is None else scans.get(node['name'])
 
         # OPTIMIZATION: Use cached memberships instead of recomputing
-        if use_sampling and X.shape[0] > self.sample_size:
+        if sampled:
             # Compute memberships for sample
             cached_memberships = {}
             for feature_idx, fuzzy_var in enumerate(self.fuzzy_partitions_):
@@ -816,31 +823,47 @@ class FERL(BaseEstimator, ClassifierMixin):
         # every score is the same to the bit. NumPy sums a row in the order of a 1-D sum only in a C-contiguous
         # array, hence the copies. Classes are those present in y_sample, as _weighted_gini_index.
         n = len(y_sample)
-        y_codes = self._label_codes(y_sample)
-        order = np.argsort(y_codes, kind='stable')
-        present = np.unique(y_codes)
-        starts = np.searchsorted(y_codes[order], present)
-        ends = np.append(starts[1:], n)
+        if kept is None:
+            father_purity = compute_fuzzy_purity(existing_membership, y_sample, self.coverage_threshold)
+            y_codes = self._label_codes(y_sample)
+            order = np.argsort(y_codes, kind='stable')
+            present = np.unique(y_codes)
+            starts = np.searchsorted(y_codes[order], present)
+            ends = np.append(starts[1:], n)
+            scored = [None] * n_features
+        else:
+            y_codes, scored = kept
         for feature in range(n_features):
             allowed = np.flatnonzero(actual_path[feature])
             if allowed.size == 0:
                 continue
-            weighted = cached_memberships[feature][allowed] * existing_membership
-            totals = weighted.sum(axis=1)
-            by_class = np.ascontiguousarray(weighted[:, order])
-            class_weights = np.stack([np.ascontiguousarray(by_class[:, a:b]).sum(axis=1)
-                                      for a, b in zip(starts, ends)], axis=1)
-            coverage = totals / n
-            with np.errstate(invalid='ignore', divide='ignore'):
-                gini = 1.0 - np.sum((class_weights / totals[:, None]) ** 2, axis=1)
-                purity = np.where((totals == 0) | (coverage < self.coverage_threshold), np.inf, gini)
-                improvement = father_purity - purity
+            if kept is None:
+                weighted = cached_memberships[feature][allowed] * existing_membership
+                totals = weighted.sum(axis=1)
+                by_class = np.ascontiguousarray(weighted[:, order])
+                class_weights = np.stack([np.ascontiguousarray(by_class[:, a:b]).sum(axis=1)
+                                          for a, b in zip(starts, ends)], axis=1)
+                coverage = totals / n
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    gini = 1.0 - np.sum((class_weights / totals[:, None]) ** 2, axis=1)
+                    purity = np.where((totals == 0) | (coverage < self.coverage_threshold), np.inf, gini)
+                    improvement = father_purity - purity
+                if scans is not None and not sampled:
+                    # Indexed by fuzzy set; the entries of sets that are not allowed are never read.
+                    kept_improvement = np.empty(len(cached_memberships[feature]))
+                    kept_coverage = np.empty(len(cached_memberships[feature]))
+                    kept_improvement[allowed], kept_coverage[allowed] = improvement, coverage
+                    scored[feature] = (kept_improvement, kept_coverage)
+            else:
+                improvement, coverage = scored[feature][0][allowed], scored[feature][1][allowed]
             for position, fz_index in enumerate(allowed):  # the first strict maximum, in candidate order
                 if improvement[position] > best_purity_improvement:
                     best_purity_improvement = float(improvement[position])
                     best_feature = feature
                     best_fuzzy_set = int(fz_index)
                     best_coverage = float(coverage[position])
+        if kept is None and scans is not None and not sampled:
+            scans[node['name']] = (y_codes, scored)
 
         if best_feature != -1:
             child_decision = self._majority_from_codes(
@@ -1698,6 +1721,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         bad_cuts = 0
         # Per node, what the fixed CCI scan keeps from one iteration to the next (_node_cci_checks); dropped below.
         self._cci_static = {} if index == 'cci' and self.split_mode == 'fixed' else None
+        # Per node, what the Gini scan keeps after the node's first scan (_node_purity_checks); dropped below.
+        self._gini_scans = {} if index == 'purity' else None
 
         while self.tree_rules < self.max_rules and best_coverage_achievable >= self.coverage_threshold:
             # OPTIMIZATION: Clear caches and update cached memberships
@@ -1753,7 +1778,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._prediction_cache = None
         for node in [self._root, *self.node_dict_access.values()]:
             node.pop('_purity_scan', None)
-        del self._cci_static
+        del self._cci_static, self._gini_scans
         self._last_X_shape = None
 
 
