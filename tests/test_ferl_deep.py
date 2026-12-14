@@ -592,3 +592,51 @@ def test_batched_feature_search_equals_the_loop_over_features(criterion, n_class
         orders = ferl_deep._feature_orders(XT)
         orders = orders[region[orders]].reshape(d, len(rows))
         assert ferl_deep._search(XT, y_oh, w, orders, parent, Wr, criterion, budget=budget) == (bf, bg, bthr)
+
+
+def _dense_accumulate(model, node, X, m, out, observed):
+    """The prediction recursion that sends every row through every node."""
+    if node["leaf"]:
+        out += m[:, None] * node["dist"]
+        return
+    left, right = model._split(node, X, observed)
+    _dense_accumulate(model, node["L"], X, m * left, out, observed)
+    _dense_accumulate(model, node["R"], X, m * right, out, observed)
+
+
+def _dense_collect(model, node, X, m, name, acc, observed):
+    if name != "r":
+        acc.append((name, m))
+    if not node["leaf"]:
+        left, right = model._split(node, X, observed)
+        _dense_collect(model, node["L"], X, m * left, name + "_0", acc, observed)
+        _dense_collect(model, node["R"], X, m * right, name + "_1", acc, observed)
+
+
+@pytest.mark.parametrize("bounded_support", [True, False])
+def test_prediction_through_active_rows_equals_sending_every_row_through_every_node(bounded_support):
+    X, y = _fit_data("tied", 400, 4, 3, seed=2)
+    model = DeepFERL(random_state=0, max_depth=8, bounded_support=bounded_support).fit(X, y)
+    rng = np.random.default_rng(6)
+    rows = np.vstack([X[:150], rng.normal(size=(60, 4)) * 4.0, 25.0 * rng.normal(size=(10, 4))])
+    observed = rng.random(rows.shape) < 0.8
+    holes = rows.copy()
+    holes[~observed] = np.nan
+    one_nan = rows.copy()
+    one_nan[::7, 1] = np.nan                                      # NaN without a mask: it propagates, as it always did
+
+    for data, mask in [(rows, None), (rows, observed), (holes, observed), (one_nan, None)]:
+        C = len(model.classes_)
+        out = np.zeros((len(data), C))
+        _dense_accumulate(model, model.root_, data, np.ones(len(data)), out, mask)
+        s = out.sum(1)
+        out[s <= 1e-9] = 1.0 / C
+        expected = out / out.sum(1, keepdims=True)
+        assert np.array_equal(model.predict_proba(data, mask), expected, equal_nan=True)
+
+        acc = []
+        _dense_collect(model, model.root_, data, np.ones(len(data)), "r", acc, mask)
+        M, _cons, names, _support = model.node_activation_matrix(data, mask)
+        assert names == [name for name, _ in acc]
+        assert np.array_equal(M, np.stack([m for _, m in acc], axis=1), equal_nan=True)
+    assert np.isnan(model.predict_proba(one_nan)).any()
