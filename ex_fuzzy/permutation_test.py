@@ -94,6 +94,36 @@ def permutation_p_compute(error_rates: np.array, og_error_rate: float):
     return p_value
 
 
+_PREDICTION_METHODS = ('predict', '__call__', 'winning_rule_predict', '_winning_rules', 'compute_firing_strengths',
+                       'compute_association_degrees')
+
+
+def _is_plain_rule_base(classifier) -> bool:
+    """
+    True for a :class:`rules.MasterRuleBase` that predicts as the library does: the same data always gets the same
+    prediction, so one prediction can stand for the r of ``estimate_og_error_rate`` and the later ones. Any other
+    classifier, or a rule base that changes how it predicts, keeps predicting once per use.
+    """
+    return (isinstance(classifier, rules.MasterRuleBase)
+            and all(getattr(type(classifier), name) is getattr(rules.MasterRuleBase, name)
+                    and name not in vars(classifier) for name in _PREDICTION_METHODS))
+
+
+def _og_error_rate_of(predictions: np.array, labels: np.array, r: int):
+    """
+    What :func:`estimate_og_error_rate` returns for a classifier that predicts ``predictions`` every time: the
+    mean of r equal error rates. The mean of r copies of a number is not always that number (the last bit can
+    differ) and the p-value counts ties, so it is computed as before.
+    """
+    repeats = range(r)
+    og_error_rates = []
+    if len(repeats) > 0:
+        error_rate = np.mean(predictions != labels)
+        og_error_rates = [error_rate for _ in repeats]
+
+    return np.mean(og_error_rates)
+
+
 def estimate_og_error_rate(classifier, X: np.array, labels: np.array, r:int=10):
     """
     Function to estimate the original error rate of a classifier.
@@ -144,8 +174,12 @@ def permutation_labels_test(classifier, X, labels, k=100, r=10, random_state=Non
     """
     rng = np.random.default_rng(random_state)
     error_rates = []
-    og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
-    og_predictions = classifier.predict(X)
+    if _is_plain_rule_base(classifier):
+        og_predictions = classifier.predict(X)
+        og_error_rate = _og_error_rate_of(og_predictions, labels, r)
+    else:
+        og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
+        og_predictions = classifier.predict(X)
 
     for i in range(k):
         permuted_labels = rng.permutation(labels)
@@ -176,7 +210,10 @@ def permute_columns_class_test(classifier, X:np.array, labels:np.array, k:int=10
     rng = np.random.default_rng(random_state)
     labels = np.asarray(labels)
     error_rates = []
-    og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
+    if _is_plain_rule_base(classifier):
+        og_error_rate = _og_error_rate_of(classifier.predict(X), labels, r)
+    else:
+        og_error_rate = estimate_og_error_rate(classifier, X, labels, r=r)
 
     for i in range(k):
         permuted_X = _permute_within_classes(X, labels, rng)
@@ -201,11 +238,19 @@ def rulewise_label_permutation_test(classifier: rules.MasterRuleBase, X: np.arra
         random_state: seed of the permutations.
     """
     rng = np.random.default_rng(random_state)
+    plain = _is_plain_rule_base(classifier)
+    winners = None
     for ix_rule, rule in enumerate(classifier.get_rules()):
         error_rates = []
         ruleOVA_classifier, new_labels = _aux_ova_rule_classifier(classifier, ix_rule, labels)
-        og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
-        og_predictions = ruleOVA_classifier.predict(X)
+        if plain:
+            if winners is None:
+                winners = classifier._winning_rules(X)[0]  # the winners do not depend on the rule
+            og_predictions = winners == ix_rule
+            og_error_rate = _og_error_rate_of(og_predictions, new_labels, r)
+        else:
+            og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
+            og_predictions = ruleOVA_classifier.predict(X)
 
         for i in range(k):
             permuted_labels = rng.permutation(new_labels)
@@ -231,10 +276,17 @@ def rulewise_column_permutation_test(classifier: rules.MasterRuleBase, X: np.arr
         random_state: seed of the permutations.
     """
     rng = np.random.default_rng(random_state)
+    plain = _is_plain_rule_base(classifier)
+    winners = None
     for ix_rule, rule in enumerate(classifier.get_rules()):
         error_rates = []
         ruleOVA_classifier, new_labels = _aux_ova_rule_classifier(classifier, ix_rule, labels)
-        og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
+        if plain:
+            if winners is None:
+                winners = classifier._winning_rules(X)[0]  # the winners do not depend on the rule
+            og_error_rate = _og_error_rate_of(winners == ix_rule, new_labels, r)
+        else:
+            og_error_rate = estimate_og_error_rate(ruleOVA_classifier, X, new_labels, r=r)
 
         for i in range(k):
             permuted_X = _permute_within_classes(X, new_labels, rng)

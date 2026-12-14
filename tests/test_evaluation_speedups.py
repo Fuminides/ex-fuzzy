@@ -6,6 +6,8 @@ Each class pins one change against a slow computation written here, so the test 
 code it replaced is gone. The old and the new code were also compared bit for bit on many models and seeds,
 including the state of NumPy's global generator.
 """
+import copy
+
 import numpy as np
 import pytest
 from sklearn.datasets import load_iris
@@ -14,7 +16,9 @@ from ex_fuzzy import bootstrapping_test as bt
 from ex_fuzzy import eval_rules as evr
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
+from ex_fuzzy import permutation_test as pt
 from ex_fuzzy import rules as rl
+from ex_fuzzy import utils
 
 
 def _fit(fuzzy_type, seed=0, n_rules=6):
@@ -122,3 +126,110 @@ class TestBootstrapIntervals:
         slow = np.array([evaluator.compute_pattern_confidence(X32[idx], y2[idx]) for idx in idxs])
         np.random.seed(4)
         assert np.array_equal(evaluator.bootstrap_confidence_rules(X32, y2, 3), slow)
+
+
+# ---------------------------------------------------------------------------------------------- permutation tests
+class _Predicts:
+    """A classifier stub that predicts what it was given, and counts its calls."""
+
+    def __init__(self, predictions):
+        self.predictions = np.asarray(predictions)
+        self.calls = 0
+
+    def predict(self, X):
+        self.calls += 1
+        return self.predictions
+
+
+def _hand_rule_base(fuzzy_type, ordinal=False, seed=0):
+    """A rule base by hand on random data: a rule per class, a second rule of class 1, a rule without conditions
+    (which fires on nothing), and (ordinal) rules with an ``at least`` condition; scored on its data."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(90, 4))
+    y = np.digitize(X[:, 0] + 0.5 * X[:, 2] + 0.3 * rng.normal(size=90), [-0.4, 0.4])
+    partitions = utils.construct_partitions(X, fuzzy_type)
+    codes = [[[0, -1, 0, -1]], [[-1, 1, 1, -1], [1, 1, -1, -1], [-1, -1, -1, -1]], [[-1, -1, 2, 2]]]
+    if ordinal:
+        partitions = fs.enable_ordinal_conditions(partitions)
+        extra = fs.condition_count(partitions[0])
+        codes[0].append([extra - 1, -1, -1, 0])
+        codes[2].append([-1, extra - 2, -1, -1])
+    base_class = {fs.FUZZY_SETS.t1: rl.RuleBaseT1, fs.FUZZY_SETS.t2: rl.RuleBaseT2,
+                  fs.FUZZY_SETS.gt2: rl.RuleBaseGT2}[fuzzy_type]
+    master = rl.MasterRuleBase([base_class(partitions, [rl.RuleSimple(c) for c in cs]) for cs in codes])
+    evr.evalRuleBase(master, X, y).add_full_evaluation()
+    return master, X, y
+
+
+HAND_BASES = [('t1', fs.FUZZY_SETS.t1, False), ('t2', fs.FUZZY_SETS.t2, False), ('gt2', fs.FUZZY_SETS.gt2, False),
+              ('ordinal', fs.FUZZY_SETS.t1, True)]
+
+
+@pytest.fixture(scope='module', params=HAND_BASES, ids=[name for name, _, _ in HAND_BASES])
+def hand(request):
+    _, fuzzy_type, ordinal = request.param
+    return _hand_rule_base(fuzzy_type, ordinal)
+
+
+def _slow_p_value(error_rates, og_error_rate):
+    return (np.sum(np.asarray(error_rates) <= og_error_rate) + 1) / (len(error_rates) + 1)
+
+
+class TestOriginalPrediction:
+    """EVAL-09: the prediction on the unpermuted data is computed once per test, with the same arithmetic."""
+
+    def test_the_mean_of_r_equal_error_rates_is_kept(self):
+        # np.mean([e] * r) is not always e, and the p-value counts ties: the helper must not return e itself.
+        differs = 0
+        for n in (7, 31, 90, 133, 1000):
+            for errors in range(0, n + 1, max(1, n // 40)):
+                predictions = (np.arange(n) < errors).astype(int)
+                labels = np.zeros(n, dtype=int)
+                for r in (1, 3, 10):
+                    reference = np.mean([np.mean(predictions != labels) for _ in range(r)])
+                    assert pt._og_error_rate_of(predictions, labels, r) == reference
+                    differs += reference != np.mean(predictions != labels)
+        assert differs > 0, 'no error rate where the mean of the copies differs: the check pins nothing'
+
+    def test_no_repetitions_gives_the_mean_of_nothing(self):
+        with pytest.warns(RuntimeWarning):
+            assert np.isnan(pt._og_error_rate_of(np.zeros(4), np.ones(4), 0))
+
+    def test_label_tests_equal_the_repeated_computation(self, hand):
+        master, X, y = hand
+        for r in (1, 3, 10):
+            slow_og = np.mean([np.mean(master.predict(X) != y) for _ in range(r)])
+            rng = np.random.default_rng(4)
+            slow = _slow_p_value([np.mean(rng.permutation(y) != master.predict(X)) for _ in range(6)], slow_og)
+            assert pt.permutation_labels_test(master, X, y, k=6, r=r, random_state=4) == slow
+
+        winners = master._winning_rules(X)[0]
+        rng = np.random.default_rng(4)
+        pt.rulewise_label_permutation_test(master, X, y, k=6, r=3, random_state=4)
+        for index, rule in enumerate(master.get_rules()):
+            labels = y == master.get_consequents()[index]
+            og = np.mean([np.mean((winners == index) != labels) for _ in range(3)])
+            errors = [np.mean(rng.permutation(labels) != (winners == index)) for _ in range(6)]
+            assert rule.p_value_class_structure == _slow_p_value(errors, og)
+
+    def test_the_model_predicts_once_per_test(self, hand, monkeypatch):
+        master, X, y = hand
+        predictions, winners = [], []
+        original_predict, original_winners = rl.MasterRuleBase.winning_rule_predict, rl.MasterRuleBase._winning_rules
+        monkeypatch.setattr(rl.MasterRuleBase, 'winning_rule_predict',
+                            lambda self, *a, **k: predictions.append(1) or original_predict(self, *a, **k))
+        monkeypatch.setattr(rl.MasterRuleBase, '_winning_rules',
+                            lambda self, *a, **k: winners.append(1) or original_winners(self, *a, **k))
+        pt.permutation_labels_test(master, X, y, k=3, r=10, random_state=0)
+        assert len(predictions) == 1
+        predictions.clear()
+        winners.clear()
+        pt.rulewise_label_permutation_test(master, X, y, k=3, r=10, random_state=0)
+        assert len(winners) == 1
+
+    def test_other_classifiers_keep_predicting_each_time(self):
+        # A classifier that is not a rule base may predict differently each time: nothing is reused.
+        labels = np.arange(30) % 2
+        stub = _Predicts(labels)
+        pt.permutation_labels_test(stub, None, labels, k=2, r=4, random_state=0)
+        assert stub.calls == 5
