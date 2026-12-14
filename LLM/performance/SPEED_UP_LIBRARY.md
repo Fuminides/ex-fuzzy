@@ -332,21 +332,21 @@ log), *decision* (waits for the maintainer).
 | [FERL-05](speedup_audit/ferl.md) | bit-identical | measured | after FERL-04 the weighted draw is the floor of a replicate; only a compiled kernel removes it | open |
 | [FERL-06](speedup_audit/ferl.md) | method change | measured, code reading | learned/cci, cheaper bootstraps that change the random stream (method change) | decision |
 | [FERL-20](speedup_audit/ferl.md) | bit-identical | code reading | compiled kernels that would remove what NumPy cannot | open |
-| [FERL-15](speedup_audit/ferl.md) | bit-identical | measured | prediction rebuilds every node's path product from scratch | open |
+| [FERL-15](speedup_audit/ferl.md) | bit-identical | measured | prediction rebuilds every node's path product from scratch | done |
 | [FERL-13](speedup_audit/ferl.md) | bit-identical | measured | above 50,000 rows the memberships of the sample are recomputed at every iteration (Gini: every node scan) | exact, not faster: dropped |
 | [FERL-11](speedup_audit/ferl.md) | bit-identical | measured | the soft-vote baseline of each iteration is recomputed from the membership functions, twice | done |
 | [FERL-19](speedup_audit/ferl.md) | bit-identical | measured | partitions and the membership table are rebuilt by every fit on the same X | open |
-| [FERL-10](speedup_audit/ferl.md) | bit-identical | measured | per-scan Python overhead that grows with d: dead debug arrays, d tiny `logical_and` calls, list-of-arrays paths | open |
-| [FERL-14](speedup_audit/ferl.md) | bit-identical | measured | learned/cci housekeeping per scan and per fit | open |
+| [FERL-10](speedup_audit/ferl.md) | bit-identical | measured | per-scan Python overhead that grows with d: dead debug arrays, d tiny `logical_and` calls, list-of-arrays paths | dropped: the debug arrays were already gone, the rest under 1% of a scan |
+| [FERL-14](speedup_audit/ferl.md) | bit-identical | measured | learned/cci housekeeping per scan and per fit | exact, not faster: dropped |
 | [FERL-12](speedup_audit/ferl.md) | rounding-only | measured, code reading | restrict the Gini scan and the class sums to the node's support (rounding-only) | decision |
 | [FERL-16](speedup_audit/ferl.md) | bit-identical | code reading | pruning recomputes every subtree impurity for every ancestor, every step and every alpha | open |
-| [FERL-17](speedup_audit/ferl.md) | bit-identical | code reading | `predict_ds` copies the firing matrix; the leaf helpers loop over samples | open |
+| [FERL-17](speedup_audit/ferl.md) | bit-identical | code reading | `predict_ds` copies the firing matrix; the leaf helpers loop over samples | exact, not faster: dropped |
 | [FERL-18](speedup_audit/ferl.md) | bit-identical | code reading | the coverage bound, when a coverage threshold is set | open |
-| [FERL-26](speedup_audit/ferl.md) | bit-identical | measured | `sklearn.metrics` is imported at module load for one call in `fit_with_pruning` | open |
+| [FERL-26](speedup_audit/ferl.md) | bit-identical | measured | `sklearn.metrics` is imported at module load for one call in `fit_with_pruning` | dropped: `utils` and `_fitness` import it anyway |
 | [FERL-21](speedup_audit/ferl.md) | bit-identical | code reading | parallel node and feature scans, and what blocks them | open |
 | [FERL-22](speedup_audit/ferl.md) | rounding-only | code reading | numerics-changing options (listed, not proposed as exact) | decision |
 | [FERL-23](speedup_audit/ferl.md) | bit-identical | code reading | MDLP repeats per feature what depends only on y, and per level what a prefix sum gives | open |
-| [FERL-24](speedup_audit/ferl.md) | bit-identical | measured | the kernel covers one of five per-candidate steps and is resolved again for every candidate | open |
+| [FERL-24](speedup_audit/ferl.md) | bit-identical | measured | the kernel covers one of five per-candidate steps and is resolved again for every candidate | lookup done; the fused kernel open |
 | [MINE-01](speedup_audit/deep_mine.md) | bit-identical | measured | score an individual from its selected rules only, in rule-major layout (both rule modes) | done |
 | [MINE-02](speedup_audit/deep_mine.md) | bit-identical | measured | remember the fitness of every mask already scored | done |
 | [MINE-03](speedup_audit/deep_mine.md) | bit-identical | measured | score each distinct association row once, with counts | done |
@@ -593,6 +593,9 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | FERL-07 | bd9d032 | The 30 fits, per snapshot; the implementer's 313 cases. | Fixed/CCI 1.10x to 1.30x on five fits, 1.13x on a default fit; learned 1.04x to 1.05x; Gini 0.92x to 1.06x (three rounds, minimum, efficiency cores). |
 | 2026-12-14 | FERL-27 | 4f50087 | As above. | Gini 1.42x to 3.31x on three fits; the rest unchanged. |
 | 2026-12-14 | FERL-11 | c121498 | As above. | On its own stage (preparing a scan) 4.9x to 9.0x; whole fits of 16 to 30 rules 1.03x (128 features) to 1.34x (8 to 23 features), interleaved. Second wave together: fixed/CCI 1.10x to 1.37x, Gini 1.40x to 3.51x, learned 1.05x to 1.09x. All three rounds against the original: fixed/CCI 2.0x to 9.1x (16 fits), Gini 1.3x to 7.3x (9), learned 1.3x to 2.4x (5), one run each. |
+| 2026-12-14 | FERL-15 | dff3b57 | `ferl3_identity.py` against a8aa72f: 348 cases in 64 slices, all identical; `fit_with_pruning` 22 of 22; ten test files. | `predict_proba` 1.52x to 3.66x by mode and tree, `predict_ds` 1.28x to 1.64x, leaf matrix 1.34x to 1.47x (20,000 rows); 200 rows 1.58x to 2.59x. |
+| 2026-12-14 | FERL-24 (lookup) | 72af962 | As FERL-15. | 3.7 of 35 microseconds per Cython candidate call removed: at most 3% of a fit (20,133 calls in 2.4 s); a 7.8 s fit measured 1.00x; implementer-reported 1.11x. |
+| 2026-12-14 | FERL-14, FERL-17 | not committed | Exact (snapshots `32-FERL-14`, `35-FERL-17`). | Implementer-reported 1.01x to 1.03x and 1.00x to 1.02x: dropped. FERL-14's only sizeable saving (no membership table of the fixed sets in learned mode) would change a test that pins one table build per learned fit. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
