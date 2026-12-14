@@ -339,18 +339,117 @@ def _bootstrap_cut(values, cell, idx, n_classes, n):
     return 0.5 * (values[present[k]] + values[present[k + 1]])
 
 
+def _rows_sum_like_1d() -> bool:
+    """
+    Whether NumPy sums every row of a C-contiguous 2-D array exactly as it sums that row alone, one pairwise tree
+    per row. It does in NumPy 2.5; releases up to 2.2 buffer rows longer than 8,192 values, and the batched scans
+    would then differ in the last bits from scoring the candidates one by one.
+    """
+    generator = np.random.default_rng(0)
+    for rows, width in ((1, 2), (3, 3), (64, 5), (300, 8), (300, 9), (300, 17), (1, 100), (3, 100), (2, 9000),
+                        (1, 20001), (3, 60000)):
+        block = generator.random((rows, width))
+        if not np.array_equal(block.sum(axis=1), np.array([row.sum() for row in block])):
+            return False
+    return True
+
+
+_ROWS_SUM_LIKE_1D = _rows_sum_like_1d()
+# Elements (candidates x samples) of one block of candidates in the batched scans: a few megabytes.
+_SCAN_BLOCK = 1 << 18
+
+
+def _row_sums(block: np.ndarray) -> np.ndarray:
+    """Sum of every row of a C-contiguous 2-D array, each as ``np.sum`` of that row alone."""
+    if _ROWS_SUM_LIKE_1D:
+        return block.sum(axis=1)
+    return np.array([row.sum() for row in block])
+
+
+def _class_groups(y_codes: np.ndarray) -> tuple:
+    """
+    The samples grouped by class: their stable order by class code, the codes present and the bounds of each class's
+    samples in that order. A stable sort keeps the sample order inside a class.
+    """
+    order = np.argsort(y_codes, kind='stable')
+    present = np.unique(y_codes)
+    starts = np.searchsorted(y_codes[order], present)
+    ends = np.append(starts[1:], len(y_codes))
+    return order, present, starts, ends
+
+
+def _class_sums(weighted: np.ndarray, groups: tuple) -> np.ndarray:
+    """
+    The weight of each class present, ``(rows, classes present)``, for the rows of a C-contiguous ``(rows, n)``
+    array: the sum of ``weighted[row, y == class]`` as a 1-D array. A contiguous slice of the class-ordered row holds
+    the same values in the same order, so every sum is the same to the bit.
+    """
+    order, _, starts, ends = groups
+    by_class = np.ascontiguousarray(np.take(weighted, order, axis=1))
+    return np.stack([_row_sums(np.ascontiguousarray(by_class[:, a:b])) for a, b in zip(starts, ends)], axis=1)
+
+
+def _class_probabilities_from_sums(sums: np.ndarray, present: np.ndarray, n_classes: int) -> np.ndarray:
+    """:meth:`FERL._class_probabilities` of each row of :func:`_class_sums`: absent classes weigh 0."""
+    weights = np.zeros((len(sums), n_classes))
+    weights[:, present] = sums
+    total = _row_sums(weights)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        probabilities = weights / total[:, None]
+    probabilities[~(total > 0)] = 1.0 / n_classes
+    return probabilities
+
+
+def _purity_from_sums(class_sums: np.ndarray, total, n: int, minimum_coverage_threshold: float) -> float:
+    """:func:`compute_fuzzy_purity` of a vector from its total and the weights of the classes present in ``y``."""
+    if total == 0:
+        return float('inf')
+    gini = 1.0 - np.sum((class_sums / total) ** 2)
+    if total / n < minimum_coverage_threshold:
+        return float('inf')
+    return gini
+
+
+class _MembershipTable(dict):
+    """
+    The memberships of every (feature, fuzzy set) over the samples as one ``(candidates, samples)`` array ``table``,
+    candidates in feature order and, inside a feature, in fuzzy-set order; ``feature`` and ``term`` name each row's
+    feature and fuzzy set. As a dict it maps a feature to its ``(sets, samples)`` view of the table.
+    """
+
+    def __init__(self, table, offsets, feature=None, term=None):
+        super().__init__((f, table[offsets[f]:offsets[f + 1]]) for f in range(len(offsets) - 1))
+        self.table = table
+        self.offsets = offsets
+        if feature is None:
+            feature = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+            term = np.arange(offsets[-1]) - offsets[feature]
+        self.feature, self.term = feature, term
+
+
+def _membership_table(partitions, X: np.ndarray) -> _MembershipTable:
+    """The memberships of the rows of ``X`` in every fuzzy set of ``partitions``."""
+    offsets = np.concatenate(([0], np.cumsum([len(variable) for variable in partitions]))).astype(np.intp)
+    table = np.empty((offsets[-1], X.shape[0]))
+    for feature, variable in enumerate(partitions):
+        for term, fuzzy_set in enumerate(variable):
+            table[offsets[feature] + term] = fuzzy_set.membership(X[:, feature])
+    return _MembershipTable(table, offsets)
+
+
 class _CandidateStatics:
     """
     What a (node, feature, fuzzy set) candidate of the fixed CCI scan has that does not depend on the tree's votes:
-    its membership total and coverage, and (filled in when first read) its majority class, class distribution and
-    Gini purity. A node's membership is fixed once the node exists, so these never change.
+    its membership total and coverage, and (filled in when first needed) its majority class, the weight of each class
+    present, class distribution and Gini purity. A node's membership is fixed once the node exists, so these never
+    change.
     """
-    __slots__ = ('total', 'coverage', 'prediction', 'probabilities', 'purity')
+    __slots__ = ('total', 'coverage', 'prediction', 'class_sums', 'probabilities', 'purity')
 
     def __init__(self, total, n_samples):
         self.total = total
         self.coverage = total / n_samples
-        self.prediction = self.probabilities = self.purity = None
+        self.prediction = self.class_sums = self.probabilities = self.purity = None
 
 
 class LearnedRampSet:
@@ -538,15 +637,10 @@ class FERL(BaseEstimator, ClassifierMixin):
         if (self._last_X_shape != X.shape or
             len(self._membership_cache) == 0):
 
-            self._membership_cache = {}
             self._last_X_shape = X.shape
 
             # Pre-compute all memberships
-            for feature_idx, fuzzy_var in enumerate(self.fuzzy_partitions_):
-                feature_memberships = np.zeros((len(fuzzy_var), X.shape[0]))
-                for fz_idx, fuzzy_set in enumerate(fuzzy_var):
-                    feature_memberships[fz_idx] = fuzzy_set.membership(X[:, feature_idx])
-                self._membership_cache[feature_idx] = feature_memberships
+            self._membership_cache = _membership_table(self.fuzzy_partitions_, X)
 
         return self._membership_cache
 
@@ -1006,12 +1100,7 @@ class FERL(BaseEstimator, ClassifierMixin):
             sample_indices = self._rng.choice(X.shape[0], n_samples, replace=False)
             X_sample = X[sample_indices]
             y_sample = y[sample_indices]
-            cached_memberships = {}
-            for feature_idx, fuzzy_var in enumerate(self.fuzzy_partitions_):
-                feature_memberships = np.zeros((len(fuzzy_var), X_sample.shape[0]))
-                for fz_idx, fuzzy_set in enumerate(fuzzy_var):
-                    feature_memberships[fz_idx] = fuzzy_set.membership(X_sample[:, feature_idx])
-                cached_memberships[feature_idx] = feature_memberships
+            cached_memberships = _membership_table(self.fuzzy_partitions_, X_sample)
         else:
             sample_indices = None
             X_sample = X
@@ -1067,14 +1156,18 @@ class FERL(BaseEstimator, ClassifierMixin):
         from ._ferl_backend import load_kernels
         return load_kernels()
 
-    def _split_cci(self, ctx: dict, truth_values: np.ndarray, new_codes: np.ndarray, baseline: str) -> float:
+    def _split_cci(self, ctx: dict, truth_values: np.ndarray, new_codes: np.ndarray, baseline: str,
+                   total=None) -> float:
         """
         :func:`compute_fuzzy_cci` of a candidate, from the class codes of its predictions against the scan's
-        ``baseline`` predictions (``'base'``: soft votes; ``'skeleton'``: the tree's hard predictions).
+        ``baseline`` predictions (``'base'``: soft votes; ``'skeleton'``: the tree's hard predictions). ``total`` is
+        ``np.sum(truth_values)`` when the caller has it already.
         """
-        if len(truth_values) == 0 or np.sum(truth_values) == 0:
+        if total is None:
+            total = np.sum(truth_values)
+        if len(truth_values) == 0 or total == 0:
             return float(0.0)
-        if _calculate_coverage(truth_values, len(truth_values)) < self.coverage_threshold:
+        if total / len(truth_values) < self.coverage_threshold:
             return float(-1.0)
         return _cci_from_codes(ctx['y_codes'], ctx[f'{baseline}_codes'], new_codes, ctx['class_counts'],
                                ctx[f'{baseline}_counts'], self._baseline_f1(ctx, baseline))
@@ -1106,6 +1199,43 @@ class FERL(BaseEstimator, ClassifierMixin):
             candidate.prediction = (self.classes_[0] if candidate.total == 0 else
                                     self._majority_from_codes(y_codes, full_path_membership))
         return candidate.prediction
+
+    @staticmethod
+    def _groups(ctx: dict) -> tuple:
+        """The scan's samples grouped by class (:func:`_class_groups`), made once per scan."""
+        if 'class_groups' not in ctx:
+            ctx['class_groups'] = _class_groups(ctx['y_codes'])
+        return ctx['class_groups']
+
+    def _candidate_class_sums(self, ctx: dict, candidate, full_path_membership: np.ndarray) -> None:
+        """Keep in the candidate the weight of each class present: the sums of its membership over the class's samples."""
+        candidate.class_sums = _class_sums(full_path_membership[None, :], self._groups(ctx))[0]
+
+    def _new_candidate_statics(self, ctx: dict, existing_membership: np.ndarray, flat: np.ndarray, keys: list,
+                               statics: dict) -> None:
+        """
+        Make the statics of the candidates ``flat`` (rows of the membership table; ``keys`` are their (feature, set))
+        in blocks: the products with the node's membership, their totals and, for the soft-vote scoring, the weight of
+        each class and the class distribution of those that will be scored. Every sum is the sum of the same values in
+        the same order as scoring the candidate alone (:func:`_row_sums`, :func:`_class_sums`).
+        """
+        table = ctx['cached_memberships'].table
+        n = len(existing_membership)
+        step = max(1, _SCAN_BLOCK // n)
+        for lo in range(0, len(flat), step):
+            block = table[flat[lo:lo + step]]                 # a copy: the rows of the candidates
+            block *= existing_membership
+            made = [_CandidateStatics(total, n) for total in _row_sums(block)]
+            statics.update(zip(keys[lo:lo + step], made))
+            if ctx['consistent']:
+                wanted = [j for j, candidate in enumerate(made)
+                          if candidate.total != 0 and candidate.coverage >= self.coverage_threshold]
+                if wanted:
+                    groups = self._groups(ctx)
+                    sums = _class_sums(block if len(wanted) == len(made) else block[wanted], groups)
+                    probabilities = _class_probabilities_from_sums(sums, groups[1], len(self.classes_))
+                    for position, j in enumerate(wanted):
+                        made[j].class_sums, made[j].probabilities = sums[position], probabilities[position]
 
     def _node_cci_checks(self, node, X: np.array, y: np.array, ctx: dict = None) -> float:
         """
@@ -1201,76 +1331,77 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_coverage = 0.0
         best_candidate = best_memberships = None
 
-        # Combine paths: element-wise AND for each feature
-        legal_paths = [np.logical_and(node['father_path'][i], node['child_splits'][i]) for i in range(len(node['father_path']))]
+        # Combine paths: element-wise AND of the father's path and the node's open splits, as one vector over the
+        # candidates of the membership table (feature order, then fuzzy-set order).
+        legal = np.concatenate(node['father_path']) & np.concatenate(node['child_splits'])
+        flat = np.flatnonzero(legal)
+        keys = list(zip(cached_memberships.feature[flat].tolist(), cached_memberships.term[flat].tolist()))
+        statics = known if known is not None else {}
+        missing = [position for position, key in enumerate(keys) if key not in statics]
+        if missing:
+            self._new_candidate_statics(ctx, existing_membership, flat[missing], [keys[p] for p in missing], statics)
 
-        for feature in range(n_features):
-            for fz_index in range(len(self.fuzzy_partitions_[feature])):
-                if legal_paths[feature][fz_index]:
-                    # Use cached membership
-                    memberships = cached_memberships[feature][fz_index]
-                    candidate = None if known is None else known.get((feature, fz_index))
-                    full_path_membership = None
-                    if candidate is None:
-                        full_path_membership = memberships * existing_membership
-                        candidate = _CandidateStatics(np.sum(full_path_membership), n)
-                        if known is not None:
-                            known[(feature, fz_index)] = candidate
+        for (feature, fz_index), index in zip(keys, flat.tolist()):
+            memberships = cached_memberships.table[index]
+            candidate = statics[(feature, fz_index)]
+            full_path_membership = None
 
-                    # OPTIMIZATION: Early skip for very low coverage splits (large datasets)
-                    coverage = candidate.coverage
-                    if coverage < self.coverage_threshold:
-                        continue
+            # OPTIMIZATION: Early skip for very low coverage splits (large datasets)
+            coverage = candidate.coverage
+            if coverage < self.coverage_threshold:
+                continue
 
+            if candidate.total == 0:
+                # Memberships are never negative, so a zero total means every product is 0: the votes do
+                # not change and the three scores are the constants the full computation returns.
+                cci = float(0.0)
+            elif consistent:
+                # Simulate adding this candidate node in the soft-vote space:
+                # add its membership-weighted class distribution and re-argmax.
+                if candidate.probabilities is None:
+                    self._candidate_class_sums(ctx, candidate, memberships * existing_membership)
+                    candidate.probabilities = _class_probabilities_from_sums(
+                        candidate.class_sums[None, :], ctx['class_groups'][1], len(self.classes_))[0]
+                new_rows = self._candidate_vote_codes(
+                    votes_rows, memberships[rows] * existing_rows, candidate.probabilities)
+                cci = _cci_from_codes(y_rows, base_rows, new_rows, ctx['class_counts'], ctx['base_counts'], before)
+            else:
+                # Legacy: hard override of predictions for samples with
+                # significant membership in the candidate node.
+                if full_path_membership is None:
+                    full_path_membership = memberships * existing_membership
+                child_prediction = self._candidate_prediction(candidate, y_codes, full_path_membership)
+                child_codes = ctx['skeleton_codes'].copy()
+                child_codes[full_path_membership > 0.01] = np.searchsorted(self.classes_, child_prediction)
+                cci = self._split_cci(ctx, full_path_membership, child_codes, 'skeleton')
+
+            # Coverage-aware growth: reward reaching currently-uncovered
+            # samples (fraction of them this candidate would start firing).
+            if coverage_weight > 0.0 and n_uncovered > 0:
+                if full_path_membership is None:
+                    full_path_membership = memberships * existing_membership
+                coverage_gain = np.mean(full_path_membership[uncovered_mask] > 1e-3)
+                cci = cci + coverage_weight * coverage_gain
+
+            # The purity is read only to take or to tie the best score.
+            if cci >= best_cci:
+                if candidate.purity is None:
                     if candidate.total == 0:
-                        # Memberships are never negative, so a zero total means every product is 0: the votes do
-                        # not change and the three scores are the constants the full computation returns.
-                        cci = float(0.0)
-                    elif consistent:
-                        # Simulate adding this candidate node in the soft-vote space:
-                        # add its membership-weighted class distribution and re-argmax.
-                        if candidate.probabilities is None:
+                        candidate.purity = float('inf')
+                    else:
+                        if candidate.class_sums is None:
                             if full_path_membership is None:
                                 full_path_membership = memberships * existing_membership
-                            candidate.probabilities = self._class_probabilities(y_sample, full_path_membership)
-                        new_rows = self._candidate_vote_codes(
-                            votes_rows, memberships[rows] * existing_rows, candidate.probabilities)
-                        cci = _cci_from_codes(y_rows, base_rows, new_rows, ctx['class_counts'], ctx['base_counts'], before)
-                    else:
-                        # Legacy: hard override of predictions for samples with
-                        # significant membership in the candidate node.
-                        if full_path_membership is None:
-                            full_path_membership = memberships * existing_membership
-                        child_prediction = self._candidate_prediction(candidate, y_codes, full_path_membership)
-                        child_codes = ctx['skeleton_codes'].copy()
-                        child_codes[full_path_membership > 0.01] = np.searchsorted(self.classes_, child_prediction)
-                        cci = self._split_cci(ctx, full_path_membership, child_codes, 'skeleton')
-
-                    # Coverage-aware growth: reward reaching currently-uncovered
-                    # samples (fraction of them this candidate would start firing).
-                    if coverage_weight > 0.0 and n_uncovered > 0:
-                        if full_path_membership is None:
-                            full_path_membership = memberships * existing_membership
-                        coverage_gain = np.mean(full_path_membership[uncovered_mask] > 1e-3)
-                        cci = cci + coverage_weight * coverage_gain
-
-                    # The purity is read only to take or to tie the best score.
-                    if cci >= best_cci:
-                        if candidate.purity is None:
-                            if candidate.total == 0:
-                                candidate.purity = float('inf')
-                            else:
-                                if full_path_membership is None:
-                                    full_path_membership = memberships * existing_membership
-                                candidate.purity = compute_fuzzy_purity(
-                                    full_path_membership, y_sample, self.coverage_threshold)
-                        if cci > best_cci or candidate.purity < best_purity:
-                            best_cci = cci
-                            best_feature = feature
-                            best_fuzzy_set = fz_index
-                            best_coverage = coverage
-                            best_purity = candidate.purity
-                            best_candidate, best_memberships = candidate, memberships
+                            self._candidate_class_sums(ctx, candidate, full_path_membership)
+                        candidate.purity = _purity_from_sums(
+                            candidate.class_sums, candidate.total, n, self.coverage_threshold)
+                if cci > best_cci or candidate.purity < best_purity:
+                    best_cci = cci
+                    best_feature = feature
+                    best_fuzzy_set = fz_index
+                    best_coverage = coverage
+                    best_purity = candidate.purity
+                    best_candidate, best_memberships = candidate, memberships
 
         child_decision = node['prediction']
         if best_feature != -1:
@@ -1390,15 +1521,19 @@ class FERL(BaseEstimator, ClassifierMixin):
                 # Score both ramp directions in the soft-vote CCI space.
                 for direction in ('below', 'above'):
                     full = LearnedRampSet(center, h, direction).membership(xf) * existing
-                    coverage = float(np.sum(full)) / n
+                    total = np.sum(full)
+                    coverage = float(total) / n
                     if coverage < self.coverage_threshold:
                         continue
-                    child_probs = self._class_probabilities(y_sample, full)
+                    # The weight of each class is summed once, for the class distribution and for the purity.
+                    groups = self._groups(ctx)
+                    class_sums = _class_sums(full[None, :], groups)
+                    child_probs = _class_probabilities_from_sums(class_sums, groups[1], len(self.classes_))[0]
                     new_codes = self._candidate_vote_codes(base_votes, full, child_probs)
-                    cci = self._split_cci(ctx, full, new_codes, 'base')
+                    cci = self._split_cci(ctx, full, new_codes, 'base', total)
                     if coverage_weight > 0.0 and n_uncovered > 0:
                         cci = cci + coverage_weight * np.mean(full[uncovered_mask] > 1e-3)
-                    purity = compute_fuzzy_purity(full, y_sample, self.coverage_threshold)
+                    purity = _purity_from_sums(class_sums[0], total, n, self.coverage_threshold)
                     if cci > best_cci or (cci == best_cci and purity < best_purity):
                         best_cci, best_purity = cci, purity
                         best_feature, best_center, best_h, best_coverage = feature, center, h, coverage
