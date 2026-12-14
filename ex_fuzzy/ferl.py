@@ -1093,14 +1093,19 @@ class FERL(BaseEstimator, ClassifierMixin):
             cached_memberships = self._get_cached_memberships(X_sample)
 
         consistent = getattr(self, 'consistent_cci', False) and getattr(self, 'prediction_mode', 'soft') == 'soft'
-        skeleton_yhat = self.predict(X_sample)
-        ones_mask = np.ones_like(X_sample, dtype=bool)
-        if consistent:
-            base_votes, base_total = self._predict_proba_all_nodes(
-                X_sample, ones_mask, return_votes=True)
+        if consistent and X.shape[0] == getattr(self, '_n_train', None):
+            # The soft-vote baseline from the memberships the nodes store; the tree's hard prediction is not read.
+            base_votes, base_total = self._stored_votes(sample_indices, len(y_sample))
+            skeleton_yhat = None
         else:
-            base_votes = None
-            base_total = None
+            skeleton_yhat = self.predict(X_sample)
+            ones_mask = np.ones_like(X_sample, dtype=bool)
+            if consistent:
+                base_votes, base_total = self._predict_proba_all_nodes(
+                    X_sample, ones_mask, return_votes=True)
+            else:
+                base_votes = None
+                base_total = None
 
         # Coverage-aware growth: mark samples the current tree does not cover
         # (zero total firing) so candidate splits can be rewarded for reaching them.
@@ -1115,7 +1120,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         # Class codes and macro-F1 counts of the baseline predictions, shared by every candidate of the scan.
         n_classes = len(self.classes_)
         y_codes = self._label_codes(y_sample)
-        skeleton_codes = self._label_codes(skeleton_yhat)
+        skeleton_codes = None if skeleton_yhat is None else self._label_codes(skeleton_yhat)
         base_codes = np.argmax(base_votes, axis=1) if consistent else None
 
         return {
@@ -1130,11 +1135,38 @@ class FERL(BaseEstimator, ClassifierMixin):
             'y_codes': y_codes,
             'class_counts': np.bincount(y_codes, minlength=n_classes),
             'skeleton_codes': skeleton_codes,
-            'skeleton_counts': _f1_counts(y_codes, skeleton_codes, n_classes),
+            'skeleton_counts': None if skeleton_codes is None else _f1_counts(y_codes, skeleton_codes, n_classes),
             'base_codes': base_codes,
             'base_counts': None if base_codes is None else _f1_counts(y_codes, base_codes, n_classes),
         }
 
+
+    def _stored_votes(self, sample_indices, n_rows: int) -> tuple:
+        """
+        ``_predict_proba_all_nodes(X, ones, return_votes=True)`` of the training rows (``prediction_mode='soft'``): the
+        soft votes and their total, from the memberships the nodes store (a node stores the product of the
+        memberships along its path, built as the prediction builds it). The nodes are added in the order of
+        ``_predict_proba_all_nodes`` (by path length, then stably by the label of their prediction; the root is
+        skipped), so the sums are the same to the bit. ``sample_indices`` picks the rows of a sample.
+        """
+        if not hasattr(self, '_cached_all_nodes'):
+            self._cached_all_nodes = self._extract_all_nodes()
+        n_classes = len(self.classes_)
+        votes = np.zeros((n_rows, n_classes))
+        total = np.zeros(n_rows)
+        for entry in sorted(self._cached_all_nodes, key=lambda entry: _label_sort_key(entry['prediction'])):
+            if entry['path_length'] == 0:
+                continue
+            node = self.node_dict_access.get(entry['name'])
+            probabilities = node.get('class_probabilities') if node is not None else None
+            if probabilities is None or len(probabilities) != n_classes:
+                continue
+            membership = node['existing_membership']
+            if sample_indices is not None:
+                membership = membership[sample_indices]
+            votes += membership[:, np.newaxis] * probabilities[np.newaxis, :]
+            total += membership
+        return votes, total
 
     @staticmethod
     def _load_native_kernels():
