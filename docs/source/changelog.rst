@@ -53,6 +53,20 @@ Performance
   - Measured in CPU time at background priority, a fit takes 0.13 to 0.37 of its former time with the
     default CCI criterion, 0.34 to 0.83 with Gini, and 0.43 to 0.60 with learned splits and the bootstrap
     width. Timings on idle cores are pending.
+- **FERL**, third round. Every tree and prediction is identical to the bit, with the three split settings,
+  both backends, sampled splits, multiway splits and the four prediction modes:
+
+  - The fixed CCI scan multiplies and sums the new candidates of a scan in blocks, and takes the weight of
+    each class from one class-ordered pass; the class distribution and the Gini purity are read from those
+    sums.
+  - The Gini scan scores the candidates of a node in blocks across features, not feature by feature.
+  - With ``consistent_cci`` and soft prediction, the baseline votes of a scan come from the memberships the
+    nodes store, instead of predicting the training set at every growth step.
+  - Measured in CPU time at background priority, a fit takes a further 0.73 to 0.91 of its time with the
+    default CCI criterion (six fits) and 0.28 to 0.71 with Gini (three fits); learned splits gain 5 to 9%.
+    Against the code before the three rounds, a fit takes 0.11 to 0.51 of its former time with CCI (16
+    fits), 0.14 to 0.79 with Gini (9 fits) and 0.42 to 0.79 with learned splits (5 fits). Timings on idle
+    cores are pending.
 - **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
   ties, string labels and missing values.
 
@@ -124,6 +138,14 @@ Fixed
   sorted the value was not the Karnik-Mendel bound. The end points are now computed directly, by sorting the
   centroids and evaluating every switch point. Values change where the old iteration was wrong; where it
   converged they may move in the last bits.
+- **FERL's node list**: the list of nodes that prediction reads was not dropped when the root received its
+  prediction at the end of a fit, nor when a tree was pruned or restored. After a fit that stopped without a
+  further split, ``prediction_mode='winner'`` predicted the label -1 for every sample that only the root
+  covers, and ``'hard_gate'`` gave those rows uniform probabilities; in the ``'soft_gate'``, ``'hard_gate'``
+  and ``'winner'`` modes ``fit_with_pruning`` scored its alphas on nodes that were no longer in the tree and
+  could choose another alpha. The list is now dropped wherever the tree changes, and when a model is
+  unpickled. The default ``'soft'`` mode is unchanged to the bit (fits, pruned fits and predictions), and so
+  are unpruned fits read in ``'soft_gate'``.
 - **``mixture_search`` with optimised partitions**: the memo of the mixture objective was keyed on the rules
   alone, so a candidate with the same rules over other fuzzy sets received another candidate's score (64 of
   124 memo hits in a short fit, by up to 0.013 in macro F1). The key now holds the fuzzy sets the rules read.
