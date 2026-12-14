@@ -110,39 +110,41 @@ def _decode_condition_rows(features: np.ndarray, codes: np.ndarray, consequents:
     feature, stably, and keeping the last slot of every feature reproduces that; the slots with -1 are then
     dropped. Returns None for terms below -1, which only genes outside the bounds give.
     """
-    if np.any(codes < -1):
+    if np.min(codes, initial=0) < -1:
         return None
+    n_rules, n_slots = features.shape
+    rule = np.arange(n_rules)[:, None]
     order = np.argsort(features, axis=1, kind='stable')
-    features = np.take_along_axis(features, order, axis=1)
-    codes = np.take_along_axis(codes, order, axis=1)
+    features = features[rule, order]
+    codes = codes[rule, order]
     kept = codes != -1
     kept[:, :-1] &= features[:, :-1] != features[:, 1:]
     # Kept slots first, in feature order; -1 in both arrays after them.
+    count = kept.sum(axis=1)
     packing = np.argsort(~kept, axis=1, kind='stable')
-    kept = np.take_along_axis(kept, packing, axis=1)
-    features = np.where(kept, np.take_along_axis(features, packing, axis=1), -1).astype(np.int64)
-    codes = np.where(kept, np.take_along_axis(codes, packing, axis=1), -1).astype(np.int64)
-    width = max(int(kept.sum(axis=1).max(initial=0)), 1)
+    packed = np.arange(n_slots) < count[:, None]
+    features = np.where(packed, features[rule, packing], -1).astype(np.int64, copy=False)
+    codes = np.where(packed, codes[rule, packing], -1).astype(np.int64, copy=False)
+    width = max(int(count.max(initial=0)), 1)
     rows = rules._ConditionRows(np.ascontiguousarray(features[:, :width]),
                                 np.ascontiguousarray(codes[:, :width]), n_features)
-    active = (consequents != -1) & kept.any(axis=1)
-
-    keys = rows.row_keys()
-    selected, kept_consequents, kept_weights = [], [], []
-    for klass in range(n_classes):
-        seen = {}
-        for source in np.flatnonzero(active & (consequents == klass)):
-            # The same equivalence classes as the dense rows: a rule is its conditions.
-            weight = float(raw_weights[source]) if ds_mode == 2 else 1.0
-            if seen.setdefault(keys[source], source) != source:
-                continue
+    # A rule with a consequent of 0..n_classes - 1 and a condition. Grouped by class (the rules of a class in their
+    # order, the classes in increasing order: a stable sort of the classes), the first of the rules that have the
+    # same conditions is kept: a rule is its conditions, as in the dense rows.
+    sources = np.flatnonzero((consequents >= 0) & (consequents < n_classes) & (count > 0))
+    sources = sources[np.argsort(consequents[sources], kind='stable')]
+    pairs = np.concatenate((rows.features, rows.codes), axis=1)[sources]
+    seen, selected = set(), []
+    for source, klass, pair in zip(sources.tolist(), consequents[sources].tolist(), pairs):
+        mark = (klass, pair.tobytes())
+        if mark not in seen:
+            seen.add(mark)
             selected.append(source)
-            kept_consequents.append(klass)
-            kept_weights.append(weight)
     if not selected:
         return _DecodedCandidate(rows[np.empty(0, dtype=np.intp)], np.empty(0, dtype=int), np.empty(0))
-    return _DecodedCandidate(rows[np.asarray(selected)], np.asarray(kept_consequents, dtype=int),
-                             np.asarray(kept_weights, dtype=float))
+    selected = np.asarray(selected)
+    weights = np.asarray(raw_weights[selected], dtype=float) if ds_mode == 2 else np.ones(len(selected))
+    return _DecodedCandidate(rows[selected], consequents[selected].astype(int), weights)
 
 
 def firing_strengths(antecedents: np.ndarray, truth, n_samples: int, interval: bool,
