@@ -85,22 +85,34 @@ def generate_random_rules(nAnts: int, nRules: int, n_linguistic_variables: int, 
     """
     Generates random rules for the given parameters.
 
+    Antecedent ``j`` of a rule is drawn from ``-1`` (the variable is not used) to the last term of variable ``j``,
+    each of those values equally likely, and the consequent from ``class_names``.
+
     Args:
-        nAnts: number of ants in the classifier.
+        nAnts: number of ants in the classifier: the antecedents of a rule, one per input variable.
         nRules: number of rules in the classifier.
-        n_linguistic_variables: number of linguistic variables in the classifier.
+        n_linguistic_variables: number of terms of each linguistic variable, not the number of variables: a list
+            of integers with one count per variable (``nAnts`` of them), or one integer for all the variables.
         class_names: classes in the classifier.
 
     Returns:
-        a list of tuples with the antecedents and consequents of the rules.
+        a list with the antecedents and consequents of the rules, as tuples.
+
+    Raises:
+        ValueError: if the counts differ and there are not ``nAnts`` of them.
     """
     rules = []
     bound = _term_bound(n_linguistic_variables)
+    bounds = _term_bounds(n_linguistic_variables, nAnts) if bound is None and nAnts > 0 and nRules > 0 else None
     for i in range(nRules):
         if bound is not None and nAnts > 0:
             # One draw per antecedent used to be one call each; the legacy generator gives the same values, and
             # leaves the same state, for a batch of nAnts as for nAnts calls of size 1 (tests/test_evaluation_speedups.py).
+            # With one count for every variable this is the draw the call has always made.
             antecedents = list(np.random.randint(-1, bound, size=nAnts))
+        elif bounds is not None:
+            # Antecedent j below its own variable's count: the high bound is broadcast against the draws.
+            antecedents = list(np.random.randint(-1, bounds, size=nAnts))
         else:
             antecedents = []
             for j in range(nAnts):
@@ -112,20 +124,43 @@ def generate_random_rules(nAnts: int, nRules: int, n_linguistic_variables: int, 
     return rules
 
 
+def _is_count(value) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
 def _term_bound(n_linguistic_variables):
     """
-    The exclusive upper bound ``np.random.randint(-1, n_linguistic_variables, size=1)`` draws below: the number itself,
-    or, for a list with one count per variable, its first entry (the call broadcasts the list against a draw of
-    size one). None for anything else, which keeps the call as it was.
+    The exclusive upper bound that every antecedent draws below when the variables all have the same number of
+    terms: the number itself, or the common entry of a list of integer counts. None for anything else (counts that
+    differ, which :func:`_term_bounds` reads, or values that are not integer counts).
     """
     if np.ndim(n_linguistic_variables) == 0:
         bound = n_linguistic_variables
     elif np.ndim(n_linguistic_variables) == 1 and len(n_linguistic_variables) > 0:
         bound = n_linguistic_variables[0]
+        if not all(_is_count(count) and count == bound for count in n_linguistic_variables):
+            return None
     else:
         return None
 
-    return bound if isinstance(bound, (int, np.integer)) and not isinstance(bound, (bool, np.bool_)) else None
+    return bound if _is_count(bound) else None
+
+
+def _term_bounds(n_linguistic_variables, n_ants: int):
+    """
+    The exclusive upper bound of each antecedent, as an array, for a list of integer counts that differ: the number
+    of terms of variable ``j`` bounds antecedent ``j``. None for anything else.
+
+    Raises:
+        ValueError: if there are not ``n_ants`` counts.
+    """
+    if (np.ndim(n_linguistic_variables) != 1 or len(n_linguistic_variables) == 0
+            or not all(_is_count(count) for count in n_linguistic_variables)):
+        return None
+    if len(n_linguistic_variables) != n_ants:
+        raise ValueError(f'{len(n_linguistic_variables)} term counts were given for {n_ants} antecedents: '
+                         'give one count per variable.')
+    return np.asarray(n_linguistic_variables, dtype=np.int64)
 
 
 def membership_randomrule(rule, X: np.array, fuzzy_variables: list[fs.fuzzyVariable]):

@@ -78,12 +78,13 @@ class TestBootstrappingTest:
 
     def test_random_rules_respect_the_rule_shape(self):
         np.random.seed(0)
-        random_rules = bt.generate_random_rules(4, 5, [3, 3, 2, 3], np.array([0, 1, 2]))
+        counts = [3, 3, 2, 3]
+        random_rules = bt.generate_random_rules(4, 5, counts, np.array([0, 1, 2]))
 
         assert len(random_rules) == 5
         for antecedents, consequent in random_rules:
             assert len(antecedents) == 4
-            assert all(-1 <= value < 3 for value in antecedents)
+            assert all(-1 <= value < count for value, count in zip(antecedents, counts))
             assert consequent in (0, 1, 2)
 
     @pytest.mark.parametrize('fuzzy_type, shape', [
@@ -393,3 +394,144 @@ class TestStatisticalValidation:
         # For a 2-class problem, random is 0.5
         # Should be at least as good as random (with margin for small sample variance)
         assert accuracy >= 0.4, f"Accuracy {accuracy} is too low"
+
+
+# ------------------------------------------------------------------------------------------------ random rules
+def _random_rules_one_call_each(n_ants, n_rules, counts, class_names):
+    """generate_random_rules as it has always drawn for equal counts: one generator call of size 1 per antecedent."""
+    out = []
+    for _ in range(n_rules):
+        antecedents = [np.random.randint(-1, counts, size=1)[0] for _ in range(n_ants)]
+        out.append((antecedents, np.random.choice(class_names)))
+    return out
+
+
+def _mixed_term_data(order, seed=0, n=120):
+    """Five columns of 3, 2, 5, 4 and 3 terms (a numeric one, three categorical, a numeric one), three classes,
+    their columns in the given order; the partitions, the term counts and a hand rule base of in-range rules."""
+    rng = np.random.default_rng(seed)
+    columns = [rng.normal(size=n), rng.integers(0, 2, n), rng.integers(0, 5, n), rng.integers(0, 4, n), rng.normal(size=n)]
+    X = np.column_stack(columns).astype(float)
+    y = np.digitize(columns[0] + 0.7 * (columns[2] == 1) - 0.5 * (columns[1] == 1), [-0.3, 0.6])
+    X = X[:, order]
+    lvs = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    counts = [len(variable) for variable in lvs]
+    assert counts == [[3, 2, 5, 4, 3][j] for j in order]
+    per_class = [[[0 if c > 0 else -1 for c in counts[:1]] + [-1] * 4, [-1, 1, -1, -1, 0]],
+                 [[-1, -1, counts[2] - 1, -1, -1], [-1, 0, -1, counts[3] - 1, -1]], [[-1, -1, -1, -1, counts[4] - 1]]]
+    master = rl.MasterRuleBase([rl.RuleBaseT1(lvs, [rl.RuleSimple(codes, consequent=k) for codes in codes_list])
+                                for k, codes_list in enumerate(per_class)])
+    return X, y, lvs, counts, master
+
+
+MIXED_ORDERS = [[0, 1, 2, 3, 4], [1, 0, 3, 2, 4], [4, 3, 2, 1, 0]]
+
+
+class TestRandomRulesPerVariable:
+    """Antecedent j of a random rule is drawn from -1 to the last term of variable j."""
+
+    @pytest.mark.parametrize('counts', [[3, 2, 5, 4, 3], [2, 5, 4, 3, 3], [5, 2, 2, 7], [1, 4], [6, 1, 3]])
+    def test_each_antecedent_stays_in_its_variables_range_and_reaches_every_term(self, counts):
+        np.random.seed(0)
+        drawn = bt.generate_random_rules(len(counts), 3000, counts, np.array([0, 1, 2]))
+        columns = np.array([antecedents for antecedents, _ in drawn])
+        assert columns.shape == (3000, len(counts))
+        for j, count in enumerate(counts):
+            values, frequencies = np.unique(columns[:, j], return_counts=True)
+            assert list(values) == list(range(-1, count))  # in [-1, count) and every term drawn
+            assert frequencies.min() > 0.7 * 3000 / (count + 1)  # each value about as often as the others
+            assert frequencies.max() < 1.3 * 3000 / (count + 1)
+        assert all(type(code) is np.int64 for antecedents, _ in drawn for code in antecedents)
+        assert {consequent for _, consequent in drawn} == {0, 1, 2}
+
+    def test_the_draws_are_seeded_and_the_generator_advances_as_the_batch_does(self):
+        counts = [4, 2, 5]
+        np.random.seed(11)
+        first = bt.generate_random_rules(3, 25, counts, np.array([0, 1]))
+        state = np.random.get_state()
+        np.random.seed(11)
+        again = bt.generate_random_rules(3, 25, counts, np.array([0, 1]))
+        assert [(list(a), c) for a, c in first] == [(list(a), c) for a, c in again]
+        assert np.array_equal(state[1], np.random.get_state()[1]) and state[2:] == np.random.get_state()[2:]
+
+    @pytest.mark.parametrize('counts', [3, (2, 2, 2, 2), np.array([5, 5, 5, 5]), [4, 4, 4, 4], [1, 1, 1, 1], [7], [3, 3, 3]])
+    @pytest.mark.parametrize('n_rules', [1, 6, 40])
+    @pytest.mark.parametrize('classes', [np.array([0, 1]), np.array(['a', 'bb', 'c'])])
+    def test_equal_counts_draw_what_one_call_per_antecedent_draws(self, counts, n_rules, classes):
+        np.random.seed(3)
+        expected = _random_rules_one_call_each(4, n_rules, counts, classes)
+        expected_state = np.random.get_state()
+        np.random.seed(3)
+        got = bt.generate_random_rules(4, n_rules, counts, classes)
+        got_state = np.random.get_state()
+        assert len(got) == len(expected)
+        for (antecedents, consequent), (slow_antecedents, slow_consequent) in zip(got, expected):
+            assert antecedents == slow_antecedents and consequent == slow_consequent
+            assert all(type(code) is np.int64 for code in antecedents)
+        assert np.array_equal(got_state[1], expected_state[1]) and got_state[2:] == expected_state[2:]
+
+    def test_the_same_counts_as_a_list_and_as_an_integer_draw_the_same_rules(self):
+        np.random.seed(9)
+        as_list = bt.generate_random_rules(5, 30, [4] * 5, np.array([0, 1]))
+        state = np.random.get_state()
+        np.random.seed(9)
+        as_integer = bt.generate_random_rules(5, 30, 4, np.array([0, 1]))
+        assert [(list(a), c) for a, c in as_list] == [(list(a), c) for a, c in as_integer]
+        assert np.array_equal(state[1], np.random.get_state()[1])
+
+    def test_counts_that_differ_need_one_per_antecedent(self):
+        for n_ants in (2, 5):
+            with pytest.raises(ValueError, match='one count per variable'):
+                bt.generate_random_rules(n_ants, 3, [3, 4, 5], np.array([0, 1]))
+        assert bt.generate_random_rules(0, 3, [3, 4, 5], np.array([0, 1]))[0][0] == []  # nothing to draw
+        assert bt.generate_random_rules(2, 0, [3, 4, 5], np.array([0, 1])) == []
+
+    @pytest.mark.parametrize('order', MIXED_ORDERS, ids=['first-3', 'first-2', 'first-3-reversed'])
+    def test_the_null_distribution_runs_and_draws_every_term_of_every_variable(self, order, monkeypatch):
+        X, y, lvs, counts, master = _mixed_term_data(order)
+        recorded = []
+        original = bt.generate_random_rules
+
+        def recording(*args):
+            rules_ = original(*args)
+            recorded.extend(rules_)
+            return rules_
+
+        monkeypatch.setattr(bt, 'generate_random_rules', recording)
+        np.random.seed(1)
+        null_distribution = bt.generate_null_distribution(master, X, y, 300, 10)
+        assert null_distribution.shape == (300, 10) and np.all(np.isfinite(null_distribution))
+        assert len(recorded) == 3000
+        for j, count in enumerate(counts):
+            assert {antecedents[j] for antecedents, _ in recorded} == set(range(-1, count))
+
+    @pytest.mark.parametrize('order', MIXED_ORDERS, ids=['first-3', 'first-2', 'first-3-reversed'])
+    def test_the_bootstrap_validation_of_rules_runs(self, order):
+        from ex_fuzzy import eval_rules as evr
+        X, y, lvs, counts, master = _mixed_term_data(order)
+        evaluation = evr.evalRuleBase(master, X, y)
+        evaluation.add_full_evaluation()
+        np.random.seed(2)
+        evaluation.p_bootstrapping_rules_validation(n=6, X=X, y=y)
+        p_values = [rule.boot_p_value for rule in master.get_rules()]
+        assert len(p_values) == 5 and all(0.0 <= p <= 1.0 for p in p_values)
+        p_values = bt.compute_rule_p_value(master, X, y, nSamples=6, nRules=5)
+        assert p_values.shape == (5,) and np.all((0 <= p_values) & (p_values <= 1))
+
+    def test_equal_counts_give_the_null_distribution_and_state_of_one_call_per_antecedent(self, iris):
+        X, y = iris
+        lvs = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+        master = rl.MasterRuleBase([rl.RuleBaseT1(lvs, [rl.RuleSimple([0, -1, -1, -1], consequent=k)]) for k in range(3)])
+        counts = [len(variable) for variable in lvs]
+        assert len(set(counts)) == 1
+        for n_samples, n_rules in ((1, 1), (4, 6), (7, 3)):
+            np.random.seed(5)
+            expected = np.array([[bt.quality_metric_rule(rule, X, y, lvs)
+                                  for rule in _random_rules_one_call_each(X.shape[1], n_rules, counts, np.unique(y))]
+                                 for _ in range(n_samples)])
+            expected_state = np.random.get_state()
+            np.random.seed(5)
+            got = bt.generate_null_distribution(master, X, y, n_samples, n_rules)
+            assert np.array_equal(got, expected, equal_nan=True)
+            got_state = np.random.get_state()
+            assert np.array_equal(got_state[1], expected_state[1]) and got_state[2:] == expected_state[2:]
