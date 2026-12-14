@@ -63,6 +63,21 @@ class TestBootstrapIntervals:
         for (X_sample, y_sample), idx in zip(samples, indexes):
             assert np.array_equal(X_sample, X[idx]) and np.array_equal(y_sample, y[idx])
 
+    @pytest.mark.parametrize('method', ['bootstrap_support_rules', 'bootstrap_confidence_rules',
+                                        'bootstrap_support_confinterval', 'bootstrap_confidence_confinterval'])
+    def test_a_data_frame_gives_the_statistics_of_its_values(self, fitted, method):
+        # The rows drawn used to index the frame itself, which raised KeyError; the firing of the frame is the firing
+        # of its values, and the draws are the same.
+        clf, Xv, yv = fitted
+        evaluator = evr.evalRuleBase(clf.rule_base, Xv, yv)
+        np.random.seed(4)
+        from_values = getattr(evaluator, method)(Xv, yv, 6)
+        state = np.random.get_state()
+        np.random.seed(4)
+        from_frame = getattr(evaluator, method)(pd.DataFrame(Xv), yv, 6)
+        assert _states_equal(np.random.get_state(), state)
+        assert from_frame.dtype == from_values.dtype and from_frame.tobytes() == from_values.tobytes()
+
     @pytest.mark.parametrize('draws', [1, 5])
     def test_support_and_confidence_equal_the_recomputation_on_each_resample(self, fitted, draws):
         clf, Xv, yv = fitted
@@ -1234,6 +1249,24 @@ class TestLoadedModifiers:
         ends = loaded.antecedents[0].condition_code('any_of', 'Ends')
         assert codes[-2:] == [ends, ends]
         assert loaded.antecedents[0].ordinal and not variables[0].ordinal  # the caller's list keeps its variable
+
+    def test_the_compound_names_of_each_variable_are_its_own(self):
+        # Two variables whose compound terms have other names: a name is searched in the list of the variable of
+        # its condition, never in the list read first.
+        master = _hand_rule_base(fs.FUZZY_SETS.t1)[0]
+        first, second = master.antecedents[0], master.antecedents[1]
+        variables = [fs.fuzzyVariable(first.name, first.linguistic_variables, compound_terms=[('Ends', [0, 2])]),
+                     fs.fuzzyVariable(second.name, second.linguistic_variables, compound_terms=[('Lower', [0, 1])])]
+        variables += list(master.antecedents[2:])
+        header = 'Rules for consequent: 0\n----------------\n'
+        text = header + ('IF 0 IS Ends AND 1 IS Lower WITH DS 0.1\nIF 1 IS Lower AND 2 IS High WITH DS 0.2\n'
+                         'IF 0 IS Ends WITH DS 0.3\n')
+        loaded = pers.load_fuzzy_rules(text, variables)
+        ends = variables[0].condition_code('any_of', 'Ends')
+        lower = variables[1].condition_code('any_of', 'Lower')
+        assert [list(rule.antecedents[:2]) for rule in loaded.get_rules()] == [[ends, lower], [-1, lower], [ends, -1]]
+        with pytest.raises(ValueError):  # a name of the other variable is not a name of this one
+            pers.load_fuzzy_rules(header + 'IF 0 IS Ends AND 1 IS Ends WITH DS 0.1\n', variables)
 
     def test_unknown_names_fail_as_before(self):
         variables = self._compound_variables()
