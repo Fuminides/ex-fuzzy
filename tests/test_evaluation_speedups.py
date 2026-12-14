@@ -13,6 +13,7 @@ import pytest
 from sklearn.datasets import load_iris
 
 from ex_fuzzy import bootstrapping_test as bt
+from ex_fuzzy import conformal as cf
 from ex_fuzzy import eval_rules as evr
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
@@ -682,3 +683,95 @@ class TestStabilitySummary:
         CountingNumpy.asarray_calls = 0
         ps.check_shared_variables([copy.deepcopy(master) for _ in range(4)])
         assert CountingNumpy.asarray_calls == 4 * terms  # copies are different objects: each is derived
+
+
+# ------------------------------------------------------------------------------------------------ conformal prediction
+def _slow_calibration(conf, X_cal, y_cal):
+    """What calibrate stores, from the public methods of the classifier: a firing for the class scores, another for the rules."""
+    clf = conf.clf
+    y_index = conf._encode_labels(np.asarray(y_cal))
+    scores = conf._class_nonconformity(np.asarray(X_cal))[np.arange(len(y_index)), y_index]
+    class_scores = {int(c): scores[y_index == c] for c in np.unique(y_index)}
+    rule_scores = clf.predict_proba_rules(np.asarray(X_cal), truth_degrees=False)
+    consequents = clf.rule_base.get_consequents()
+    rule_table = {}
+    for rule_idx, rule_class in enumerate(consequents):
+        correct = y_index == rule_class
+        if np.sum(correct) > 0:
+            rule_table[rule_idx] = rule_scores[correct, rule_idx]
+    return class_scores, rule_table
+
+
+def _same_tables(a, b):
+    return list(a) == list(b) and all(np.array_equal(a[k], b[k], equal_nan=True) and a[k].dtype == b[k].dtype for k in a)
+
+
+class TestConformalCalibration:
+    """EVAL-18: calibration fires the rule base once for the class scores and the rule scores."""
+
+    @pytest.mark.parametrize('score_type', ['membership', 'association', 'entropy'])
+    def test_the_calibration_tables_equal_the_ones_from_the_public_methods(self, fitted, score_type):
+        clf, X, y = fitted
+        for keep in (np.ones(len(y), dtype=bool), y != 2):  # all classes, and one absent from the calibration labels
+            conf = cf.ConformalFuzzyClassifier(clf, score_type=score_type)
+            assert conf.calibrate(X[keep], y[keep]) is conf
+            class_scores, rule_table = _slow_calibration(conf, X[keep], y[keep])
+            assert _same_tables(conf._calibration_scores, class_scores)
+            assert _same_tables(conf._rule_calibration, rule_table)
+            assert conf._calibrated
+
+    def test_one_firing_per_calibration(self, fitted, monkeypatch):
+        clf, X, y = fitted
+        fired = []
+        original = rl.MasterRuleBase._firing_from_truth
+        monkeypatch.setattr(rl.MasterRuleBase, '_firing_from_truth',
+                            lambda self, *args, **kwargs: fired.append(1) or original(self, *args, **kwargs))
+        cf.ConformalFuzzyClassifier(clf).calibrate(X, y)
+        assert len(fired) == 1
+        fired.clear()
+        cf.ConformalFuzzyClassifier(clf, score_type='entropy').calibrate(X, y)
+        assert len(fired) == 1
+
+    def test_the_cache_scope_is_left_whatever_happens(self, fitted, monkeypatch):
+        clf, X, y = fitted
+        conf = cf.ConformalFuzzyClassifier(clf)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError('boom')
+
+        monkeypatch.setattr(conf, '_calibrate_rules', fail)
+        with pytest.raises(RuntimeError):
+            conf.calibrate(X, y)
+        assert not hasattr(clf.rule_base, '_scoped_firing_cache')
+        assert not conf._calibrated
+        monkeypatch.undo()
+        conf.calibrate(X, y)
+        assert not hasattr(clf.rule_base, '_scoped_firing_cache')
+
+    def test_a_rule_base_without_the_scope_is_calibrated_as_before(self):
+        class Rules:
+            def get_consequents(self):
+                return [0, 1, 1]
+
+        class Stub:
+            rule_base = Rules()
+            classes_ = None
+            nclasses_ = 2
+            calls = 0
+
+            def predict_membership_class(self, X):
+                Stub.calls += 1
+                return np.column_stack([X[:, 0], 1 - X[:, 0]])
+
+            def predict_proba_rules(self, X, truth_degrees=True):
+                Stub.calls += 1
+                return np.column_stack([X[:, 0], 1 - X[:, 0], X[:, 0] / 2])
+
+        X = np.linspace(0, 1, 9)[:, None]
+        y = np.array([0, 1, 0, 1, 1, 0, 1, 0, 1])
+        conf = cf.ConformalFuzzyClassifier.__new__(cf.ConformalFuzzyClassifier)
+        conf.estimator, conf.score_type, conf._calibrated, conf._owns_clf = Stub(), 'membership', False, False
+        conf.calibrate(X, y)
+        assert Stub.calls == 2  # nothing to share without the scope
+        assert conf._calibration_scores[0].tolist() == (1 - X[y == 0, 0]).tolist()
+        assert sorted(conf._rule_calibration) == [0, 1, 2]
