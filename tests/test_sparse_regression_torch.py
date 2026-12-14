@@ -1,7 +1,8 @@
 """
 Sparse rules in the genetic regressor and the PyTorch objectives.
 
-The regressor decodes each rule into its conditions (at most ``nAnts``) and gathers only their memberships,
+The regressor decodes each rule into its conditions (at most ``nAnts``) and gathers only their memberships
+(its only gather: the objective against a slow reference is in ``test_evolutionary_fit_regression.py``),
 finds repeated rules with a sort, and fits dense or sparse rule bases (``rule_format``); the classifier's PyTorch
 objective holds conditions too, so it serves sparse rules. Every route gives the values of the dense one.
 """
@@ -79,32 +80,19 @@ def test_regression_conditions_decode_the_term_matrix(ordinal):
         problem._rule_conditions(np.zeros(2))
 
 
-@pytest.mark.parametrize('consequent_type', ['crisp', 'fuzzy'])
-@pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
 @pytest.mark.parametrize('unique', [False, True])
-def test_regression_condition_gather_is_bit_identical(consequent_type, rule_mode, unique):
+def test_regression_active_rules_are_the_same_from_conditions_and_from_the_term_matrix(unique):
     X, y = _regression_data(features=30)
-    problem = _regression_problem(X, y, consequent_type=consequent_type, rule_mode=rule_mode,
-                                  tolerance=0.05, unique_antecedents=unique, rule_format='dense')
-    genes = _regression_genes(problem)
-    problem.condition_gather_elements = np.inf
-    assert not problem._gathers_conditions()
-    dense = np.array([problem._fast_predict(gene) for gene in genes])
-    problem.condition_gather_elements = -1
-    assert problem._gathers_conditions()
-    gathered = np.array([problem._fast_predict(gene) for gene in genes])
-    np.testing.assert_array_equal(gathered.view(np.uint64), dense.view(np.uint64))
-    for gene in genes:
+    problem = _regression_problem(X, y, tolerance=0.05, unique_antecedents=unique, rule_format='dense')
+    for gene in _regression_genes(problem):
         np.testing.assert_array_equal(problem._condition_active_mask(problem._rule_conditions(gene)),
                                       problem._active_rule_mask(problem._rule_term_matrix(gene)))
 
 
-def test_condition_gather_is_chosen_by_the_work_it_saves():
+def test_the_regression_objective_has_one_gather_and_no_knob_to_choose_it():
     X, y = _regression_data(samples=50, features=4)
-    assert not _regression_problem(X, y, nRules=10, nAnts=3)._gathers_conditions()
-    assert _regression_problem(X, y, nRules=10, nAnts=3, rule_format='sparse')._gathers_conditions()
-    X, y = _regression_data(samples=200, features=40)
-    assert _regression_problem(X, y, nRules=10, nAnts=3)._gathers_conditions()
+    problem = _regression_problem(X, y, nRules=10, nAnts=3)
+    assert not hasattr(problem, 'condition_gather_elements') and not hasattr(problem, '_gathers_conditions')
 
 
 @pytest.mark.parametrize('pairwise_limit', [0, 2 ** 14, 10 ** 9])
