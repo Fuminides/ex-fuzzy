@@ -293,6 +293,20 @@ def compute_fuzzy_cci(y: np.array, truth_values: np.array, pre_yhat: np.array, n
     return _complete_classification_index(y, pre_yhat, new_yhat, classes)
 
 
+class _CandidateStatics:
+    """
+    What a (node, feature, fuzzy set) candidate of the fixed CCI scan has that does not depend on the tree's votes:
+    its membership total and coverage, and (filled in when first read) its majority class, class distribution and
+    Gini purity. A node's membership is fixed once the node exists, so these never change.
+    """
+    __slots__ = ('total', 'coverage', 'prediction', 'probabilities', 'purity')
+
+    def __init__(self, total, n_samples):
+        self.total = total
+        self.coverage = total / n_samples
+        self.prediction = self.probabilities = self.purity = None
+
+
 class LearnedRampSet:
     """
     A fuzzy set whose boundary location is learned from the data (the
@@ -1006,6 +1020,13 @@ class FERL(BaseEstimator, ClassifierMixin):
         votes = base_votes + membership[:, None] * probabilities[None, :]
         return np.argmax(votes, axis=1)
 
+    def _candidate_prediction(self, candidate, y_codes, full_path_membership):
+        """The majority class of a candidate (``classes_[0]`` when its membership is 0 everywhere), kept in it."""
+        if candidate.prediction is None:
+            candidate.prediction = (self.classes_[0] if candidate.total == 0 else
+                                    self._majority_from_codes(y_codes, full_path_membership))
+        return candidate.prediction
+
     def _node_cci_checks(self, node, X: np.array, y: np.array, ctx: dict = None) -> float:
         """
         Evaluate all possible fuzzy splits for a node using Complete Classification Index (CCI).
@@ -1054,6 +1075,7 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         sample_indices = ctx['sample_indices']
         y_sample = ctx['y_sample']
+        y_codes = ctx['y_codes']
         cached_memberships = ctx['cached_memberships']
         consistent = ctx['consistent']
         base_votes = ctx['base_votes']
@@ -1066,8 +1088,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         else:
             existing_membership = node['existing_membership']
 
-        child_decision = node['prediction']
-
+        n = len(y_sample)
         if self.tree_rules <= 3:
             best_cci = float('-inf')
         else:
@@ -1076,11 +1097,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         best_feature = -1
         best_fuzzy_set = -1
         best_coverage = 0.0
-
-        # For debugging, create cache structures that accommodate variable fuzzy set counts
-        debug_cache_purity = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
-        debug_cache_cci = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
-        coverage_cache = [np.zeros(len(self.fuzzy_partitions_[i])) for i in range(n_features)]
+        best_candidate = best_memberships = None
 
         # Combine paths: element-wise AND for each feature
         legal_paths = [np.logical_and(node['father_path'][i], node['child_splits'][i]) for i in range(len(node['father_path']))]
@@ -1093,13 +1110,16 @@ class FERL(BaseEstimator, ClassifierMixin):
                     full_path_membership = memberships * existing_membership
 
                     # OPTIMIZATION: Early skip for very low coverage splits (large datasets)
-                    coverage = np.sum(full_path_membership) / len(y_sample)
+                    candidate = _CandidateStatics(np.sum(full_path_membership), n)
+                    coverage = candidate.coverage
                     if coverage < self.coverage_threshold:
                         continue
 
-                    child_prediction = self._majority_from_codes(ctx['y_codes'], full_path_membership)
-
-                    if consistent:
+                    if candidate.total == 0:
+                        # Memberships are never negative, so a zero total means every product is 0: the votes do
+                        # not change and the three scores are the constants the full computation returns.
+                        cci = float(0.0)
+                    elif consistent:
                         # Simulate adding this candidate node in the soft-vote space:
                         # add its membership-weighted class distribution and re-argmax.
                         child_probs = self._class_probabilities(y_sample, full_path_membership)
@@ -1108,10 +1128,10 @@ class FERL(BaseEstimator, ClassifierMixin):
                     else:
                         # Legacy: hard override of predictions for samples with
                         # significant membership in the candidate node.
+                        child_prediction = self._candidate_prediction(candidate, y_codes, full_path_membership)
                         child_codes = ctx['skeleton_codes'].copy()
                         child_codes[full_path_membership > 0.01] = np.searchsorted(self.classes_, child_prediction)
                         cci = self._split_cci(ctx, full_path_membership, child_codes, 'skeleton')
-                    purity = compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold)
 
                     # Coverage-aware growth: reward reaching currently-uncovered
                     # samples (fraction of them this candidate would start firing).
@@ -1119,26 +1139,23 @@ class FERL(BaseEstimator, ClassifierMixin):
                         coverage_gain = np.mean(full_path_membership[uncovered_mask] > 1e-3)
                         cci = cci + coverage_weight * coverage_gain
 
-                    debug_cache_cci[feature][fz_index] = cci
-                    debug_cache_purity[feature][fz_index] = purity
-                    coverage_cache[feature][fz_index] = coverage
+                    # The purity is read only to take or to tie the best score.
+                    if cci >= best_cci:
+                        if candidate.purity is None:
+                            candidate.purity = (float('inf') if candidate.total == 0 else
+                                                compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold))
+                        if cci > best_cci or candidate.purity < best_purity:
+                            best_cci = cci
+                            best_feature = feature
+                            best_fuzzy_set = fz_index
+                            best_coverage = coverage
+                            best_purity = candidate.purity
+                            best_candidate, best_memberships = candidate, memberships
 
-                    if cci > best_cci:
-                        best_cci = cci
-                        best_feature = feature
-                        best_fuzzy_set = fz_index
-                        best_coverage = coverage
-                        child_decision = child_prediction
-                        best_purity = purity
-                    elif cci == best_cci and purity < best_purity:
-                        best_cci = cci
-                        best_feature = feature
-                        best_fuzzy_set = fz_index
-                        best_coverage = coverage
-                        child_decision = child_prediction
-                        best_purity = purity
-
+        child_decision = node['prediction']
         if best_feature != -1:
+            child_decision = self._candidate_prediction(
+                best_candidate, y_codes, best_memberships * existing_membership)
             node['aux_purity_cache'] = {
                 'cci': best_cci,
                 'feature': best_feature,

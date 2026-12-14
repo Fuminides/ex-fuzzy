@@ -663,3 +663,84 @@ def test_growing_a_tree_never_predicts_the_training_set(monkeypatch):
     FERL(n_partitions=3, max_rules=4, target_metric="purity", random_state=0).fit(X, y)
     FERL(n_partitions=3, max_rules=4, random_state=0).fit(X, y)
     assert "_predict_all_nodes" not in calls
+
+
+def _ramp_partitions(n_features, dead_first=False):
+    """Hand-built partitions (lists of ramp sets); with ``dead_first`` feature 0's first set never meets the data."""
+    sets = []
+    for feature in range(n_features):
+        variable = [LearnedRampSet(0.3, 0.3, "below"), LearnedRampSet(0.5, 0.4, "above"),
+                    LearnedRampSet(0.8, 0.2, "below")]
+        if dead_first and feature == 0:
+            variable[0] = LearnedRampSet(-100.0, 1.0, "below")
+        sets.append(variable)
+    return sets
+
+
+def _slow_scan(model, node, ctx, X, y):
+    """What scoring every candidate of a node, one at a time and on all rows, would pick: (cci, purity, feature,
+    fuzzy set, coverage, child decision, every candidate's cci)."""
+    memberships = model._get_cached_memberships(X)
+    base_votes = ctx["base_votes"]
+    before = model.classes_[np.argmax(base_votes, axis=1)]
+    best = (-np.inf if model.tree_rules <= 3 else 0.0, np.inf, -1, -1, 0.0, None)
+    ccis = {}
+    for feature in range(len(model.fuzzy_partitions_)):
+        for index in range(len(model.fuzzy_partitions_[feature])):
+            if not (node["father_path"][feature][index] and node["child_splits"][feature][index]):
+                continue
+            full = memberships[feature][index] * node["existing_membership"]
+            coverage = np.sum(full) / len(y)
+            if coverage < model.coverage_threshold:
+                continue
+            probabilities = model._class_probabilities(y, full)
+            after = model.classes_[np.argmax(base_votes + full[:, None] * probabilities[None, :], axis=1)]
+            cci = ferl_module.compute_fuzzy_cci(y, full, before, after, model.coverage_threshold, model.classes_)
+            purity = ferl_module.compute_fuzzy_purity(full, y, model.coverage_threshold)
+            ccis[(feature, index)] = cci
+            if cci > best[0] or (cci == best[0] and purity < best[1]):
+                best = (cci, purity, feature, index, coverage, model._majority_class(y, full))
+    return best, ccis
+
+
+def _check_scan_against_slow(model, node, X, y):
+    ctx = model._build_cci_context(X, y)
+    cci, purity = model._node_cci_checks(node, X, y, ctx)
+    (s_cci, s_purity, s_feature, s_index, s_coverage, s_decision), _ = _slow_scan(model, node, ctx, X, y)
+    aux = node["aux_purity_cache"]
+    assert (cci, purity) == (s_cci, s_purity)
+    if s_feature == -1:
+        assert aux["feature"] == -1
+        return aux
+    assert (aux["feature"], aux["fuzzy_set"]) == (s_feature, s_index)
+    assert aux["coverage"] == s_coverage and aux["child_decision"] == s_decision
+    return aux
+
+
+def test_a_candidate_without_membership_takes_its_known_results():
+    """A fuzzy set that never meets the node scores 0.0 with infinite purity and the first class, as scoring it would;
+    it is chosen when it comes first and nothing scores above it (``best_cci`` is still -inf)."""
+    rng = np.random.default_rng(1)
+    X = rng.random((120, 3))
+    y = (X[:, 1] > 0.5).astype(int) + 1
+    for coverage_threshold in (0.0, 0.05):
+        model = FERL(fuzzy_partitions=_ramp_partitions(3, dead_first=True), max_rules=2, random_state=0,
+                     coverage_threshold=coverage_threshold).fit(X, y)
+        assert not model._get_cached_memberships(X)[0][0].any()      # the dead set comes first in the scan
+        fresh = [np.ones(3, dtype=bool) for _ in range(3)]
+        alone = [np.zeros(3, dtype=bool) for _ in range(3)]
+        alone[0][0] = True
+        for tree_rules in (1, 5):                                    # best_cci starts at -inf, then at 0.0
+            model.tree_rules = tree_rules
+            ctx = model._build_cci_context(X, y)
+            for child_splits in (fresh, alone):
+                node = {**model._root, "child_splits": child_splits}
+                _, ccis = _slow_scan(model, node, ctx, X, y)
+                assert ((0, 0) in ccis) == (coverage_threshold == 0.0)      # a positive threshold skips it
+                aux = _check_scan_against_slow(model, node, X, y)
+                if child_splits is alone and coverage_threshold == 0.0:
+                    assert ccis[(0, 0)] == 0.0
+                    if tree_rules == 1:
+                        # chosen while best_cci was -inf, with the known results
+                        assert (aux["feature"], aux["fuzzy_set"]) == (0, 0)
+                        assert aux["purity"] == np.inf and aux["child_decision"] == model.classes_[0]
