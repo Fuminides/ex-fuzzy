@@ -1089,6 +1089,14 @@ class FERL(BaseEstimator, ClassifierMixin):
             existing_membership = node['existing_membership']
 
         n = len(y_sample)
+
+        # The candidates' statics depend only on the node's membership, fixed once the node exists, so a fit keeps
+        # them from one iteration to the next. With sampled splits the rows change at every scan: nothing is kept.
+        known = None
+        scans = getattr(self, '_cci_static', None)
+        if sample_indices is None and scans is not None:
+            known = scans.setdefault(node['name'], {})
+
         if self.tree_rules <= 3:
             best_cci = float('-inf')
         else:
@@ -1107,10 +1115,15 @@ class FERL(BaseEstimator, ClassifierMixin):
                 if legal_paths[feature][fz_index]:
                     # Use cached membership
                     memberships = cached_memberships[feature][fz_index]
-                    full_path_membership = memberships * existing_membership
+                    candidate = None if known is None else known.get((feature, fz_index))
+                    full_path_membership = None
+                    if candidate is None:
+                        full_path_membership = memberships * existing_membership
+                        candidate = _CandidateStatics(np.sum(full_path_membership), n)
+                        if known is not None:
+                            known[(feature, fz_index)] = candidate
 
                     # OPTIMIZATION: Early skip for very low coverage splits (large datasets)
-                    candidate = _CandidateStatics(np.sum(full_path_membership), n)
                     coverage = candidate.coverage
                     if coverage < self.coverage_threshold:
                         continue
@@ -1122,12 +1135,17 @@ class FERL(BaseEstimator, ClassifierMixin):
                     elif consistent:
                         # Simulate adding this candidate node in the soft-vote space:
                         # add its membership-weighted class distribution and re-argmax.
-                        child_probs = self._class_probabilities(y_sample, full_path_membership)
-                        new_codes = self._candidate_vote_codes(base_votes, full_path_membership, child_probs)
+                        if full_path_membership is None:
+                            full_path_membership = memberships * existing_membership
+                        if candidate.probabilities is None:
+                            candidate.probabilities = self._class_probabilities(y_sample, full_path_membership)
+                        new_codes = self._candidate_vote_codes(base_votes, full_path_membership, candidate.probabilities)
                         cci = self._split_cci(ctx, full_path_membership, new_codes, 'base')
                     else:
                         # Legacy: hard override of predictions for samples with
                         # significant membership in the candidate node.
+                        if full_path_membership is None:
+                            full_path_membership = memberships * existing_membership
                         child_prediction = self._candidate_prediction(candidate, y_codes, full_path_membership)
                         child_codes = ctx['skeleton_codes'].copy()
                         child_codes[full_path_membership > 0.01] = np.searchsorted(self.classes_, child_prediction)
@@ -1136,14 +1154,21 @@ class FERL(BaseEstimator, ClassifierMixin):
                     # Coverage-aware growth: reward reaching currently-uncovered
                     # samples (fraction of them this candidate would start firing).
                     if coverage_weight > 0.0 and n_uncovered > 0:
+                        if full_path_membership is None:
+                            full_path_membership = memberships * existing_membership
                         coverage_gain = np.mean(full_path_membership[uncovered_mask] > 1e-3)
                         cci = cci + coverage_weight * coverage_gain
 
                     # The purity is read only to take or to tie the best score.
                     if cci >= best_cci:
                         if candidate.purity is None:
-                            candidate.purity = (float('inf') if candidate.total == 0 else
-                                                compute_fuzzy_purity(full_path_membership, y_sample, self.coverage_threshold))
+                            if candidate.total == 0:
+                                candidate.purity = float('inf')
+                            else:
+                                if full_path_membership is None:
+                                    full_path_membership = memberships * existing_membership
+                                candidate.purity = compute_fuzzy_purity(
+                                    full_path_membership, y_sample, self.coverage_threshold)
                         if cci > best_cci or candidate.purity < best_purity:
                             best_cci = cci
                             best_feature = feature
@@ -1645,6 +1670,8 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._build_root(X, y)
         best_coverage_achievable = 1.0
         bad_cuts = 0
+        # Per node, what the fixed CCI scan keeps from one iteration to the next (_node_cci_checks); dropped below.
+        self._cci_static = {} if index == 'cci' and self.split_mode == 'fixed' else None
 
         while self.tree_rules < self.max_rules and best_coverage_achievable >= self.coverage_threshold:
             # OPTIMIZATION: Clear caches and update cached memberships
@@ -1700,6 +1727,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._prediction_cache = None
         for node in [self._root, *self.node_dict_access.values()]:
             node.pop('_purity_scan', None)
+        del self._cci_static
         self._last_X_shape = None
 
 
