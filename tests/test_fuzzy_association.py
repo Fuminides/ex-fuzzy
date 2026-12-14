@@ -1,5 +1,7 @@
 """Tests for the fuzzy association rule mining, prescreening and selection stages."""
 
+import contextlib
+
 import numpy as np
 import pytest
 from sklearn.datasets import load_iris
@@ -131,12 +133,26 @@ def _synthetic_pool(runs, n=70, density=0.3, weights=(0.05, 1.0), prototypes=Non
     return pool, y_index
 
 
-def _scorer_for(pool, y_index, n_classes, default_class, rule_mode, budget=association.MEMORY_BUDGET):
+@contextlib.contextmanager
+def _forced_route(route):
+    """Make ``_mask_scorer`` take one route whatever the problem's size (None: the natural rule)."""
+    saved = association.DENSE_SCORING_SAMPLES
+    if route is not None:
+        limit = 10 ** 9 if route == 'dense' else 0
+        association.DENSE_SCORING_SAMPLES = {'additive': limit, 'sufficient': limit}
+    try:
+        yield
+    finally:
+        association.DENSE_SCORING_SAMPLES = saved
+
+
+def _scorer_for(pool, y_index, n_classes, default_class, rule_mode, budget=association.MEMORY_BUDGET, route=None):
     consequents = pool['consequent']
     starts = np.flatnonzero(np.r_[True, np.diff(consequents) != 0])
     weighted = np.ascontiguousarray(pool['firing'] * pool['weight'][:, None])
-    return association._mask_scorer(weighted, starts, consequents[starts], y_index, n_classes, default_class,
-                                    rule_mode, budget)
+    with _forced_route(route):
+        return association._mask_scorer(weighted, starts, consequents[starts], y_index, n_classes, default_class,
+                                        rule_mode, budget)
 
 
 def _random_masks(n_rules, seed=0):
@@ -157,15 +173,30 @@ SCORING_CASES = {
 }
 
 
+@pytest.mark.parametrize('route', ['per-mask', 'dense'])
 @pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
 @pytest.mark.parametrize('case', list(SCORING_CASES))
-def test_scoring_matches_the_dense_reference(case, rule_mode):
+def test_scoring_matches_the_dense_reference(case, rule_mode, route):
     pool, y_index = _synthetic_pool(RUN_LENGTHS, seed=len(case), **SCORING_CASES[case])
     masks = _random_masks(len(pool['consequent']), seed=3)
     expected = _dense_reference(pool, y_index, len(RUN_LENGTHS), 1, rule_mode, masks)
-    np.testing.assert_array_equal(_scorer_for(pool, y_index, len(RUN_LENGTHS), 1, rule_mode)(masks), expected)
-    np.testing.assert_array_equal(_scorer_for(pool, y_index, len(RUN_LENGTHS), 1, rule_mode, budget=300)(masks),
-                                  expected)
+    for budget in (association.MEMORY_BUDGET, 300):
+        scorer = _scorer_for(pool, y_index, len(RUN_LENGTHS), 1, rule_mode, budget=budget, route=route)
+        assert scorer.route == route
+        np.testing.assert_array_equal(scorer(masks), expected)
+
+
+@pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
+def test_problems_under_the_sample_limit_take_the_dense_route_and_the_others_do_not(rule_mode):
+    limit = association.DENSE_SCORING_SAMPLES[rule_mode]
+    for n, route in ((limit - 1, 'dense'), (limit, 'per-mask'), (4, 'dense'), (2 * limit, 'per-mask')):
+        pool, y_index = _synthetic_pool([3, 9, 20], n=n, prototypes=max(3, n // 3), silent=0.1, seed=n)
+        masks = _random_masks(len(pool['consequent']), seed=n)
+        natural = _scorer_for(pool, y_index, 3, 1, rule_mode)
+        other = _scorer_for(pool, y_index, 3, 1, rule_mode, route='per-mask' if route == 'dense' else 'dense')
+        assert natural.route == route and other.route != route
+        np.testing.assert_array_equal(natural(masks), other(masks))      # same bits on both routes
+        np.testing.assert_array_equal(natural(masks), _dense_reference(pool, y_index, 3, 1, rule_mode, masks))
 
 
 @pytest.mark.filterwarnings('ignore:invalid value encountered')
@@ -174,8 +205,9 @@ def test_a_non_finite_value_takes_the_dense_path():
     pool['weight'][4] = np.inf                                # 0 * inf is nan: an unselected rule still counts
     masks = _random_masks(12, seed=1)
     for rule_mode in ('additive', 'sufficient'):
-        np.testing.assert_array_equal(_scorer_for(pool, y_index, 2, 0, rule_mode)(masks),
-                                      _dense_reference(pool, y_index, 2, 0, rule_mode, masks))
+        scorer = _scorer_for(pool, y_index, 2, 0, rule_mode, route='per-mask')
+        assert scorer.route == 'dense'
+        np.testing.assert_array_equal(scorer(masks), _dense_reference(pool, y_index, 2, 0, rule_mode, masks))
 
 
 def test_additive_sums_follow_numpys_reduceat_order_for_every_run_length():
@@ -276,9 +308,10 @@ def _reference_selection(pool, y_index, n_classes, default_class, rule_mode, max
     return population[int(np.argmax(fitness))].copy()
 
 
+@pytest.mark.parametrize('route', ['per-mask', 'dense'])
 @pytest.mark.parametrize('rule_mode', ['additive', 'sufficient'])
 @pytest.mark.parametrize('max_rules', [None, 5])
-def test_selection_matches_a_search_that_scores_every_mask_densely(rule_mode, max_rules, monkeypatch):
+def test_selection_matches_a_search_that_scores_every_mask_densely(rule_mode, max_rules, route, monkeypatch):
     pool, y_index = _synthetic_pool([5, 9, 12], n=80, prototypes=25, silent=0.1, seed=4)
     seen = []
     original = association._mask_scorer
@@ -293,8 +326,9 @@ def test_selection_matches_a_search_that_scores_every_mask_densely(rule_mode, ma
 
     monkeypatch.setattr(association, '_mask_scorer', recording)
     generator = np.random.default_rng(3)
-    mask = association.select_rules(pool, y_index, 3, 1, rule_mode=rule_mode, max_rules=max_rules, n_gen=10,
-                                    pop_size=20, patience=50, rng=generator)
+    with _forced_route(route):
+        mask = association.select_rules(pool, y_index, 3, 1, rule_mode=rule_mode, max_rules=max_rules, n_gen=10,
+                                        pop_size=20, patience=50, rng=generator)
     reference_generator = np.random.default_rng(3)
     expected = _reference_selection(pool, y_index, 3, 1, rule_mode, max_rules, 1e-3, 10, 20, 50,
                                     reference_generator)
