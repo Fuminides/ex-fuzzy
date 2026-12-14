@@ -10,6 +10,7 @@ import copy
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.datasets import load_iris
 
@@ -23,6 +24,7 @@ from ex_fuzzy import persistence as pers
 from ex_fuzzy import permutation_test as pt
 from ex_fuzzy import rules as rl
 from ex_fuzzy import utils
+from ex_fuzzy import vis_rules
 
 
 def _fit(fuzzy_type, seed=0, n_rules=6):
@@ -1251,3 +1253,82 @@ class TestLoadedModifiers:
         assert loaded.get_rules()[-1].antecedents[0] == replacement.condition_code('any_of', 'Edges')
         with pytest.raises(ValueError):  # the original's name is no longer a name of the variable the rules are loaded with
             pers.load_fuzzy_rules(text + 'IF 0 IS Ends AND 1 IS High WITH DS 0.4\n', self._compound_variables())
+
+
+# ------------------------------------------------------------------------------------------------ rule matrices
+def _slow_matrix_rule_base_form(rule_base):
+    """matrix_rule_base_form as it was: one labelled cell at a time."""
+    res = pd.DataFrame(np.zeros((len(rule_base.rules), len(rule_base.antecedents))),
+                       columns=[jx.name for jx in rule_base.antecedents])
+    for ix, rule in enumerate(rule_base):
+        for jx, antecedent in enumerate(rule_base.antecedents):
+            res.loc[ix, antecedent.name] = rule.antecedents[jx]
+    return res
+
+
+def _same_frame(a, b):
+    return (a.equals(b) and list(map(str, a.dtypes)) == list(map(str, b.dtypes)) and list(a.columns) == list(b.columns)
+            and str(a.columns.dtype) == str(b.columns.dtype) and list(a.index) == list(b.index)
+            and str(a.index.dtype) == str(b.index.dtype) and a.shape == b.shape)
+
+
+class TestRuleMatrix:
+    """EVAL-21: the matrix of codes is built from the rules' lists, not by labelled assignments of cells."""
+
+    def test_the_frame_equals_the_cell_by_cell_one(self, hand):
+        master, _, _ = hand
+        for base in master.get_rulebases():
+            assert _same_frame(vis_rules.matrix_rule_base_form(base), _slow_matrix_rule_base_form(base))
+
+    def test_sparse_rules_empty_and_single_rule_bases(self, hand):
+        master, _, _ = hand
+        base = master.get_rulebases()[1]
+        sparse = copy.copy(base)
+        sparse.rules = [rl.SparseRule({i: c for i, c in enumerate(r.antecedents) if c != -1}, r.consequent, n_features=len(r.antecedents))
+                        for r in base.rules]
+        for rules_ in (sparse.rules, [], base.rules[:1]):
+            other = copy.copy(base)
+            other.rules = rules_
+            fast = vis_rules.matrix_rule_base_form(other)
+            assert _same_frame(fast, _slow_matrix_rule_base_form(other))
+        assert vis_rules.matrix_rule_base_form(sparse).shape == (len(base.rules), len(base.antecedents))
+
+    def test_no_cell_is_set_by_label(self, hand, monkeypatch):
+        master, _, _ = hand
+        monkeypatch.setattr(pd.core.indexing._LocIndexer, '__setitem__',
+                            lambda *args: (_ for _ in ()).throw(AssertionError('a cell was set by label')))
+        vis_rules.matrix_rule_base_form(master.get_rulebases()[1])
+
+    def test_repeated_variable_names_set_every_column_of_the_name_to_the_last_code(self, hand):
+        master, _, _ = hand
+        base = copy.deepcopy(master.get_rulebases()[1])
+        base.antecedents[1].name = base.antecedents[0].name
+        base.antecedents[3].name = base.antecedents[0].name
+        fast = vis_rules.matrix_rule_base_form(base)
+        assert _same_frame(fast, _slow_matrix_rule_base_form(base))
+        name = base.antecedents[0].name
+        last = [rule.antecedents[3] for rule in base.rules]
+        assert all(fast.iloc[:, j].tolist() == [float(c) for c in last] for j in (0, 1, 3))
+        assert list(fast.columns)[:2] == [name, name]
+
+    def test_names_that_are_not_strings_and_rules_that_do_not_fit_keep_the_old_path(self, hand):
+        master, _, _ = hand
+        base = copy.deepcopy(master.get_rulebases()[1])
+        for i, variable in enumerate(base.antecedents):
+            variable.name = i % 2
+        assert _same_frame(vis_rules.matrix_rule_base_form(base), _slow_matrix_rule_base_form(base))
+        short = copy.copy(master.get_rulebases()[1])
+        short.rules = short.rules[:1] + [rl.RuleSimple([0, 0])]
+        with pytest.raises(IndexError):
+            _slow_matrix_rule_base_form(short)
+        with pytest.raises(IndexError):
+            vis_rules.matrix_rule_base_form(short)
+        longer = copy.copy(master.get_rulebases()[1])
+        longer.rules = [rl.RuleSimple(list(r.antecedents) + [1]) for r in longer.rules]  # a code too many is ignored
+        assert _same_frame(vis_rules.matrix_rule_base_form(longer), _slow_matrix_rule_base_form(longer))
+
+    def test_the_dtype_and_the_labels(self, hand):
+        master, _, _ = hand
+        frame = vis_rules.matrix_rule_base_form(master.get_rulebases()[1])
+        assert all(str(dtype) == 'float64' for dtype in frame.dtypes)
+        assert isinstance(frame.index, pd.RangeIndex) and list(frame.columns) == [v.name for v in master.antecedents]

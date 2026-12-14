@@ -158,13 +158,41 @@ def matrix_rule_base_form(rule_base: rules.Rule) -> pd.DataFrame:
     n_rules = len(rule_base.rules)
     antecedents = len(rule_base.antecedents)
 
-    res = pd.DataFrame(np.zeros((n_rules, antecedents)), columns=[jx.name for jx in rule_base.antecedents])
+    names = [jx.name for jx in rule_base.antecedents]
+    values = _rule_codes(rule_base, names, n_rules, antecedents)
+    if values is not None:
+        return pd.DataFrame(values, columns=names)
+
+    res = pd.DataFrame(np.zeros((n_rules, antecedents)), columns=names)
 
     for ix, rule in enumerate(rule_base):
         for jx, antecedent in enumerate(rule_base.antecedents):
             res.loc[ix, antecedent.name] = rule.antecedents[jx]
-    
+
     return res
+
+
+def _rule_codes(rule_base, names: list, n_rules: int, n_variables: int):
+    """
+    The matrix of the codes of the rules (one row per rule, one column per variable) as a float array, or None when
+    the cell-by-cell filling of :func:`matrix_rule_base_form` must be used (names that are not strings, rules with
+    fewer codes than variables, a rule base that does not have as many rules as it says, codes that are not numbers).
+
+    A name shared by several variables is a label of several columns, and setting a cell by label sets all of
+    them: each of those columns holds the code of the last variable with that name.
+    """
+    if not all(isinstance(name, str) for name in names):
+        return None
+    rows = [rule.antecedents for rule in rule_base]
+    if len(rows) != n_rules or any(len(row) < n_variables for row in rows):
+        return None
+    last = {name: jx for jx, name in enumerate(names)}
+    source = [last[name] for name in names]
+    try:
+        codes = np.array([row[:n_variables] for row in rows], dtype=float).reshape(n_rules, n_variables)
+    except (TypeError, ValueError):
+        return None
+    return codes[:, source]
 
 
 def filter_useless_columns(df: pd.DataFrame) -> pd.DataFrame:
