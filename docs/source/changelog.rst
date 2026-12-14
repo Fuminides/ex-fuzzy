@@ -65,6 +65,17 @@ Performance
   - Measured at background priority, a default fit takes 0.28 to 0.50 of its former time on three tasks of
     1,500 to 6,000 rows, and fits with other depths, criteria and numbers of resamples on 7,000 to 20,000
     rows take 0.24 to 0.70. Timings on idle cores are pending.
+- **BaseFuzzyRulesClassifier** (genetic search), scoring of a candidate. Every score, the search and the
+  fitted model are identical to the bit:
+
+  - Only the partitions of the features a candidate's rules read are decoded.
+  - With Type-1 sets, optimised partitions and at least 100 rows, a candidate is scored on a table of rules
+    by samples built from the membership rows its conditions read. What no candidate changes (the columns
+    clipped to their domain, the memberships of categorical variables, the class masks) is kept for the fit.
+  - After pruning, the surviving rules keep their scores; fits with fixed partitions gain from this too.
+  - Measured in CPU time at background priority, a fit with optimised partitions takes 0.26 to 0.55 of its
+    former time on ten tasks of 479 to 25,000 rows and 0.83 at 100 rows; a fit with fixed partitions takes
+    0.81 to 0.93; Type-2 fits take what they took. Timings on idle cores are pending.
 - **FuzzyRulesClassifier** (mine, then select): the selected rules, their weights and the predictions are
   identical to the bit, in both rule modes.
 
