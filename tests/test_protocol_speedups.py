@@ -10,6 +10,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 from ex_fuzzy import rule_import as ri
 from ex_fuzzy import rule_protocol as rp
+from ex_fuzzy import rules as rl
 
 
 @pytest.fixture(scope='module')
@@ -207,3 +208,103 @@ def test_report_rows_are_those_of_evalrulebase_by_the_route_of_their_firing(wine
         target = np.where(for_class[None, :], match, ~match).astype(float)
         matched = (firing * target).sum(axis=0)
         assert [row['support'] for row in rows] == (matched / len(X)).tolist()
+
+
+# ------------------------------------------------------------------------------------------------------------
+# PROT-07: the sums of the enrichment test, and the firing columns kept for the Monte Carlo test
+# ------------------------------------------------------------------------------------------------------------
+
+def _firing_model(n_rules=5):
+    """A rule model with ``n_rules`` rules (the firing is handed in, so only their number matters)."""
+    X, y = load_wine(return_X_y=True)
+    tree = DecisionTreeClassifier(max_leaf_nodes=n_rules, random_state=0).fit(X, y)
+    model = ri.import_tree(tree)
+    assert len(model.rule_base.get_rules()) == n_rules
+    return model, X, y
+
+
+def _slow_sums(model, firing, y_index):
+    """The sums as their definitions read, over the whole matrix (the entries are multiples of 1/8: exact)."""
+    n_rules = firing.shape[1]
+    classes = rp._rule_class_indexes(model)
+    for_class = rp._rule_for_class(model)
+    target = np.where(for_class[None, :], y_index[:, None] == classes[None, :], y_index[:, None] != classes[None, :])
+    return dict(total=firing.sum(axis=0), squares=(firing ** 2).sum(axis=0), covered=(firing > 0).sum(axis=0),
+                observed=(firing * target).sum(axis=0),
+                crisp=np.array([np.all((firing[:, r] == 0) | (firing[:, r] == 1)) for r in range(n_rules)]))
+
+
+@pytest.mark.parametrize('shape', ['crisp', 'fuzzy first block', 'fuzzy last block', 'one fuzzy column', 'fuzzy'])
+@pytest.mark.parametrize('block_rows', [None, 7, 30])
+@pytest.mark.parametrize('keep_fired', [True, False])
+def test_enrichment_sums_keep_the_columns_whatever_the_blocks_and_where_the_fuzzy_ones_start(
+        monkeypatch, shape, block_rows, keep_fired):
+    model, X, y = _firing_model()
+    n_samples, n_rules = len(X), 5
+    rng = np.random.default_rng(0)
+    firing = (rng.random((n_samples, n_rules)) < 0.4).astype(float)
+    fuzzy = rng.integers(1, 8, size=(n_samples, n_rules)) / 8.0
+    if shape == 'fuzzy first block':
+        firing[:3, :] = fuzzy[:3, :]
+    elif shape == 'fuzzy last block':
+        firing[-3:, 2] = fuzzy[-3:, 2]
+    elif shape == 'one fuzzy column':
+        firing[:, 1] = fuzzy[:, 1] * (rng.random(n_samples) < 0.5)
+    elif shape == 'fuzzy':
+        firing = fuzzy * (rng.random((n_samples, n_rules)) < 0.6)
+    if block_rows:
+        monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * n_rules * block_rows)
+    y_index = rp._labels_index(model, y)
+    want = _slow_sums(model, firing, y_index)
+    keep_fuzzy = keep_fired
+    sums = rp._enrichment_sums(model, X, y_index, keep_fuzzy=keep_fuzzy, keep_fired=keep_fired, firing=firing)
+    for name, value in want.items():
+        assert np.array_equal(sums[name], value), name
+    if shape == 'crisp':
+        assert sums['crisp'].all() and sums['kept'] is None
+    elif keep_fuzzy:
+        assert np.array_equal(sums['kept'], firing)
+    if keep_fired:
+        assert np.array_equal(sums['fired'], firing > 0)
+    else:
+        assert sums['fired'] is None
+    # The columns of chosen rules, as the second pass keeps them.
+    chosen = np.array([False, True, False, True, True])
+    kept = rp._enrichment_sums(model, X, y_index, keep=chosen, firing=firing)['kept']
+    # In the memory layout the Monte Carlo test has always been given: the concatenation of the blocks' columns.
+    layout = np.concatenate([block[:, chosen] for _, _, block in rp._firing_blocks(model, X, firing)])
+    assert np.array_equal(kept, firing[:, chosen]) and kept.strides == layout.strides
+
+
+def test_a_crisp_block_followed_by_a_fuzzy_one_keeps_the_firing_of_the_first(monkeypatch):
+    # The first block is 0/1 in every column, so nothing is kept for it: the matrix is rebuilt from its ``firing > 0``.
+    model, X, y = _firing_model()
+    firing = np.zeros((len(X), 5))
+    firing[:10, :] = (np.arange(10)[:, None] % (np.arange(5)[None, :] + 2) == 0)
+    firing[10:, 3] = 0.25
+    monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * 5 * 10)
+    sums = rp._enrichment_sums(model, X, rp._labels_index(model, y), keep_fuzzy=True, firing=firing)
+    assert np.array_equal(sums['kept'], firing) and sums['crisp'].tolist() == [True, True, True, False, True]
+
+
+def test_evidence_with_blocks_and_a_firing_handed_in_is_the_same_in_every_pass_layout(wine, monkeypatch):
+    from ex_fuzzy import fuzzy_sets as fs, utils
+    X, y = wine
+    snapped = ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y), X=X, y=y,
+                             partitions=utils.construct_partitions(X, fs.FUZZY_SETS.t1))
+    exact = ri.import_tree(DecisionTreeClassifier(max_leaf_nodes=9, random_state=0).fit(X, y))
+    for model in (snapped, exact):
+        n_rules = len(model.rule_base.get_rules())
+        for rows in (None, 31):
+            if rows:
+                monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * n_rules * rows)
+            firing = model.firing(X)
+            first = rp.rule_evidence(model, X, y, n_permutations=29, random_state=0)
+            for entries in (None, len(X) * n_rules, len(X) * n_rules // 3, len(X)):
+                args = {} if entries is None else dict(max_kept_entries=entries)
+                alone = rp.rule_evidence(model, X, y, n_permutations=29, random_state=0, **args)
+                given = rp.rule_evidence(model, X, y, n_permutations=29, random_state=0, firing=firing, **args)
+                assert alone == given
+                if entries is None:
+                    assert alone == first
+        monkeypatch.undo()
