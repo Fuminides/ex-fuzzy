@@ -660,7 +660,7 @@ class FuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                      for column in range(n_features)]
         rows = [np.flatnonzero(self._rules['consequent'] == c) for c in range(n_classes)] \
             if self.n_rules_ else [np.zeros(0, dtype=int)] * n_classes
-        rule_format = rules.resolve_rule_format('auto', self.n_rules_, n_features)
+        rule_format = rule_import.resolve_import_rule_format('auto', self.n_rules_, n_features)
         rule_bases, weights = [], []
         for c in range(n_classes):
             class_rules = []
