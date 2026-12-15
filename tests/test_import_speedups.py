@@ -6,6 +6,7 @@ behaviour of NumPy or the standard library, against that.
 import numpy as np
 import pytest
 
+from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import rule_import as ri
 
 
@@ -557,3 +558,159 @@ def test_a_model_with_rules_of_both_formats_is_saved_as_sparse():
     loaded = ri.load_rule_classifier(text)
     assert loaded.rule_base.rule_format == 'sparse'
     assert np.array_equal(loaded.predict_proba(X), model.predict_proba(X))
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-03: the factors and prefixes shared by the product conditions of a fuzzy tree are evaluated once per call
+# ------------------------------------------------------------------------------------------------------------
+
+class _CountingGaussian(fs.gaussianFS):
+    """A gaussian set that counts how many times its membership is asked for."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.calls = 0
+
+    def membership(self, x):
+        self.calls += 1
+        return super().membership(x)
+
+
+def _shared_variable(seed=0):
+    """A variable of products that share factors and prefixes (gaussian factors: the bracketing of a product shows
+    in the last bits), a plain set that is also a factor, a factor twice in one term and a nested product."""
+    rng = np.random.default_rng(seed)
+    g = [_CountingGaussian(f'g{i}', [float(rng.normal()), float(rng.uniform(0.3, 1.5))], [-9.0, 9.0]) for i in range(7)]
+    terms = [fs.productFS('p0', [g[0]]), fs.productFS('p1', [g[0], g[1]]), fs.productFS('p2', [g[0], g[1], g[2]]),
+             fs.productFS('p3', [g[0], g[1], g[3]]), fs.productFS('p4', [g[4], g[1], g[2]]),
+             fs.productFS('p5', [g[4], g[5], g[5]]), fs.productFS('p6', [fs.productFS('q', [g[0], g[1]]), g[6]]),
+             g[2], fs.productFS('p7', [g[0], g[1], g[2], g[3], g[6]]), fs.productFS('p8', [g[1], g[0]])]
+    return fs.fuzzyVariable('v', terms), g
+
+
+def _slow_memberships(variable, x):
+    """What the variable computed before: each term's own membership, stacked."""
+    return np.array([term.membership(x) for term in variable.linguistic_variables])
+
+
+def _special(rng, n=300):
+    x = rng.normal(size=n) * 2
+    x[:8] = [np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, np.nan, 2.0]
+    return x
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.float32])
+def test_product_memberships_equal_the_terms_own_memberships_to_the_bit(dtype):
+    rng = np.random.default_rng(1)
+    for seed in range(4):
+        variable, _ = _shared_variable(seed)
+        for x in (_special(rng).astype(dtype), rng.normal(size=1).astype(dtype), rng.normal(size=(50, 3)).astype(dtype)):
+            memberships = variable.compute_memberships(x)
+            expected = _slow_memberships(variable, x)
+            assert memberships.dtype == expected.dtype and memberships.shape == expected.shape
+            assert np.array_equal(memberships, expected, equal_nan=True)
+            assert memberships.flags.c_contiguous
+
+
+def test_product_memberships_evaluate_each_distinct_factor_once_per_call():
+    variable, factors = _shared_variable()
+    x = np.random.default_rng(2).normal(size=200)
+    variable.compute_memberships(x)
+    assert [factor.calls for factor in factors] == [1] * 7  # g2 is a factor and a term, g5 is twice in one term
+    variable.compute_memberships(x)
+    assert [factor.calls for factor in factors] == [2] * 7
+
+
+def test_product_memberships_keep_nothing_between_calls():
+    rng = np.random.default_rng(3)
+    variable, factors = _shared_variable()
+    x = rng.normal(size=100)
+    attributes = [set(vars(term)) for term in variable.linguistic_variables]
+    first = np.array(variable.compute_memberships(x))
+    returned = variable.compute_memberships(x)
+    returned[...] = -7.0  # the table handed back is the caller's
+    assert np.array_equal(variable.compute_memberships(x), first)
+    # a factor that changes between calls is read again, and the input is not modified
+    factors[0].membership_parameters = [0.5, 0.4]
+    copy = x.copy()
+    second = variable.compute_memberships(x)
+    assert np.array_equal(x, copy)
+    assert np.array_equal(second, _slow_memberships(variable, x))
+    assert not np.array_equal(second, first)
+    assert [set(vars(term)) for term in variable.linguistic_variables] == attributes
+
+
+def test_variables_of_other_sets_have_the_memberships_of_each_set():
+    x = _special(np.random.default_rng(4))
+    ramp, support = fs.rampFS('r', 0.2, 0.5), fs.supportFS('s', -1.0, 1.0, 0.5)
+    mixed = fs.fuzzyVariable('m', [ramp, fs.productFS('p', [ramp, support]), fs.intervalFS('i', -0.5, 0.5),
+                                   fs.productFS('q', [fs.intervalFS('j', 0.0, 2.0), support]), support])
+    assert np.array_equal(mixed.compute_memberships(x), _slow_memberships(mixed, x), equal_nan=True)
+    groups = [[fs.FS('a', [-3, -3, -1, 0], [-3, 3]), fs.FS('b', [-1, 0, 1, 2], [-3, 3]), fs.FS('c', [1, 2, 3, 3], [-3, 3])],
+              [fs.triangularFS('a', [-3, -1, -1, 0], [-3, 3]), fs.triangularFS('b', [-1, 0, 0, 1], [-3, 3])],
+              [fs.gaussianFS('a', [-1.0, 1.0], [-3, 3]), fs.gaussianFS('b', [1.0, 0.5], [-3, 3])],
+              [fs.categoricalFS('a', 0.0), fs.categoricalFS('b', 1.0)],
+              [fs.intervalFS('a', -np.inf, 0.0), fs.intervalFS('b', 0.0, np.inf)],
+              [fs.IVFS('a', [-3, -3, -1, 0], [-3, -3, -0.5, 0.5], [-3, 3]), fs.IVFS('b', [0, 1, 3, 3], [-0.5, 1, 3, 3], [-3, 3])]]
+    for group in groups:
+        variable = fs.fuzzyVariable('v', group)
+        clipped = np.clip(x, *group[0].domain) if group[0].domain else x
+        assert np.array_equal(variable.compute_memberships(x), _slow_memberships(variable, clipped), equal_nan=True)
+
+
+def test_a_scalar_is_still_evaluated_term_by_term_for_products():
+    variable, _ = _shared_variable()
+    assert np.array_equal(variable.compute_memberships(0.7), _slow_memberships(variable, 0.7))
+
+
+def _deep_rule_form(depth, bounded_support):
+    from ex_fuzzy.ferl_deep import DeepFERL
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(400, 6))
+    y = ((X[:, 0] + 0.7 * X[:, 1] * X[:, 2] + 0.5 * rng.normal(size=400)) > 0).astype(int)
+    model = DeepFERL(random_state=0, max_depth=depth, min_leaf_w=2.0, n_boot=4, criterion='gini',
+                     bounded_support=bounded_support).fit(X, y)
+    return ri.as_rule_classifier(model), X
+
+
+@pytest.mark.parametrize('depth,bounded_support', [(3, True), (7, True), (7, False)])
+def test_the_rule_form_of_a_deep_tree_fires_as_it_does_term_by_term(monkeypatch, depth, bounded_support):
+    rc, X = _deep_rule_form(depth, bounded_support)
+    assert any(isinstance(term, fs.productFS) and len(term.factors) > 1
+               for variable in rc.rule_base.antecedents for term in variable.linguistic_variables)
+    shared = (rc.firing(X), rc.predict_proba(X), rc.predict(X))
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, '_product_term_memberships', lambda sets, x: None)  # each term on its own, as before
+        alone = (rc.firing(X), rc.predict_proba(X), rc.predict(X))
+    for got, want in zip(shared, alone):
+        assert got.dtype == want.dtype and np.array_equal(got, want)
+    for index, variable in enumerate(rc.rule_base.antecedents):
+        assert np.array_equal(variable.compute_memberships(X[:, index]), _slow_memberships(variable, X[:, index]))
+
+
+def test_product_memberships_multiply_each_distinct_prefix_once_per_call(monkeypatch):
+    rng = np.random.default_rng(5)
+    a, b, c, d = [_CountingGaussian(name, [float(rng.normal()), 1.0], [-9.0, 9.0]) for name in 'abcd']
+    variable = fs.fuzzyVariable('v', [fs.productFS('p1', [a, b]), fs.productFS('p2', [a, b, c]),
+                                      fs.productFS('p3', [a, b, d]), fs.productFS('p4', [a, b, c])])
+    x = rng.normal(size=60)
+    products = []
+    original = np.multiply
+
+    def counting(*args, **kwargs):
+        products.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(fs.np, 'multiply', counting)
+    memberships = variable.compute_memberships(x)
+    monkeypatch.undo()
+    # a*b once, then (a*b)*c and (a*b)*d once each; the fourth term reads (a*b)*c again
+    assert len(products) == 3
+    assert np.array_equal(memberships, _slow_memberships(variable, x))
+
+
+def test_products_that_share_no_factor_have_the_memberships_of_each_term():
+    rng = np.random.default_rng(6)
+    x = _special(rng)
+    sets = [_CountingGaussian(f'g{i}', [float(rng.normal()), 1.0], [-9.0, 9.0]) for i in range(5)]
+    variable = fs.fuzzyVariable('v', [fs.productFS('p1', sets[:2]), fs.productFS('p2', sets[2:])])
+    assert np.array_equal(variable.compute_memberships(x), _slow_memberships(variable, x), equal_nan=True)
