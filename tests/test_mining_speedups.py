@@ -142,3 +142,48 @@ def test_pruning_with_the_support_of_the_mining_needs_a_class_support_for_every_
     master = rl.MasterRuleBase([copy.copy(base) for base in bases])
     rm._prune_rules(X, y_index, master, variables, 0.2, 1.05, None)
     assert _kept(master) == expected
+
+
+# ----------------------------------------------------------------------------------------- MINE-11
+def _slow_search(X, variables, support, depth):
+    """Every itemset of every length, its support the mean of the minimum over the stack of its items."""
+    from itertools import combinations, product
+    memberships = [variable(X[:, ix]) for ix, variable in enumerate(variables)]
+    items = [[(ix, label) for label in range(len(variable))] for ix, variable in enumerate(variables)]
+    found = []
+    for length in range(1, depth + 1):
+        for features in combinations(range(len(variables)), length):
+            for itemset in product(*[items[f] for f in features]):
+                stack = np.stack([np.asarray(memberships[v][t]) for v, t in itemset])
+                value = np.mean(np.min(stack, axis=0))
+                if value > support:
+                    found.append((itemset, value))
+    return found
+
+
+@pytest.mark.parametrize('kind', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+@pytest.mark.parametrize('budget', [0, 2000, None])
+def test_incremental_minima_give_the_supports_of_the_stack_of_each_itemset(kind, budget, monkeypatch):
+    if budget is not None:                                  # parents beyond the budget are rebuilt from their items
+        monkeypatch.setattr(rm, '_MINIMA_ELEMENTS', budget)
+    X, _ = _data(n=90, d=5, seed=6, kind='tied')
+    variables = utils.construct_partitions(X, kind)
+    itemsets, supports = rm._rule_search(X, variables, 0.01, 4)
+    expected = _slow_search(X, variables, 0.01, 4)
+    assert itemsets == [itemset for itemset, _ in expected]
+    assert np.array_equal(np.array(supports), np.array([value for _, value in expected]))
+    assert len(itemsets) > 200
+
+
+def test_memberships_shared_by_the_classes_give_the_rules_each_class_mines_alone():
+    X, y = _data(n=180, seed=7)
+    variables = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    master = rm.multiclass_mine_rulebase(X, y, variables, 0.02, 3, 0.0, 0.0)
+    for c, base in enumerate(master.rule_bases):
+        alone = rm.mine_rulebase_support(X[y == c], variables, 0.02, 3)
+        assert [rule.antecedents for rule in base.rules] == [rule.antecedents for rule in alone.rules]
+
+
+def test_rules_of_the_itemsets_hold_their_labels_at_their_features():
+    rules = rm.generate_rules_from_itemsets([((0, 2),), ((1, 0), (3, 1))], 4)
+    assert [rule.antecedents for rule in rules] == [[2, -1, -1, -1], [-1, 0, -1, 1]]

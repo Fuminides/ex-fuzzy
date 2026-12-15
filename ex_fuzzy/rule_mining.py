@@ -83,46 +83,81 @@ def rule_search(data: pd.DataFrame, fuzzy_variables: dict[fs.fuzzyVariable], sup
     return _rule_search(data, fuzzy_variables, support_threshold, max_depth)[0]
 
 
-def _rule_search(data, fuzzy_variables, support_threshold, max_depth):
-    """:func:`rule_search`, which also returns the support of each frequent itemset (a list parallel to the itemsets)."""
+#: Elements of the per-sample minima kept for the frequent itemsets of one level; the parents beyond that are rebuilt.
+_MINIMA_ELEMENTS = 1 << 25
+
+
+def _rule_search(data, fuzzy_variables, support_threshold, max_depth, memberships=None):
+    """
+    :func:`rule_search`, which also returns the support of each frequent itemset (a list parallel to the itemsets).
+
+    ``memberships`` are those of the fuzzy variables on the rows of ``data``, if the caller has them already.
+    """
     values = _as_array(data)
-    memberships = [fuzzy_variables[ix](values[:, ix]) for ix in range(values.shape[1])]
+    if memberships is None:
+        memberships = [fuzzy_variables[ix](values[:, ix]) for ix in range(values.shape[1])]
 
     if max_depth is None:
         max_depth = data.shape[1]
 
-    def support(itemset):
-        # Minimum t-norm per sample, then the mean over the samples and any
-        # interval or alpha-cut axes of Type-2 memberships.
-        item_memberships = np.stack([np.asarray(memberships[item_var][item_vl]) for item_var, item_vl in itemset])
-        return np.mean(np.min(item_memberships, axis=0))
+    # One C-contiguous (labels, samples, ...) table per variable: its rows are the items' memberships.
+    tables = [np.ascontiguousarray(np.asarray(variable_memberships)) for variable_memberships in memberships]
+    n_labels = [len(fuzzy_variable) for fuzzy_variable in fuzzy_variables]
 
-    def enumeration_order(itemset):
+    def means(block):
+        # The minimum t-norm per sample is taken already: this is the mean over the samples and any interval or
+        # alpha-cut axes of Type-2 memberships, one row of the block per itemset.
+        return _row_means(block.reshape(len(block), -1))
+
+    def enumeration_order(entry):
         # The exhaustive enumeration lists itemsets by their features, then by their labels.
-        return tuple(feature for feature, _ in itemset), tuple(label for _, label in itemset)
+        return tuple(feature for feature, _ in entry[0]), tuple(label for _, label in entry[0])
 
-    items = [(ix, ax) for ix, fuzzy_variable in enumerate(fuzzy_variables) for ax in range(len(fuzzy_variable))]
-    frequent, frequent_supports = [], []
-    for item in items:
-        value = support((item,))
-        if value > support_threshold:
-            frequent.append((item,))
-            frequent_supports.append(value)
-    freq_itemsets, freq_supports = list(frequent), list(frequent_supports)
-    for _ in range(2, max_depth + 1):
-        known = set(frequent)
-        candidates = {itemset + (item,) for itemset in frequent for item in items if item[0] > itemset[-1][0]}
-        frequent, frequent_supports = [], []
-        for candidate in sorted(candidates, key=enumeration_order):
-            if all(candidate[:index] + candidate[index + 1:] in known for index in range(len(candidate))):
-                value = support(candidate)
+    frequent, frequent_supports, minima = [], [], {}
+    for feature, n_terms in enumerate(n_labels):
+        if n_terms:
+            block = tables[feature][:n_terms]
+            for label, value in enumerate(means(block)):
                 if value > support_threshold:
-                    frequent.append(candidate)
+                    frequent.append(((feature, label),))
                     frequent_supports.append(value)
-        if not frequent:
+                    minima[frequent[-1]] = block[label]
+    freq_itemsets, freq_supports = list(frequent), list(frequent_supports)
+    for depth in range(2, max_depth + 1):
+        known = set(frequent)
+        found, stored = [], 0
+        for parent in frequent:
+            # The minimum of a parent's items per sample; rebuilt from the items when it was not kept.
+            parent_minimum = minima.get(parent)
+            if parent_minimum is None:
+                parent_minimum = np.min(np.stack([tables[feature][label] for feature, label in parent]), axis=0)
+            for feature in range(parent[-1][0] + 1, len(n_labels)):
+                labels = [label for label in range(n_labels[feature])
+                          if all(parent[:index] + parent[index + 1:] + ((feature, label),) in known
+                                 for index in range(len(parent)))]
+                if not labels:
+                    continue
+                if tables[feature].shape[1:] != parent_minimum.shape:
+                    np.stack([parent_minimum, tables[feature][0]])      # variables of other shapes: the error it always raised
+                # All the extensions of the parent by this feature at once: a minimum is exact in any order, so
+                # extending the parent's minimum equals the minimum over the stack of the whole itemset.
+                items = tables[feature][:len(labels)] if len(labels) == n_labels[feature] else tables[feature][labels]
+                block = np.minimum(parent_minimum, items)
+                keep = depth < max_depth and stored + block.size <= _MINIMA_ELEMENTS
+                kept_any = False
+                for label, value, minimum in zip(labels, means(block), block):
+                    if value > support_threshold:
+                        found.append((parent + ((feature, label),), value, minimum if keep else None))
+                        kept_any = True
+                if keep and kept_any:
+                    stored += block.size
+        found.sort(key=enumeration_order)
+        if not found:
             break
+        frequent = [entry[0] for entry in found]
         freq_itemsets.extend(frequent)
-        freq_supports.extend(frequent_supports)
+        freq_supports.extend(entry[1] for entry in found)
+        minima = {itemset: minimum for itemset, _, minimum in found if minimum is not None}
 
     return freq_itemsets, freq_supports
 
@@ -140,11 +175,11 @@ def generate_rules_from_itemsets(itemsets:list, nAnts:int) -> list[rl.RuleSimple
     """
     rules = []
     for itemset in itemsets:
-        template = np.ones((nAnts, )) * -1
+        template = [-1] * nAnts
         for ant, vl in itemset:
             template[ant] = vl
-        
-        rule = rl.RuleSimple(list(template))
+
+        rule = rl.RuleSimple(template)
         rules.append(rule)
 
     return rules
@@ -167,13 +202,14 @@ def mine_rulebase_support(x: pd.DataFrame, fuzzy_variables:list[fs.fuzzyVariable
     return _mine_class_rulebase(x, fuzzy_variables, support_threshold, max_depth)[0]
 
 
-def _mine_class_rulebase(x, fuzzy_variables, support_threshold, max_depth):
+def _mine_class_rulebase(x, fuzzy_variables, support_threshold, max_depth, memberships=None):
     """
     :func:`mine_rulebase_support`, which also returns the support of each rule of the rule base on ``x``.
 
-    The supports are ``None`` when the rule base does not hold one rule per itemset.
+    The supports are ``None`` when the rule base does not hold one rule per itemset. ``memberships`` are those of the
+    fuzzy variables on the rows of ``x``, if the caller has them already.
     """
-    freq_itemsets, freq_supports = _rule_search(x, fuzzy_variables, support_threshold, max_depth)
+    freq_itemsets, freq_supports = _rule_search(x, fuzzy_variables, support_threshold, max_depth, memberships)
     rule_list = generate_rules_from_itemsets(freq_itemsets, len(fuzzy_variables))
 
     fuzzy_type = fuzzy_variables[0].fs_type
@@ -222,7 +258,8 @@ def _rows_as_vectors() -> bool:
         probe = np.random.default_rng(0).random((6, 3 * _ROW_BUFFER + 7))
         _ROWS_AS_VECTORS = all(
             np.array_equal(np.mean(rows, axis=1), [np.mean(row) for row in rows])
-            for rows in (probe, probe[:, :_ROW_BUFFER + 1].copy(), probe[:, :2 * _ROW_BUFFER + 5].copy()))
+            for rows in (probe, probe[:, :_ROW_BUFFER + 1].copy(), probe[:, :2 * _ROW_BUFFER + 5].copy(),
+                         probe.astype(np.float32)))
     return _ROWS_AS_VECTORS
 
 
@@ -233,12 +270,15 @@ def _row_means(rows: np.ndarray) -> np.ndarray:
     return np.array([np.mean(row) for row in rows], dtype=rows.dtype)
 
 
-def _prune_rules(x, y, rules, fuzzy_variables, confidence_threshold, lift_threshold, class_supports=None):
+def _prune_rules(x, y, rules, fuzzy_variables, confidence_threshold, lift_threshold, class_supports=None,
+                 all_memberships=None):
     """
     :func:`prune_rules_confidence_lift`, given the support of each rule on its own class when the mining knows it.
 
     ``class_supports[ix]`` is, for the rules of rule base ``ix`` (or ``None``), the support that :func:`rule_search`
     computed for their itemsets on the class's samples: for Type-1 sets that is the class support computed here.
+    ``all_memberships`` are those of the fuzzy variables on all the rows of ``x``, if the caller has them already
+    (the list is emptied: the memberships are taken over).
     """
     x_values = _as_array(x)
     y = np.asarray(y)
@@ -248,7 +288,10 @@ def _prune_rules(x, y, rules, fuzzy_variables, confidence_threshold, lift_thresh
     # alpha-cut memberships are summarised by their mean.
     memberships = []
     for zx, fuzzy_variable in enumerate(fuzzy_variables):
-        variable_memberships = np.asarray(fuzzy_variable(x_values[:, zx]))
+        if all_memberships is None:
+            variable_memberships = np.asarray(fuzzy_variable(x_values[:, zx]))
+        else:                                              # taken over: the caller's list does not keep a second copy
+            variable_memberships, all_memberships[zx] = np.asarray(all_memberships[zx]), None
         if variable_memberships.ndim > 2:
             variable_memberships = np.mean(variable_memberships, axis=tuple(range(2, variable_memberships.ndim)))
         memberships.append(variable_memberships)
@@ -396,18 +439,29 @@ def multiclass_mine_rulebase(x: pd.DataFrame, y: np.array, fuzzy_variables:list[
     # The support of a rule on its class that the mining computes is the one the pruning needs for Type-1 sets only:
     # the other types reduce the interval or alpha-cut axes in another order there.
     type_1 = fuzzy_variables[0].fs_type == fs.FUZZY_SETS.t1
+    # The memberships are evaluated once on all the rows and sliced per class (they are elementwise), when the
+    # variables are the columns: otherwise each class evaluates them as it always did.
+    x_values = _as_array(x)
+    all_memberships = None
+    if len(fuzzy_variables) == x_values.shape[1]:
+        all_memberships = [np.asarray(fuzzy_variable(x_values[:, zx])) for zx, fuzzy_variable in enumerate(fuzzy_variables)]
+        if any(m.ndim < 2 for m in all_memberships):
+            all_memberships = None
     for yclass in unique_classes:
         selected_samples = np.equal(yclass, y)
-        selected_x = _as_array(x)[selected_samples]
+        selected_x = x_values[selected_samples]
+        class_memberships = None if all_memberships is None else [m[:, selected_samples] for m in all_memberships]
 
-        rulebase, supports = _mine_class_rulebase(selected_x, fuzzy_variables, support_threshold, max_depth)
+        rulebase, supports = _mine_class_rulebase(selected_x, fuzzy_variables, support_threshold, max_depth,
+                                                  class_memberships)
         rulebases.append(rulebase)
         class_supports.append(supports if type_1 else None)
 
     master_rulebase = rl.MasterRuleBase(rulebases, list(map(str, unique_classes)))
     # The pruning compares the labels with the rule base indexes, so it gets
     # the labels encoded in the same order the rule bases were built.
-    _prune_rules(x, y_index, master_rulebase, fuzzy_variables, confidence_threshold, lift_threshold, class_supports)
+    _prune_rules(x, y_index, master_rulebase, fuzzy_variables, confidence_threshold, lift_threshold, class_supports,
+                 all_memberships)
     return master_rulebase
 
 
