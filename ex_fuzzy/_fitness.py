@@ -255,6 +255,30 @@ def _runner_cache_scope(problem, enabled: bool, population: Optional[int] = None
         del problem._runner_cache
 
 
+#: Chromosomes the genotype memo of a mixture search remembers, and the bytes its keys may hold.
+_MIXTURE_GENOTYPES = 20000
+_MIXTURE_GENOTYPE_BYTES = 64 * 1024 * 1024
+
+
+@contextmanager
+def _mixture_genotype_scope(problem, enabled: bool) -> Iterator[None]:
+    """
+    A fit-local memo from a chromosome's bytes to the memo key of the rule base it decodes to (``mixture_search``).
+
+    ``problem._mixture_genotypes`` is read by the problem on the main thread before it decodes a candidate; it
+    holds keys of the rule-level memo of the objective, never scores, so what the search returns is what that memo
+    returns. Dropped on return or exception.
+    """
+    if not enabled:
+        yield
+        return
+    problem._mixture_genotypes = _FitnessCache(_MIXTURE_GENOTYPES, _MIXTURE_GENOTYPE_BYTES)
+    try:
+        yield
+    finally:
+        del problem._mixture_genotypes
+
+
 @contextmanager
 def _fitness_cache_scope(problem, enabled: bool,
                          population: Optional[int] = None) -> Iterator[None]:

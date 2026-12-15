@@ -614,7 +614,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             rules_gene = problem.encode_rulebase(initial_rules, self.lvs is None)
             rules_gene = (np.ones((pop_size, len(rules_gene))) * rules_gene).astype(int)
 
-        from ._fitness import _fitness_cache_scope, _runner_cache_scope
+        from ._fitness import _fitness_cache_scope, _mixture_genotype_scope, _runner_cache_scope
         # Only a built-in serial search has a private, stable fit context for
         # the fit-local caches. Keep callbacks, custom losses/backends and
         # workers on their existing evaluation path. EvoX scores whole
@@ -629,6 +629,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         runner_cache_enabled = (type(problem) is FitRuleBase and self.custom_loss is None and not self.mixture_search
                                 and type(self.backend) is ev_backends.PyMooBackend
                                 and getattr(self.thread_runner, '_owned_by_fit', False))
+        # A mixture search remembers the chromosomes it decoded (main thread only: a runner's workers would share it).
+        mixture_genotypes_enabled = self.mixture_search and self.thread_runner is None
 
         # The anytime record: every generation's best, and the incumbents to finalize after the search.
         search_log, incumbents = [], []
@@ -664,7 +666,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 # with a growing subset of the samples: the cache keeps scores of earlier subsets, which this branch
                 # never did.
                 with _fitness_cache_scope(problem, cache_enabled and data_schedule is None, pop_size), \
-                        _runner_cache_scope(problem, runner_cache_enabled, pop_size):
+                        _runner_cache_scope(problem, runner_cache_enabled, pop_size), \
+                        _mixture_genotype_scope(problem, mixture_genotypes_enabled):
                     result = self.backend.optimize_with_checkpoints(
                         problem=problem,
                         n_gen=n_gen,
@@ -692,7 +695,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 # EvoX or other backends: checkpoints not supported
                 warnings.warn(f"Checkpoints are not yet supported with {self.backend.name()} backend. "
                               "Running without checkpoints.", stacklevel=2)
-                with _fitness_cache_scope(problem, cache_enabled, pop_size):
+                with _fitness_cache_scope(problem, cache_enabled, pop_size), \
+                        _mixture_genotype_scope(problem, mixture_genotypes_enabled):
                     result = self.backend.optimize(
                         problem=problem,
                         n_gen=n_gen,
@@ -717,7 +721,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         else:
             # Normal optimization without checkpoints
             with _fitness_cache_scope(problem, cache_enabled, pop_size), \
-                    _runner_cache_scope(problem, runner_cache_enabled, pop_size):
+                    _runner_cache_scope(problem, runner_cache_enabled, pop_size), \
+                    _mixture_genotype_scope(problem, mixture_genotypes_enabled):
                 result = self.backend.optimize(
                     problem=problem,
                     n_gen=n_gen,
@@ -3065,11 +3070,25 @@ class _MixtureSearchProblem(FitRuleBase):
     """
 
     mixture_objective = None
+    #: Chromosome bytes -> memo key of the objective, installed for the length of a fit by
+    #: ``_fitness._mixture_genotype_scope``.
+    _mixture_genotypes = None
 
     def _evaluate(self, x, out: dict, *args, **kwargs):
-        rule_base = self._construct_ruleBase(x, self.fuzzy_type)
-        out['F'] = self._objectives(self.mixture_objective.score(
-            rule_base, self.X, self.y, self.tolerance, self.alpha_, self.beta_, self._precomputed_truth))
+        objective, genotypes = self.mixture_objective, self._mixture_genotypes
+        genotype = None if genotypes is None else genotypes.key(x)
+        key = genotypes.get(genotype) if genotype is not None else None
+        if key is not None and key in objective.cache:
+            # The chromosome was decoded before and its rule base's score is in the objective's memo: the score
+            # ``score`` would return after decoding it again. Without it in the memo (which is full) it is scored.
+            score = objective.cache[key]
+        else:
+            rule_base = self._construct_ruleBase(x, self.fuzzy_type)
+            score = objective.score(
+                rule_base, self.X, self.y, self.tolerance, self.alpha_, self.beta_, self._precomputed_truth)
+            if genotype is not None:
+                genotypes.put(genotype, objective.last_key)
+        out['F'] = self._objectives(score)
 
 
 def _population_module():
