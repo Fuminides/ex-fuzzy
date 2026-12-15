@@ -1351,11 +1351,57 @@ def _alive(pid) -> bool:
     return True
 
 
+#: A takeover lock older than this (seconds) was left by a worker that died holding it: a takeover takes microseconds.
+TAKEOVER_LOCK_STALE_SECONDS = 60.0
+#: Times a unit whose process ended without a result is run again before it is recorded as failed.
+UNIT_RETRIES = 1
+#: Processes in a row that end without a result (of any unit) after which an isolated worker stops.
+DEAD_PROCESSES_IN_A_ROW = 3
+
+
+def _dead(holder: dict) -> bool:
+    """Whether a claim was left by a process of this host that has died: only that claim can be taken over."""
+    return holder.get('host') == platform.node() and not _alive(holder.get('pid'))
+
+
+def _lock_takeover(claim: Path) -> Path | None:
+    """The exclusive lock on changing a claim that is held (``<claim>.takeover``), or None when another worker
+    holds it. A lock older than :data:`TAKEOVER_LOCK_STALE_SECONDS` is removed, for the next attempt."""
+    lock = claim.with_name(f'{claim.name}.takeover')
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        try:
+            if time.time() - lock.stat().st_mtime > TAKEOVER_LOCK_STALE_SECONDS:
+                lock.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        return None
+    return lock
+
+
+def _replace_claim(claim: Path, holder: dict) -> None:
+    """Put ``holder`` in place of the claim at once: there is no moment at which the claim is absent."""
+    staging = claim.with_name(f'{claim.name}.new-{os.getpid()}')
+    try:
+        staging.write_text(json.dumps(holder))
+        os.replace(staging, claim)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _claim_holder(attempts: int = 0) -> dict:
+    holder = dict(host=platform.node(), pid=os.getpid(), utc=datetime.now(timezone.utc).isoformat())
+    return dict(holder, attempts=attempts) if attempts else holder
+
+
 def claim_unit(unit: Unit, output_dir: Path) -> bool:
     """Take the unit for this process, so that workers sharing ``output_dir`` run each unit once.
 
-    A claim is a file created exclusively. A claim left by a process of this host that has died is taken
-    over (renamed away first, which only one worker can do); a claim of another host is never touched.
+    A claim is a file created exclusively. A claim left by a process of this host that has died is taken over
+    under an exclusive lock, with the holder read again under it and the new claim put in place at once; a
+    worker that does not get the lock leaves the unit alone. A claim of another host is never touched. The
+    number of times a process died holding the unit (``attempts``) is carried over to the new claim.
     """
     path = unit.claim_path(output_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1366,17 +1412,24 @@ def claim_unit(unit: Unit, output_dir: Path) -> bool:
             holder = json.loads(path.read_text())
         except (OSError, json.JSONDecodeError):  # being written by its claimant, or just released
             return False
-        if holder.get('host') != platform.node() or _alive(holder.get('pid')):
+        if not _dead(holder):
+            return False
+        lock = _lock_takeover(path)
+        if lock is None:
             return False
         try:
-            os.rename(path, path.with_name(f'{path.name}.stale-{os.getpid()}'))
-        except FileNotFoundError:  # another worker took it over first
-            return False
-        path.with_name(f'{path.name}.stale-{os.getpid()}').unlink(missing_ok=True)
-        return claim_unit(unit, output_dir)
+            try:
+                holder = json.loads(path.read_text())  # another worker may have taken it over meanwhile
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not _dead(holder):
+                return False
+            _replace_claim(path, _claim_holder(holder.get('attempts', 0)))
+            return True
+        finally:
+            lock.unlink(missing_ok=True)
     with os.fdopen(descriptor, 'w') as handle:
-        json.dump(dict(host=platform.node(), pid=os.getpid(), utc=datetime.now(timezone.utc).isoformat()),
-                  handle)
+        json.dump(_claim_holder(), handle)
     return True
 
 
@@ -1384,8 +1437,93 @@ def write_result(record: dict, path: Path) -> None:
     """Through a temporary file, so a reader or a parallel process never sees half a result."""
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(f'.{path.name}.{os.getpid()}')
-    staging.write_text(json.dumps(record, indent=2) + '\n')
+    staging.write_text(json.dumps(record, indent=2, default=str) + '\n')
     staging.replace(path)
+
+
+def announce_unit(path: Path, unit: Unit, output_dir: Path, claimed: bool, header: dict | None = None) -> None:
+    """Tell the parent of an isolated worker (``--unit-file``) which unit this process took: where its result,
+    claim and trajectory are, and what the result was before (to tell a result written since from an old one).
+    ``header`` is the record's fields as far as they are known, for a result the parent has to write."""
+    result = unit.path(output_dir)
+    try:
+        before = result.stat().st_mtime_ns
+    except FileNotFoundError:
+        before = None
+    info = dict(pid=os.getpid(), host=platform.node(), task=unit.task, method=unit.method, split=unit.split_name,
+                draw=unit.draw, result=str(result), result_mtime_ns=before,
+                trajectory=str(unit.trajectory_path(output_dir)),
+                claim=str(unit.claim_path(output_dir)) if claimed else None, header=header)
+    staging = path.with_name(f'{path.name}.{os.getpid()}')
+    staging.write_text(json.dumps(info, default=str))
+    staging.replace(path)
+
+
+def _has_new_result(info: dict) -> bool:
+    try:
+        return Path(info['result']).stat().st_mtime_ns != info['result_mtime_ns']
+    except FileNotFoundError:
+        return False
+
+
+def _write_failed_result(info: dict, code: int, seconds: float) -> None:
+    """The result of a unit whose process ended without one: failed, with its exit code and the entries its
+    trajectory file kept, as the failure of a unit that raised."""
+    record = dict(info.get('header') or dict(task=info['task'], method=info['method'], split=info['split'],
+                                             null_draw=info['draw']))
+    how = f'killed by signal {-code}' if code < 0 else f'exit code {code}'
+    record.update(status='failed', error=f'UnitProcessDied: the unit process ended ({how}) without writing a '
+                                         f'result', process_seconds=seconds)
+    partial = Path(info['trajectory'])
+    if partial.exists():
+        entries = []
+        for line in partial.read_text().splitlines():
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:  # the line the process died in
+                pass
+        record['trajectory_partial'] = entries
+    write_result(record, Path(info['result']))
+    partial.unlink(missing_ok=True)
+
+
+def settle_unit(info: dict, code: int, seconds: float, attempts: dict) -> str:
+    """What the parent of an isolated worker does about the unit its child (``code``) took and left without
+    a result: ``'done'`` (the result is there; its claim, if left, is removed), ``'retry'`` (the first time:
+    counted in the claim, or in ``attempts`` without one; the next child runs it again), ``'failed'`` (the
+    second time: the failed result is written and the claim removed), or ``'left'`` (another worker holds the
+    claim now, or the lock on it: not this worker's unit any more)."""
+    if not info.get('claim'):
+        if _has_new_result(info):
+            return 'done'
+        attempts[info['result']] = tries = attempts.get(info['result'], 0) + 1
+        if tries <= UNIT_RETRIES:
+            return 'retry'
+        _write_failed_result(info, code, seconds)
+        return 'failed'
+    claim = Path(info['claim'])
+    lock = _lock_takeover(claim)
+    if lock is None:
+        return 'left'
+    try:
+        try:
+            holder = json.loads(claim.read_text())
+        except (OSError, json.JSONDecodeError):
+            holder = None
+        if holder is None or (holder.get('pid'), holder.get('host')) != (info['pid'], info['host']):
+            return 'done' if _has_new_result(info) else 'left'
+        if _has_new_result(info):
+            claim.unlink(missing_ok=True)
+            return 'done'
+        tries = holder.get('attempts', 0) + 1
+        if tries <= UNIT_RETRIES:
+            _replace_claim(claim, dict(holder, attempts=tries))
+            return 'retry'
+        _write_failed_result(info, code, seconds)
+        claim.unlink(missing_ok=True)
+        return 'failed'
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------- measurement
@@ -1919,6 +2057,7 @@ def main(argv=None) -> int:
                         help='Stop after running N units, with no line for the units skipped; exit with 3 when no '
                              'unit was left to run.')
     parser.add_argument('--retry-failed', action='store_true', help='Recompute units whose result is a failure.')
+    parser.add_argument('--unit-file', type=Path, default=None, help=argparse.SUPPRESS)  # --isolate's channel
     parser.add_argument('--list-tasks', action='store_true', help='Print the task table and exit.')
     parser.add_argument('--list-methods', action='store_true', help='Print the methods and exit.')
     parser.add_argument('--list-units', action='store_true',
@@ -2034,6 +2173,8 @@ def main(argv=None) -> int:
                 unit.claim_path(options.output_dir).unlink(missing_ok=True)  # finished while this one looked
                 skipped(f'{head} skipped: result exists')
                 continue
+        if options.unit_file:
+            announce_unit(options.unit_file, unit, options.output_dir, options.claim)
         task = table.get_task(unit.task)
         try:  # Data that cannot be had stops the run: it is not a result of any method.
             if data is None or data.task.name != unit.task:
@@ -2066,6 +2207,8 @@ def main(argv=None) -> int:
                       preprocessing=prepared['preprocessing'], n_train=prepared['n_train'],
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),
                       environment=system, units_before_in_process=ran)
+        if options.unit_file:
+            announce_unit(options.unit_file, unit, options.output_dir, options.claim, header=record)
         started = time.perf_counter()
         try:
             if equal_time:
@@ -2087,7 +2230,7 @@ def main(argv=None) -> int:
                                            labels_seed=record['labels_seed'],
                                            rule_form_path=unit.rule_form_path(options.output_dir)))
             record['status'] = 'ok'
-        except Exception as error:  # A failed unit must stay visible, not vanish.
+        except (Exception, et.FitCut) as error:  # A failed unit must stay visible, not vanish.
             record.update(status='failed', error=f'{type(error).__name__}: {error}',
                           traceback=traceback.format_exc())
             failures += 1
@@ -2126,25 +2269,51 @@ def main(argv=None) -> int:
 def run_isolated(argv: list, call: Callable | None = None) -> int:
     """Run the grid of ``argv`` one unit per fresh process (``--max-units 1``) until no unit is left.
 
-    A process whose unit failed has written the failure as its result, so the next one goes on. Any other
-    exit (no data: 2; a crash) stops here: a crashed unit keeps its claim, which the next process would take
-    over and run again.
+    A process whose unit failed has written the failure as its result, so the next one goes on. A process that
+    ends without a result (killed, out of memory, a fault in a native library, an exception outside the unit)
+    tells this one which unit it took (``--unit-file``): the unit is run again once, and then recorded as failed
+    (:func:`settle_unit`). The worker stops after :data:`DEAD_PROCESSES_IN_A_ROW` such processes in a row, or at
+    once when the data cannot be had (exit 2).
     """
     import subprocess
+    import tempfile
 
     call = call or subprocess.call
     child = [sys.executable, '-u', str(Path(__file__).resolve()), *[arg for arg in argv if arg != '--isolate'],
              '--max-units', '1']
-    failed = False
-    while True:
-        code = call(child)
-        if code == NOTHING_LEFT:
-            return 1 if failed else 0
-        if code == 1:
-            failed = True
-        elif code != 0:
-            print(f'A unit process ended with exit code {code}: this worker stops.', file=sys.stderr, flush=True)
-            return code if code > 0 else 1
+    failed, dead_in_a_row, attempts = False, 0, {}
+    with tempfile.TemporaryDirectory(prefix='isolated-') as folder:
+        unit_file = Path(folder) / 'unit.json'
+        while True:
+            unit_file.unlink(missing_ok=True)
+            started = time.perf_counter()
+            code = call([*child, '--unit-file', str(unit_file)])
+            if code == NOTHING_LEFT:
+                return 1 if failed else 0
+            if code == 0:
+                dead_in_a_row = 0
+                continue
+            if code == 2:
+                print(f'A unit process ended with exit code {code}: this worker stops.', file=sys.stderr, flush=True)
+                return code
+            try:
+                info = json.loads(unit_file.read_text())
+            except (OSError, json.JSONDecodeError):  # the process ended before it took a unit
+                info = None
+            outcome = settle_unit(info, code, time.perf_counter() - started, attempts) if info else None
+            if outcome == 'done':
+                failed = failed or code == 1  # a unit that failed wrote its failure; one that died after it, not
+                dead_in_a_row = 0
+                continue
+            failed = failed or code == 1 or outcome == 'failed'
+            dead_in_a_row += 1
+            unit = f"{info['task']} {info['method']} {info['split']}" if info else 'no unit'
+            print(f'A unit process ended with exit code {code} without a result ({unit}: '
+                  f'{outcome or "not taken"}).', file=sys.stderr, flush=True)
+            if dead_in_a_row >= DEAD_PROCESSES_IN_A_ROW:
+                print(f'{dead_in_a_row} unit processes in a row ended without a result: this worker stops.',
+                      file=sys.stderr, flush=True)
+                return code if code > 0 else 1
 
 
 if __name__ == '__main__':
