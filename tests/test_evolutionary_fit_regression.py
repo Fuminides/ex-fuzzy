@@ -1447,3 +1447,148 @@ class TestRepeatedRulesFromIntegerKeys:
             conditions = problem._rule_conditions(chromosome)
             np.testing.assert_array_equal(decoded.active[ix], problem._condition_active_mask(conditions))
         assert (~decoded.active[::2]).sum() > 0
+
+
+def _loop_firing(rulebase, X):
+    """The firing of every rule one condition at a time: a ones array, a column per condition, ``np.prod`` of the row."""
+    cached = rulebase.compute_antecedents_memberships(X)
+    firing = np.zeros((X.shape[0], len(rulebase.rules)))
+    for ix, rule in enumerate(rulebase.rules):
+        features, terms = evr._conditions_of(rule)
+        if len(features) == 0:
+            continue
+        membership = np.ones((X.shape[0], len(features)))
+        for column, (feature, term) in enumerate(zip(features, terms)):
+            membership[:, column] = cached[feature][term]
+        firing[:, ix] = np.prod(membership, axis=1)
+    return firing
+
+
+def _random_rulebase(n_features, n_rules, max_conditions, seed, sparse=False, n_samples=300, **kwargs):
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(size=(n_samples, n_features))
+    partitions = _partitions(X)
+    rule_list = []
+    for _ in range(n_rules):
+        antecedents = -np.ones(n_features, dtype=int)
+        chosen = rng.choice(n_features, size=int(rng.integers(0, max_conditions + 1)), replace=False)
+        antecedents[chosen] = rng.integers(0, 3, size=len(chosen))
+        rule = rules.RuleSimple(antecedents.tolist())
+        rule_list.append(rule.as_sparse() if sparse else rule)
+    consequents = rng.uniform(0, 10, size=n_rules)
+    return X, evr.RuleBaseT1Regression(partitions, rule_list, consequents, y_mean=4.0, **kwargs)
+
+
+class TestPredictGathersItsFiring:
+    """``predict`` multiplies the memberships it gathers from a table, as the loop over the conditions did."""
+
+    @pytest.mark.parametrize("sparse", [False, True])
+    @pytest.mark.parametrize("n_features, max_conditions", [(6, 1), (6, 3), (12, 12), (70, 60)])
+    def test_firing_equals_the_product_of_each_rows_conditions_bit_for_bit(self, n_features, max_conditions, sparse):
+        X, rulebase = _random_rulebase(n_features, 25, max_conditions, seed=n_features, sparse=sparse)
+        firing = rulebase.compute_rule_antecedent_memberships(X)
+        reference = _loop_firing(rulebase, X)
+        counts = [len(evr._conditions_of(rule)[0]) for rule in rulebase.rules]
+        assert len(set(counts)) > 1 or max_conditions == 1  # rules of different lengths
+        assert firing.flags.c_contiguous and firing.shape == reference.shape
+        assert firing.tobytes() == reference.tobytes()
+
+    def test_rules_without_conditions_do_not_fire_whatever_comes_between_them(self):
+        X, rulebase = _random_rulebase(5, 12, 4, seed=7)
+        rulebase.rules[0] = rules.RuleSimple([-1] * 5)
+        rulebase.rules[5] = rules.RuleSimple([-1] * 5)
+        firing = rulebase.compute_rule_antecedent_memberships(X)
+        assert not firing[:, [0, 5]].any()
+        assert firing.tobytes() == _loop_firing(rulebase, X).tobytes()
+        rulebase.rules = [rules.RuleSimple([-1] * 5)] * 3
+        assert not rulebase.compute_rule_antecedent_memberships(X).any()
+        assert rulebase.compute_rule_antecedent_memberships(X).shape == (X.shape[0], 3)
+
+    def test_the_gather_is_the_product_in_the_order_of_the_conditions(self):
+        # Three or more factors: a product in another order differs in the last bit for some rows.
+        X, rulebase = _random_rulebase(8, 6, 8, seed=11)
+        rulebase.rules = [rules.RuleSimple([0, 1, 2, 0, 1, 2, 0, 1])] * 2 + rulebase.rules
+        firing = rulebase.compute_rule_antecedent_memberships(X)
+        cached = rulebase.compute_antecedents_memberships(X)
+        row = np.asarray(cached[0][0]) * cached[1][1] * cached[2][2] * cached[3][0] * cached[4][1] * cached[5][2]
+        reverse = np.asarray(cached[5][2]) * cached[4][1] * cached[3][0] * cached[2][2] * cached[1][1] * cached[0][0]
+        assert (row != reverse).any()
+        np.testing.assert_array_equal(firing[:, 0], np.prod(np.stack(
+            [cached[f][t] for f, t in enumerate([0, 1, 2, 0, 1, 2, 0, 1])], axis=1), axis=1))
+
+    def test_modifiers_other_t_norms_and_supplied_memberships_keep_the_loop(self):
+        X, rulebase = _random_rulebase(6, 10, 4, seed=3)
+        cached = rulebase.compute_antecedents_memberships(X)
+        plain = rulebase.compute_rule_antecedent_memberships(X)
+        assert rulebase.compute_rule_antecedent_memberships(X, cached).tobytes() == plain.tobytes()
+
+        rulebase.rules[0] = rules.RuleSimple([0, 1, -1, -1, -1, -1], modifiers=np.ones(6))
+        rulebase.rules[1] = rules.RuleSimple([0, 1, -1, -1, -1, -1], modifiers=-np.ones(6))
+        unity = rulebase.compute_rule_antecedent_memberships(X)
+        assert rulebase._multiplies_plainly([evr._conditions_of(rule) for rule in rulebase.rules])  # 1 and -1: none
+        assert unity.tobytes() == _loop_firing(rulebase, X).tobytes()
+
+        squared = rules.RuleSimple([0, 1, -1, -1, -1, -1], modifiers=np.array([2.0, 1, 1, 1, 1, 1]))
+        rulebase.rules[2] = squared
+        assert not rulebase._multiplies_plainly([evr._conditions_of(rule) for rule in rulebase.rules])
+        np.testing.assert_array_equal(rulebase.compute_rule_antecedent_memberships(X)[:, 2],
+                                      np.asarray(cached[0][0]) ** 2 * cached[1][1])
+        rulebase.rules[2] = rules.RuleSimple([-1] * 6)
+
+        rulebase.tnorm = np.min
+        minimum = rulebase.compute_rule_antecedent_memberships(X)
+        compared = 0
+        for ix, rule in enumerate(rulebase.rules):
+            features, terms = evr._conditions_of(rule)
+            if len(features) >= 2:
+                column = np.min(np.stack([cached[f][t] for f, t in zip(features, terms)], axis=1), axis=1)
+                np.testing.assert_array_equal(minimum[:, ix], column)
+                assert (minimum[:, ix] != plain[:, ix]).any()
+                compared += 1
+        assert compared >= 2
+
+    @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
+    def test_a_fitted_estimator_predicts_what_its_rule_base_infers(self, consequent_type):
+        rng = np.random.default_rng(5)
+        X = rng.uniform(size=(150, 5))
+        y = X[:, 0] + np.sin(5 * X[:, 1])
+        model = evr.BaseFuzzyRulesRegressor(nRules=12, nAnts=3, consequent_type=consequent_type)
+        model.fit(X, y, n_gen=4, pop_size=10, random_state=1)
+        held = rng.uniform(-0.5, 1.5, size=(40, 5))
+        assert model.predict(held).tobytes() == model.rule_base.inference(held).tobytes()
+        assert model.predict(held).tobytes() == model.rule_base._infer(held).tobytes()
+
+    def test_the_input_is_validated_once_by_the_estimator_and_each_public_method(self, monkeypatch):
+        rng = np.random.default_rng(6)
+        X = rng.uniform(size=(60, 4))
+        model = evr.BaseFuzzyRulesRegressor(nRules=6, nAnts=2).fit(X, X[:, 0], n_gen=2, pop_size=6, random_state=0)
+        mamdani = evr.BaseFuzzyRulesRegressor(nRules=6, nAnts=2, consequent_type="fuzzy").fit(
+            X, X[:, 0], n_gen=2, pop_size=6, random_state=0
+        )
+        calls = []
+        original = evr._as_2d_float_array
+
+        def counting(values, **kwargs):
+            calls.append(kwargs)
+            return original(values, **kwargs)
+
+        monkeypatch.setattr(evr, "_as_2d_float_array", counting)
+        for fitted in (model, mamdani):
+            for call in (fitted.predict, fitted.rule_base.inference, fitted.rule_base.predict,
+                         fitted.rule_base.compute_rule_antecedent_memberships):
+                calls.clear()
+                call(X)
+                assert len(calls) == 1
+        calls.clear()
+        model.score(X, X[:, 0])
+        assert len(calls) == 1
+
+    def test_public_methods_still_refuse_what_the_validation_refuses(self):
+        X, rulebase = _random_rulebase(4, 5, 3, seed=1)
+        for call in (rulebase.inference, rulebase.predict, rulebase.compute_rule_antecedent_memberships):
+            with pytest.raises(ValueError, match="finite"):
+                call(np.where(np.eye(len(X), 4, dtype=bool), np.nan, X))
+            with pytest.raises(ValueError, match="expects"):
+                call(X[:, :3])
+            with pytest.raises(ValueError, match="two-dimensional"):
+                call(X[0])

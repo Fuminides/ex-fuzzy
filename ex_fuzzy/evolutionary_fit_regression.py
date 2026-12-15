@@ -15,6 +15,7 @@ weighted-average rule base.
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from itertools import chain
 from typing import Optional
 
 import numpy as np
@@ -288,8 +289,13 @@ class _RegressionRuleBase:
     ) -> np.ndarray:
         """Return the firing strength of each rule for each sample."""
         X = _as_2d_float_array(X, expected_features=len(self.antecedents))
+        return self._rule_firing(X, cached)
+
+    def _rule_firing(self, X: np.ndarray, cached: Optional[list[np.ndarray]] = None) -> np.ndarray:
+        """:meth:`compute_rule_antecedent_memberships` for an ``X`` that :func:`_as_2d_float_array` accepted."""
         conditions = [_conditions_of(rule) for rule in self.rules]
-        if cached is None:
+        own_memberships = cached is None
+        if own_memberships:
             # Only the inputs some rule reads: a rule base over thousands of inputs uses few of them.
             used = np.zeros(len(self.antecedents), dtype=bool)
             for features, _ in conditions:
@@ -298,6 +304,9 @@ class _RegressionRuleBase:
         if len(cached) != len(self.antecedents):
             raise ValueError("cached memberships must contain one entry per feature.")
 
+        # Memberships the caller supplied, a t-norm other than np.prod and modifiers keep the loop below.
+        if own_memberships and self._multiplies_plainly(conditions):
+            return self._gathered_firing(X.shape[0], conditions, cached)
         firing = np.zeros((X.shape[0], len(self.rules)), dtype=float)
         for rule_ix, (rule, (active, terms)) in enumerate(zip(self.rules, conditions)):
             if len(active) == 0:
@@ -310,6 +319,59 @@ class _RegressionRuleBase:
                     values = values ** modifiers[feature]
                 membership[:, column] = values
             firing[:, rule_ix] = self.tnorm(membership, axis=1)
+        return firing
+
+    def _multiplies_plainly(self, conditions: list) -> bool:
+        """Whether every rule's firing is the plain product (``np.prod``) of the memberships of its conditions."""
+        if self.tnorm is not np.prod:
+            return False
+        for rule, (features, _) in zip(self.rules, conditions):
+            modifiers = getattr(rule, "modifiers", None)
+            # The loop raises a membership to a modifier unless it is -1 or 1.
+            if modifiers is not None and any(modifiers[feature] not in (-1, 1) for feature in features):
+                return False
+        return True
+
+    def _gathered_firing(self, n_samples: int, conditions: list, cached: list) -> np.ndarray:
+        """
+        The firing of :meth:`_rule_firing`'s loop for plainly multiplied rules, gathered from a table.
+
+        The memberships the conditions read go into a ``(conditions, samples)`` table once; the ``slot``-th
+        condition of every rule that has one is then one row copy per rule.  A rule's slots are multiplied in the
+        order of its conditions, left to right, which is the order ``np.prod`` multiplies the columns of the loop's
+        row (the product has no pairwise form), so each firing is the same float.  The rules are taken by
+        decreasing number of conditions so that every slot multiplies a prefix of them, and a rule without
+        conditions keeps the zero of the loop.  The result is the loop's C-ordered ``(samples, rules)`` array.
+        """
+        counts = np.fromiter((len(features) for features, _ in conditions), dtype=np.intp, count=len(conditions))
+        firing = np.zeros((n_samples, len(conditions)), dtype=float)
+        n_with_conditions = np.count_nonzero(counts)
+        if n_with_conditions == 0:
+            return firing
+        total = int(counts.sum())
+        flat_features = np.fromiter(
+            chain.from_iterable(features for features, _ in conditions), dtype=np.intp, count=total
+        )
+        flat_terms = np.fromiter(chain.from_iterable(terms for _, terms in conditions), dtype=np.intp, count=total)
+        stride = int(flat_terms.max()) + 1
+        distinct, row_of = np.unique(flat_features * stride + flat_terms, return_inverse=True)
+        table = np.empty((len(distinct), n_samples), dtype=float)
+        for row, key in enumerate(distinct.tolist()):
+            feature, term = divmod(key, stride)
+            table[row] = cached[feature][term]
+
+        order = np.argsort(-counts, kind="stable")[:n_with_conditions]
+        sorted_counts = counts[order]
+        starts = (np.cumsum(counts) - counts)[order]
+        product = None
+        for slot in range(int(sorted_counts[0])):
+            reached = np.count_nonzero(sorted_counts > slot)
+            rows = np.take(table, row_of[starts[:reached] + slot], axis=0)
+            if product is None:
+                product = rows
+            else:
+                product[:reached] *= rows
+        firing[:, order] = product.T
         return firing
 
     def _antecedent_string(self, rule: rules.RuleSimple) -> str:
@@ -372,13 +434,15 @@ class RuleBaseT1Regression(_RegressionRuleBase):
     def inference(self, X, cached: Optional[list[np.ndarray]] = None) -> np.ndarray:
         """Predict continuous outputs with weighted-average inference."""
         X = _as_2d_float_array(X, expected_features=len(self.antecedents))
+        return self._infer(X, cached)
+
+    def _infer(self, X: np.ndarray, cached: Optional[list[np.ndarray]] = None) -> np.ndarray:
+        """:meth:`inference` for an ``X`` that :func:`_as_2d_float_array` accepted."""
         fallback = 0.0 if self.y_mean is None else float(self.y_mean)
         if len(self.rules) == 0:
             return np.full(X.shape[0], fallback, dtype=float)
 
-        firing = _apply_rule_mode(
-            self.compute_rule_antecedent_memberships(X, cached), self.rule_mode, self.tolerance
-        )
+        firing = _apply_rule_mode(self._rule_firing(X, cached), self.rule_mode, self.tolerance)
         denominator = np.sum(firing, axis=1)
         prediction = np.full(X.shape[0], fallback, dtype=float)
         covered = denominator > 1e-10
@@ -465,13 +529,15 @@ class RuleBaseT1MamdaniRegression(_RegressionRuleBase):
     def inference(self, X, cached: Optional[list[np.ndarray]] = None) -> np.ndarray:
         """Predict continuous outputs with max-min Mamdani inference."""
         X = _as_2d_float_array(X, expected_features=len(self.antecedents))
+        return self._infer(X, cached)
+
+    def _infer(self, X: np.ndarray, cached: Optional[list[np.ndarray]] = None) -> np.ndarray:
+        """:meth:`inference` for an ``X`` that :func:`_as_2d_float_array` accepted."""
         fallback = 0.0 if self.y_mean is None else float(self.y_mean)
         if len(self.rules) == 0:
             return np.full(X.shape[0], fallback, dtype=float)
 
-        firing = _apply_rule_mode(
-            self.compute_rule_antecedent_memberships(X, cached), self.rule_mode, self.tolerance
-        )
+        firing = _apply_rule_mode(self._rule_firing(X, cached), self.rule_mode, self.tolerance)
         consequent_ix = np.array([int(rule.consequent) for rule in self.rules], dtype=int)
         return _mamdani_defuzzify(
             firing, consequent_ix, self._output_curves, self.universe, fallback
@@ -1652,7 +1718,7 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
             if not np.array_equal(supplied_names, self.feature_names_in_):
                 raise ValueError("DataFrame columns must match those seen during fit, in the same order.")
         X_values = _as_2d_float_array(X, expected_features=self.n_features_in_)
-        return self.rule_base.predict(X_values)
+        return self.rule_base._infer(X_values)
 
     def score(self, X, y) -> float:
         """Return the coefficient of determination of the predictions."""
