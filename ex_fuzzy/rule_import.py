@@ -32,6 +32,7 @@ of those tests (:class:`ex_fuzzy.fuzzy_sets.productFS`).
 from __future__ import annotations
 
 import json
+import math
 import warnings
 
 import numpy as np
@@ -53,16 +54,22 @@ from . import rules as rl
 LINKS = ('softmax', 'identity', 'normalize')
 
 
+def _is_inf(value) -> bool:
+    """``np.isinf(value)``; on a Python float, which is what every bound of an import is, ``math.isinf`` is the same
+test without the cost of a NumPy ufunc call."""
+    return math.isinf(value) if type(value) is float else np.isinf(value)
+
+
 def _bound_text(value: float, precise: bool) -> str:
     return repr(float(value)) if precise else f'{value:.6g}'
 
 
 def _interval_name(low: float, high: float, precise: bool = False) -> str:
-    if np.isinf(low) and np.isinf(high):
+    if _is_inf(low) and _is_inf(high):
         return 'any'
-    if np.isinf(low):
+    if _is_inf(low):
         return '<= ' + _bound_text(high, precise)
-    if np.isinf(high):
+    if _is_inf(high):
         return '> ' + _bound_text(low, precise)
     return f'{_bound_text(low, precise)} to {_bound_text(high, precise)}'
 
@@ -143,7 +150,7 @@ def _normalise_rules(interval_rules: list, n_features: int, n_classes: int) -> l
                 raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
             if not low < high:
                 raise ValueError(f'Feature {feature}: an interval needs low < high, got ({low}, {high}].')
-            if not (np.isinf(low) and np.isinf(high)):
+            if not (_is_inf(low) and _is_inf(high)):
                 cleaned[int(feature)] = (float(low), float(high))
         out.append((cleaned, int(consequent), weight))
     return out
@@ -875,20 +882,40 @@ def _tree_leaves(tree_) -> tuple:
     values = np.asarray(tree_.value, dtype=float)
     # A classifier holds (nodes, 1, classes); a multi-output regressor (nodes, outputs, 1).
     values = values[:, 0, :] if values.shape[1] == 1 else values[:, :, 0]
+    left_of, right_of = tree_.children_left.tolist(), tree_.children_right.tolist()
+    features, thresholds = tree_.feature.tolist(), tree_.threshold.tolist()
     conditions, leaf_values = [], []
-    stack = [(0, {})]
+    # One dict of bounds for the whole walk, edited on the way down and restored on the way up (a leaf keeps a copy).
+    # An entry is ``(node, feature, interval)``: reaching a node sets ``feature``'s interval first (a node of -1 is the
+    # restore of ``feature`` to ``interval``, None where it was not bounded), so keys keep the order of the path.
+    bounds = {}
+    stack = [(0, None, None)]
     while stack:
-        node, bounds = stack.pop()
-        left, right = tree_.children_left[node], tree_.children_right[node]
-        if left == right:  # a leaf
-            conditions.append(bounds)
-            leaf_values.append(values[node])
+        node, feature, interval = stack.pop()
+        if node < 0:
+            if interval is None:
+                del bounds[feature]
+            else:
+                bounds[feature] = interval
             continue
-        feature, threshold = int(tree_.feature[node]), float(tree_.threshold[node])
-        low, high = bounds.get(feature, (-np.inf, np.inf))
+        previous = None
+        if feature is not None:
+            previous = bounds.get(feature)
+            bounds[feature] = interval
+        left, right = left_of[node], right_of[node]
+        if left == right:  # a leaf
+            conditions.append(dict(bounds))
+            leaf_values.append(values[node])
+            if feature is not None:
+                stack.append((-1, feature, previous))
+            continue
+        split, threshold = features[node], thresholds[node]
+        low, high = bounds.get(split, (-np.inf, np.inf))
+        if feature is not None:
+            stack.append((-1, feature, previous))
         # The right child goes first on the stack so that leaves come out left to right.
-        stack.append((right, {**bounds, feature: (max(low, threshold), high)}))
-        stack.append((left, {**bounds, feature: (low, min(high, threshold))}))
+        stack.append((right, split, (max(low, threshold), high)))
+        stack.append((left, split, (low, min(high, threshold))))
     return conditions, np.array(leaf_values), values[0]
 
 
@@ -1087,7 +1114,7 @@ def _additive_with_origin(weighted_rules: list, intercept, n_features: int, clas
         if weights.shape != (n_classes,):
             raise ValueError(f'A rule has weights of shape {weights.shape}; expected {(n_classes,)}.')
         conditions = {int(feature): (float(low), float(high)) for feature, (low, high) in dict(conditions).items()
-                      if not (np.isinf(low) and np.isinf(high))}
+                      if not (_is_inf(low) and _is_inf(high))}
         if not conditions:
             intercept = intercept + weights
             positions.append(-1)
@@ -1499,6 +1526,7 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
         if len(columns) != trees.shape[1]:
             raise TypeError('Unsupported gradient boosting layout.')
         staged = np.zeros((2, n_classes))
+        probe = _probe_inputs(n_features).astype(np.float32)  # what a tree's predict hands its tree_
         for stage in trees:
             for column, tree in zip(columns, stage):
                 conditions, leaf_values, _ = _tree_leaves_raw(tree.tree_)
@@ -1507,7 +1535,7 @@ def import_ensemble(model, feature_names: list = None, X=None, partitions: list 
                     weights = np.zeros(n_classes)
                     weights[column] = model.learning_rate * value
                     weighted.append((rule_conditions, weights))
-                staged[:, column] += model.learning_rate * tree.predict(_probe_inputs(n_features))
+                staged[:, column] += model.learning_rate * _regressor_values(tree.tree_, probe)
         raw = np.asarray(model.decision_function(_probe_inputs(n_features)), dtype=float)
         full = np.zeros((2, n_classes))
         full[:, columns] = raw.reshape(2, len(columns))
@@ -1545,6 +1573,13 @@ def _ensemble_router_parts(grown: list, rule_of_given: np.ndarray):
         parts.append((tree_, columns, rule_of_given[start:start + tree_.n_leaves]))
         start += tree_.n_leaves
     return parts
+
+
+def _regressor_values(tree_, probe: np.ndarray) -> np.ndarray:
+    """``DecisionTreeRegressor.predict`` on float32 ``probe`` from the fitted tree itself, without the per-call input
+validation of scikit-learn (the probe is finite, float32 and has the model's number of features)."""
+    values = tree_.predict(probe)
+    return values[:, 0] if values.ndim == 2 else values[:, :, 0]
 
 
 def _probe_inputs(n_features: int) -> np.ndarray:
