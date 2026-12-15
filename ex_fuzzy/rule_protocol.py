@@ -467,16 +467,18 @@ def _firing_blocks(model: rule_import.RuleBasedClassifier, X, firing=None):
         yield start, stop, block
 
 
-def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray,
-                     keep_fired: bool = False, firing=None) -> dict:
+def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndarray, keep: np.ndarray = None,
+                     keep_fuzzy: bool = False, keep_fired: bool = False, firing=None) -> dict:
     """The sums the enrichment statistics need, accumulated over blocks of samples.
 
-    ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test); with ``keep_fired``
+    ``keep`` marks the rules whose firing columns are kept whole (for the Monte Carlo test); ``keep_fuzzy`` keeps the
+    whole firing matrix, but only if some rule is not crisp (and then ``keep_fired`` is implied). With ``keep_fired``
     the samples x rules matrix of ``firing > 0`` is kept too (one byte per entry)."""
     n_rules = len(model.rule_base.get_rules())
     n_classes = int(model.nclasses_)
     class_indexes = _rule_class_indexes(model)
     for_class = _rule_for_class(model)
+    keep_fired = keep_fired or keep_fuzzy
     by_class = np.zeros((n_rules, n_classes))
     total, squares = np.zeros(n_rules), np.zeros(n_rules)
     covered = np.zeros(n_rules, dtype=np.int64)
@@ -488,21 +490,40 @@ def _enrichment_sums(model: rule_import.RuleBasedClassifier, X, y_index: np.ndar
         known = labels >= 0
         onehot[np.flatnonzero(known), labels[known]] = 1.0
         by_class += block.T @ onehot
-        total += block.sum(axis=0)
-        squares += np.square(block).sum(axis=0)
         positive = block > 0
-        covered += positive.sum(axis=0)
-        crisp &= np.all((block == 0) | (block == 1), axis=0)
-        if keep.any():
+        crisp_block = np.all((block == 0) | (block == 1), axis=0)
+        if crisp_block.all():
+            # 0/1 values: the three sums are one count, an integer that is exact whatever the order of the additions
+            count = positive.sum(axis=0)
+            total += count
+            squares += count
+            covered += count
+        else:
+            total += block.sum(axis=0)
+            squares += np.square(block).sum(axis=0)
+            covered += positive.sum(axis=0)
+        crisp &= crisp_block
+        if keep_fuzzy and not crisp.all():
+            if not kept:
+                # The blocks before this one were crisp in every column: they hold 0 and 1, which is what ``fired`` holds.
+                kept.extend(earlier.astype(float) for earlier in fired)
+            kept.append(block)
+        elif keep is not None and keep.any():
             kept.append(block[:, keep])
         if keep_fired:
             fired.append(positive)
     of_class = by_class[np.arange(n_rules), class_indexes] if n_rules else np.zeros(0)
     # A rule against its class speaks for every other label (unknown labels included).
     observed = np.where(for_class, of_class, total - of_class)
+    # The columns of chosen rules are concatenated as before (that array's memory layout is what the Monte Carlo test's
+    # products have always received); the whole matrix of a single block is not copied.
+    if keep_fuzzy:
+        kept_matrix = kept[0] if len(kept) == 1 else np.concatenate(kept) if kept else None
+    else:
+        kept_matrix = np.concatenate(kept) if kept else None
     return dict(class_indexes=class_indexes, for_class=for_class, observed=observed, total=total, squares=squares,
-                covered=covered, crisp=crisp, kept=np.concatenate(kept) if kept else None,
-                fired=np.concatenate(fired) if fired else None)
+                covered=covered, crisp=crisp, kept=kept_matrix,
+                fired=fired[0] if len(fired) == 1 else np.concatenate(fired) if fired else None)
 
 
 def _enrichment_z(observed: np.ndarray, total: np.ndarray, squares: np.ndarray, n_class: np.ndarray,
@@ -648,7 +669,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
     # The samples covered by a significant rule are read off the first pass's ``firing > 0``, a byte per entry, which
     # is kept when it takes no more bytes than ``max_kept_entries`` floats; above that a last pass fires the model again.
     keep_fired = n_samples * n_rules <= 8 * max_kept_entries
-    sums = _enrichment_sums(model, X, y_index, keep=np.full(n_rules, keep_all), keep_fired=keep_fired, firing=firing)
+    sums = _enrichment_sums(model, X, y_index, keep_fuzzy=keep_all, keep_fired=keep_fired, firing=firing)
     fired_matrix = sums['fired']
     fuzzy = ~sums['crisp'] & (sums['covered'] > 0)
     skipped = None
