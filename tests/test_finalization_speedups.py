@@ -1,0 +1,134 @@
+"""Finalisation of the genetic classifier (what an incumbent or a Pareto-front member goes through after the search
+picks it) does less work and gives the same model.
+
+Each test compares with a reference written here from the public pieces: the sequence finalisation used to follow
+(the evaluator on a private copy of the data, memberships of every feature, a firing per request), not with the
+code under test.
+"""
+import numpy as np
+import pytest
+
+from ex_fuzzy import eval_rules
+from ex_fuzzy import evolutionary_fit as evf
+from ex_fuzzy import fuzzy_sets as fs
+from ex_fuzzy import rules
+
+
+def _data(n=160, d=6, classes=3, seed=0):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d))
+    y = np.argmax(X[:, :classes] + 0.5 * rng.normal(size=(n, classes)), axis=1)
+    return X, y
+
+
+def _fit(kind=fs.FUZZY_SETS.t1, X=None, y=None, n_gen=6, **options):
+    X, y = _data() if X is None else (X, y)
+    options.setdefault('nRules', 10)
+    options.setdefault('nAnts', 3)
+    options.setdefault('n_linguistic_variables', 3)
+    model = evf.BaseFuzzyRulesClassifier(fuzzy_type=kind, **options)
+    calls = []
+    original = evf.BaseFuzzyRulesClassifier._finalized_rule_base
+
+    def recording(self, problem, gene, X_, y_):
+        calls.append((problem, np.array(gene), X_, y_))
+        return original(self, problem, gene, X_, y_)
+
+    evf.BaseFuzzyRulesClassifier._finalized_rule_base = recording
+    try:
+        model.fit(X, y, n_gen=n_gen, patience=None, random_state=3, record_incumbents=True, pop_size=20)
+    finally:
+        evf.BaseFuzzyRulesClassifier._finalized_rule_base = original
+    return model, calls, X, y
+
+
+def _reference(model, problem, gene, X, y):
+    """The finalisation sequence before this wave: private copy of X, memberships of every feature, every request
+    for the firing answered by the scope only when it names the same array."""
+    rule_base = problem._construct_ruleBase(gene, model.fuzzy_type)
+    truth = getattr(problem, '_precomputed_truth', None)
+    if truth is None and rule_base.get_rules():
+        truth = rules.compute_antecedents_memberships(rule_base.antecedents, np.asarray(X))
+    evaluation = eval_rules.evalRuleBase(rule_base, np.array(X), y, precomputed_truth=truth)
+    with rule_base._firing_cache_scope():
+        evaluation.add_rule_weights()
+        evaluation.add_classification_metrics()
+        rule_base.purge_rules(model.tolerance)
+        evaluation.add_full_evaluation()
+        rule_base.proba_weights = evf._proba.fit_belief_weights(
+            evf._class_beliefs(rule_base.compute_association_degrees(np.asarray(X), truth),
+                               rule_base.get_consequents(), model.nclasses_), y)
+    return rule_base, evaluation
+
+
+def _same_float(a, b):
+    return type(a) is type(b) and np.float64(a).tobytes() == np.float64(b).tobytes()
+
+
+def _assert_same_finalization(left_base, left_eval, right_base, right_eval):
+    assert left_base.get_consequents() == right_base.get_consequents()
+    left_rules, right_rules = left_base.get_rules(), right_base.get_rules()
+    assert len(left_rules) == len(right_rules)
+    for left, right in zip(left_rules, right_rules):
+        np.testing.assert_array_equal(left.antecedents, right.antecedents)
+        for name in ('score', 'support', 'confidence', 'accuracy'):
+            assert _same_float(getattr(left, name), getattr(right, name)), name
+    assert _same_float(left_eval.mcc, right_eval.mcc)
+    assert _same_float(left_eval.acc, right_eval.acc)
+    np.testing.assert_array_equal(left_base.proba_weights, right_base.proba_weights)
+
+
+KINDS = [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2]
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('fixed', [False, True])
+def test_every_incumbent_finalizes_to_the_reference(kind, fixed):
+    X, y = _data()
+    options = {}
+    if fixed:
+        from ex_fuzzy import utils
+        options['linguistic_variables'] = utils.construct_partitions(X, kind, n_partitions=3)
+    model, calls, X, y = _fit(kind, X, y, **options)
+    assert len(calls) >= 1
+    for problem, gene, X_, y_ in calls:
+        rule_base, evaluation = model._finalized_rule_base(problem, gene, X_, y_)
+        reference_base, reference_eval = _reference(model, problem, gene, X_, y_)
+        _assert_same_finalization(rule_base, evaluation, reference_base, reference_eval)
+
+
+def test_incumbents_share_the_training_data():
+    model, _, X, y = _fit()
+    assert len(model.incumbents_) >= 2
+    assert np.shares_memory(model.eval_performance.X, model.X)
+    for entry in model.incumbents_:
+        if entry['model'] is not None:
+            assert np.shares_memory(entry['model'].eval_performance.X, model.X)
+
+
+def test_pareto_front_members_share_the_training_data():
+    model, _, X, y = _fit(algorithm='nsga2')
+    assert len(model.pareto_front_) >= 2
+    for entry in model.pareto_front_:
+        assert np.shares_memory(entry['evaluation'].X, model.X)
+
+
+def _count_firings(monkeypatch, kind=fs.FUZZY_SETS.t1, **options):
+    model, calls, X, y = _fit(kind, **options)
+    problem, gene, X_, y_ = calls[0]
+    counted = []
+    original = rules.MasterRuleBase._firing_from_truth
+
+    def counting(self, *args, **kwargs):
+        counted.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(rules.MasterRuleBase, '_firing_from_truth', counting)
+    model._finalized_rule_base(problem, gene, X_, y_)
+    return len(counted)
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_finalization_fires_the_pruned_rule_base_once_not_twice(monkeypatch, kind):
+    # Before pruning, and once for the survivors (the probability weights read the same firing).
+    assert _count_firings(monkeypatch, kind) == 2
