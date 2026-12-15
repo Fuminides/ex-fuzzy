@@ -394,3 +394,164 @@ def test_null_calibration_rejects_what_the_evidence_rejects_before_it_fires_a_re
         rp.null_calibration(model, X, y, null_models, [null_labels[0], null_labels[1][:-1]])
     with pytest.raises(ValueError, match='alpha'):
         rp.null_calibration(model, X, y, null_models, null_labels, alpha=2.0)
+
+
+# ------------------------------------------------------------------------------------------------------------
+# PROT-11: the stability comparison
+# ------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope='module')
+def task():
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(300, 6))
+    score = X[:, 0] + 0.7 * X[:, 1] * X[:, 2] + 0.5 * rng.normal(size=300)
+    return X, np.digitize(score, [-0.4, 0.5])
+
+def _stability_models(kind, X, y, count=3):
+    from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+    models = []
+    for b in range(count):
+        rows = np.sort(np.random.default_rng(b).choice(len(X), len(X)))
+        if kind == 'tree':
+            fitted = DecisionTreeClassifier(max_leaf_nodes=12, random_state=b).fit(X[rows], y[rows])
+        elif kind == 'forest':
+            fitted = RandomForestClassifier(n_estimators=5, max_leaf_nodes=6, random_state=b).fit(X[rows], y[rows])
+        elif kind == 'stumps':  # trees with the same single test: their rules are shared between trees
+            fitted = RandomForestClassifier(n_estimators=6, max_depth=1, max_features=1, random_state=b).fit(
+                X[rows][:, :2], y[rows])
+        else:
+            fitted = GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=b).fit(X[rows], y[rows])
+        models.append(ri.as_rule_classifier(fitted))
+    return models
+
+
+def _shared_by_definition(model_a, model_b, X):
+    firing_a, firing_b = model_a.firing(X), model_b.firing(X)
+    return np.array([[float(np.sum((firing_a[:, i] > 0) & (firing_b[:, j] > 0))) for j in range(firing_b.shape[1])]
+                     for i in range(firing_a.shape[1])])
+
+
+@pytest.mark.parametrize('kind', ['tree', 'forest'])
+def test_samples_shared_by_two_fits_are_counted_by_pairs_of_trees(task, kind):
+    X, y = task
+    first, second, _ = _stability_models(kind, X, y)
+    regions_a, regions_b = rp._regions(first, X), rp._regions(second, X)
+    assert regions_a.trees is not None and regions_b.trees is not None
+    assert len(regions_a.trees) == len(first._leaf_router.parts)
+    shared = regions_a.shared_with(regions_b)
+    assert np.array_equal(shared, _shared_by_definition(first, second, X))
+    assert np.array_equal(regions_a.totals, first.firing(X).sum(axis=0))
+    assert np.array_equal(regions_a.firing, first.firing(X).astype(np.float32))  # the matrix, if one is asked for
+
+
+def test_rules_that_two_trees_share_are_not_counted_by_pairs_of_trees(wine):
+    X, y = wine
+    first, second, _ = _stability_models('stumps', X, y)
+    shared_rules = np.concatenate([np.unique(rules[rules >= 0]) for _, _, rules in first._leaf_router.parts])
+    assert len(np.unique(shared_rules)) < len(shared_rules)  # the setup: rules that belong to two trees
+    assert rp._regions(first, X[:, :2]).trees is None
+    assert np.array_equal(rp._regions(first, X[:, :2]).firing, first.firing(X[:, :2]).astype(np.float32))
+
+
+@pytest.mark.parametrize('kind', ['tree', 'forest', 'stumps', 'boosting'])
+def test_stability_is_the_same_by_pairs_of_trees_by_matrix_products_and_with_the_rules_evaluated(
+        wine, task, monkeypatch, kind):
+    X, y = wine if kind == 'stumps' else task
+    if kind == 'stumps':
+        X = X[:, :2]
+    models = _stability_models(kind, X, y)
+    reports = {}
+    for route, cost in (('counted', 0), ('product', 10 ** 9)):
+        monkeypatch.setattr(rp, '_TREE_PAIR_COST', cost)
+        monkeypatch.setattr(rp, '_TREE_PAIR_FIXED', 0)
+        reports[route] = rp.model_set_stability(models, X)
+    for model in models:
+        monkeypatch.setattr(model, '_leaf_router', None)  # rules evaluated as rules
+    reports['evaluated'] = rp.model_set_stability(models, X)
+    assert reports['counted'] == reports['product'] == reports['evaluated']
+    assert reports['counted']['spatial']['mean'] < 1  # the fits differ
+    # The predictions are the models' own.
+    expected = [float(np.mean(models[i].predict(X) == models[j].predict(X))) for i, j in reports['counted']['pairs']]
+    assert reports['counted']['prediction']['pairs'] == expected
+
+
+def test_the_pairs_of_trees_are_counted_where_that_is_cheaper_and_only_for_imports_of_trees(task, monkeypatch):
+    X, y = task
+    first, second, third = _stability_models('tree', X, y)
+    counted = []
+    original = rp._Regions.shared_with
+    monkeypatch.setattr(rp._Regions, 'shared_with', lambda self, other: counted.append(1) or original(self, other))
+    monkeypatch.setattr(rp, '_TREE_PAIR_COST', 0)
+    monkeypatch.setattr(rp, '_TREE_PAIR_FIXED', 0)
+    rp.model_set_stability([first, second, third], X)
+    assert len(counted) == 3  # three pairs of fits
+    del counted[:]
+    monkeypatch.setattr(rp, '_TREE_PAIR_COST', 10 ** 9)
+    rp.model_set_stability([first, second, third], X)
+    assert not counted
+    monkeypatch.setattr(rp, '_TREE_PAIR_COST', 0)
+    monkeypatch.setattr(rp, '_TREE_PAIR_FIXED', 0)
+    fuzzy = ri.as_rule_classifier(DecisionTreeClassifier(max_depth=2, random_state=0).fit(X, y))
+    monkeypatch.setattr(fuzzy, '_leaf_router', None)
+    rp.model_set_stability([first, fuzzy], X)
+    assert not counted  # a model whose rules are evaluated has no trees to count by
+
+
+def test_each_fit_fires_once_and_slices_the_columns_of_a_class_once(wine, monkeypatch):
+    X, y = wine
+    models = _stability_models('boosting', X, y, count=4)
+    for model in models:
+        monkeypatch.setattr(model, '_leaf_router', None)  # rules evaluated as rules
+    calls = []
+    original = rl.MasterRuleBase.compute_firing_strengths
+    monkeypatch.setattr(rl.MasterRuleBase, 'compute_firing_strengths',
+                        lambda self, *a, **k: calls.append(1) or original(self, *a, **k))
+    regions = [rp._fit_regions(model, X, True)[0] for model in models]
+    assert len(calls) == len(models)  # the predictions and the regions of a fit share its firing
+    for i in range(4):
+        for j in range(i + 1, 4):
+            rp._match(regions[i], regions[j])
+    for region in regions:
+        for label in set(region.labels):
+            assert region.columns(label)[0] is region.columns(label)[0]
+        assert len(region._columns) <= len(set(region.labels))
+
+
+def _match_as_it_was_written(firing_a, labels_a, firing_b, labels_b):
+    """The similarity of every pair of rules of one class, forming its columns per pair as the comparison did."""
+    out = {}
+    for label in set(labels_a) & set(labels_b):
+        of_a = np.flatnonzero([other == label for other in labels_a])
+        of_b = np.flatnonzero([other == label for other in labels_b])
+        A, B = firing_a[:, of_a], firing_b[:, of_b]
+        totals_a, totals_b = A.sum(axis=0, dtype=float), B.sum(axis=0, dtype=float)
+        intersection = np.empty((len(of_a), len(of_b)))
+        for i in range(len(of_a)):
+            for j in range(len(of_b)):
+                intersection[i, j] = np.minimum(A[:, i], B[:, j]).sum()
+        union = totals_a[:, None] + totals_b[None, :] - intersection
+        out[label] = np.clip(np.divide(intersection, union, out=np.ones_like(intersection), where=union > 0), 0, 1)
+    return out
+
+
+def test_the_fuzzy_similarity_of_the_columns_of_a_class_is_that_of_their_definition(wine, monkeypatch):
+    # Fuzzy columns are summed pairwise or in sequence by the layout they are copied in: the comparison keeps the copy it
+    # always made (one fancy-indexed copy of the class's columns), so the similarities are those of each pair.
+    from ex_fuzzy import fuzzy_sets as fs, utils
+    X, y = wine
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    models = [ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=s).fit(X[s::2], y[s::2]), X=X, y=y,
+                             partitions=partitions) for s in (0, 1)]
+    regions = [rp._regions(model, X) for model in models]
+    assert regions[0].firing.dtype == np.float64
+    similarity = {}
+    original = rp._jaccard
+    monkeypatch.setattr(rp, '_jaccard', lambda i, ta, tb: similarity.setdefault(len(similarity), original(i, ta, tb)))
+    rp._match(*regions)
+    want = _match_as_it_was_written(regions[0].firing, regions[0].labels, regions[1].firing, regions[1].labels)
+    assert len(similarity) == len(want)
+    for got in similarity.values():
+        assert any(got.shape == value.shape and np.allclose(got, value, rtol=0, atol=1e-12) for value in want.values())
+    monkeypatch.setattr(rp, '_CHUNK_ELEMENTS', 1)
+    assert rp._match(*[rp._regions(model, X) for model in models]) == rp._match(*regions)
