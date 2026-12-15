@@ -805,6 +805,10 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
     def _finalized_rule_base(self, problem, gene: np.ndarray, X: np.ndarray, y: np.ndarray) -> tuple:
         """Decode ``gene``, then prune and evaluate its rule base as a fitted model."""
         rule_base = problem._construct_ruleBase(gene, self.fuzzy_type)
+        # One array object for the evaluator, the pruning and the probability weights: the firing scope compares
+        # the data by identity, so a copy (as ``np.array`` makes) is never served from it, and each finalized model
+        # would keep a private copy of the training data.
+        X = np.asarray(X)
         # Finalization requests the same firing strengths repeatedly while it
         # computes rule weights, pruning accuracy, and the public metrics. Reuse
         # fixed-partition memberships from the problem; for the one selected
@@ -813,9 +817,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         finalization_truth = getattr(problem, '_precomputed_truth', None)
         if (finalization_truth is None and type(problem) is FitRuleBase
                 and rule_base.get_rules()):
-            finalization_truth = rules.compute_antecedents_memberships(
-                rule_base.antecedents, np.asarray(X))
-        evaluation = evr.evalRuleBase(rule_base, np.array(X), y, precomputed_truth=finalization_truth)
+            finalization_truth = rules.compute_antecedents_memberships(rule_base.antecedents, X)
+        evaluation = evr.evalRuleBase(rule_base, X, y, precomputed_truth=finalization_truth)
         try:
             with rule_base._firing_cache_scope():
                 # Pruning needs per-rule dominance scores and winning-rule
@@ -826,14 +829,14 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 if self.mixture_search and self.mixture_pruning == 'mixture':
                     # The pruning the search scored each candidate with; fit refits the survivors' weights.
                     rule_mixture.prune_by_mixture(
-                        rule_base, np.asarray(X), y, len(rule_base.get_rulebases()), self.mixture_C,
+                        rule_base, X, y, len(rule_base.get_rulebases()), self.mixture_C,
                         self.mixture_non_negative, self.mixture_prune_threshold, finalization_truth)
                 else:
                     rule_base.purge_rules(self.tolerance)
                 evaluation.add_full_evaluation()
                 # The weights of predict_proba, on the beliefs of the final rules (see ``_proba``).
                 rule_base.proba_weights = _proba.fit_belief_weights(
-                    _class_beliefs(rule_base.compute_association_degrees(np.asarray(X), finalization_truth),
+                    _class_beliefs(rule_base.compute_association_degrees(X, finalization_truth),
                                    rule_base.get_consequents(), self.nclasses_), y)
         finally:
             evaluation.precomputed_truth = None
