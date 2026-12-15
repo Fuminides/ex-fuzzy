@@ -400,3 +400,44 @@ def test_a_finalization_finds_the_winners_twice_and_asks_scikit_learn_for_one_ac
     monkeypatch.setattr(eval_rules, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
     model._finalized_rule_base(problem, gene, X_, y_)
     assert len(winners) == 2 and len(accuracy) == 1
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_a_full_evaluation_scores_the_classes_its_winning_rules_predict(kind):
+    # The global metrics take the winners found for the per-rule accuracies: they must score the winners' classes,
+    # as scikit-learn scores the predictions of the rule base, and not the winners' rule positions.
+    from sklearn.metrics import accuracy_score, matthews_corrcoef
+    checked = 0
+    for seed in range(10):
+        rule_base, X, y, truth = _random_rule_base(kind, 40 + seed)
+        if len(rule_base.get_rules()) < 2:
+            continue
+        evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+        evaluation.add_full_evaluation()
+        predicted = rule_base.winning_rule_predict(X, precomputed_truth=truth)
+        assert _same_float(evaluation.mcc, matthews_corrcoef(y, predicted))
+        assert _same_float(evaluation.acc, accuracy_score(y, predicted))
+        checked += 1
+    assert checked > 5
+
+
+def test_a_type_1_rule_left_alone_keeps_its_weights_above_numpys_buffer():
+    # Among other rules a rule's firing column is a strided view; alone it is contiguous. Its support, confidence and
+    # score must not depend on that, also for more samples than NumPy's 8,192-element buffer (a Type-2 (n, 2) view
+    # does depend on it, which is why Type-2 survivors are weighted again).
+    compared = 0
+    for seed in range(6):
+        rule_base, X, y, truth = _random_rule_base(fs.FUZZY_SETS.t1, 70 + seed, n=8193 + 2 * seed, d=5)
+        if len(rule_base.get_rules()) < 2:
+            continue
+        evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+        evaluation.add_rule_weights()
+        kept = rule_base.get_rules()[len(rule_base.get_rules()) // 2]
+        before = [np.float64(getattr(kept, name)).tobytes() for name in ('score', 'support', 'confidence')]
+        for base in rule_base.rule_bases:
+            base.remove_rules([index for index, rule in enumerate(base.rules) if rule is not kept])
+        assert len(rule_base.get_rules()) == 1 and rule_base.get_rules()[0] is kept
+        evaluation.add_rule_weights()
+        assert [np.float64(getattr(kept, name)).tobytes() for name in ('score', 'support', 'confidence')] == before
+        compared += 1
+    assert compared >= 3
