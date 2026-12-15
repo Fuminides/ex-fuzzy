@@ -8,6 +8,7 @@ import copy
 import numpy as np
 import pytest
 
+from ex_fuzzy import _evidence
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import rule_mining as rm
 from ex_fuzzy import rules as rl
@@ -239,3 +240,216 @@ def test_pruned_search_keeps_the_candidates_of_the_exhaustive_search():
     exhaustive = association.mine_candidates(memberships, y_index, 2, prune=False, **kwargs)
     assert pruned['features'] == exhaustive['features'] and pruned['terms'] == exhaustive['terms']
     assert np.array_equal(pruned['firing'], exhaustive['firing'])
+
+
+# ------------------------------------------------------------------- MINE-12, MINE-13, MINE-14
+# The evidence combination as it was written before its tree structure came from dictionaries and its products
+# from blocks: the node names scanned pairwise, one (samples, nodes, classes) array for every rule.
+def _reference_combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classes: int,
+                     rule: str = "dempster", firing: np.ndarray = None,
+                     incremental_reliability: np.ndarray = None, support: np.ndarray = None,
+                     beta: float = 10.0):
+    _evidence.check_rule(rule)
+    N, K = M.shape
+    C = n_classes
+    if K == 0:                                                 # no rules -> total ignorance
+        return np.full((N, C), 1.0 / C), np.zeros((N, C)), np.ones((N, C)), np.ones(N), None
+
+    firing = M if firing is None else firing
+    one_minus = 1.0 - M                                        # (N, K)
+    term = M[:, :, None] * cons[None, :, :] + one_minus[:, :, None]  # (N, K, C)
+    diagnostics = None
+
+    def _cautious_mass(cols):
+        """Cautious-combined (m_c, m_theta) over a subset of node columns."""
+        w_nc = one_minus[:, cols, None] / np.clip(term[:, cols, :], 1e-12, None)
+        w_c = np.clip(w_nc.min(axis=1), 1e-12, 1.0)            # (N, C)
+        inv = 1.0 / w_c
+        S = (1.0 - C) + inv.sum(axis=1)                        # (N,), >= 1
+        return (inv - 1.0) / S[:, None], 1.0 / S
+
+    if rule in ("incremental", "incremental_local"):
+        # Incremental (residual) evidence: along each root->leaf chain keep the
+        # root's full belief and replace every descendant by its residual over the
+        # immediate parent, so shared ancestor evidence is counted once while the
+        # refinement's independent increment is preserved. A child that contradicts
+        # its parent on some class keeps its own full mass instead, so the rule
+        # interpolates between specificity and Dempster. 'incremental_local'
+        # discounts a residual node by its conditional firing mu_k / mu_parent so
+        # the parent's firing is not re-counted in the increment.
+        local = rule == "incremental_local"
+        if incremental_reliability is None:
+            node_support = np.ones(K) if support is None else np.asarray(support, float)
+            incremental_reliability = node_support / (node_support + beta)
+        r_inc = np.asarray(incremental_reliability, float)
+        t = np.clip(1.0 - r_inc, 1e-9, 1.0)                    # (K,) Theta mass
+        a = r_inc[:, None] * cons                              # (K, C) singleton mass
+        g = a + t[:, None]                                     # (K, C) base commonality
+
+        # Immediate active parent of each node: the longest name that is a prefix.
+        parent = np.full(K, -1, dtype=int)
+        for kk, nk in enumerate(names):
+            best_length = -1
+            for j, nj in enumerate(names):
+                if j != kk and nk.startswith(nj + "_") and len(nj) > best_length:
+                    parent[kk], best_length = j, len(nj)
+
+        a_eff = a.copy()                                       # effective singleton mass
+        t_eff = t.copy()                                       # effective Theta mass
+        is_residual = np.zeros(K, dtype=bool)
+        n_nonroot = int((parent >= 0).sum())
+        n_invalid = 0
+        for kk in range(K):
+            p = parent[kk]
+            if p < 0:                                          # root component: full mass
+                continue
+            q_res = g[kk] / np.clip(g[p], 1e-12, None)         # (C,)
+            q_res_theta = float(np.clip(t[kk] / t[p], 0.0, 1.0))
+            a_res = q_res - q_res_theta
+            if np.all(a_res >= -1e-9):                          # additive refinement
+                a_eff[kk] = np.clip(a_res, 0.0, None)
+                t_eff[kk] = q_res_theta
+                is_residual[kk] = True
+            else:                                              # exception -> keep full mass
+                n_invalid += 1
+        diagnostics = {
+            'n_nonroot': n_nonroot, 'n_invalid': n_invalid,
+            'residual_invalid_rate': (n_invalid / n_nonroot) if n_nonroot else 0.0,
+        }
+        mu = firing.copy()                                     # (N, K)
+        if local and is_residual.any():
+            parents = parent[is_residual]
+            mu[:, is_residual] = firing[:, is_residual] / np.clip(firing[:, parents], 1e-12, None)
+            mu = np.clip(mu, 0.0, 1.0)
+        f_theta = 1.0 - mu * (1.0 - t_eff[None, :])            # (N, K) discounted Theta
+        f_c = mu[:, :, None] * a_eff[None, :, :] + f_theta[:, :, None]  # (N, K, C) commonality
+        Qc = np.prod(f_c, axis=1)
+        Qt = np.prod(f_theta, axis=1)
+        m_c_un = np.clip(Qc - Qt[:, None], 0.0, None)
+        total = np.where(m_c_un.sum(1) + Qt <= 0, 1.0, m_c_un.sum(1) + Qt)
+        m_c, m_theta = m_c_un / total[:, None], Qt / total
+    elif rule == "mixture":
+        # Convex (additive) combination; valid when the combined nodes form a
+        # partition of unity, e.g. the leaves of a tree. It never multiplies one
+        # node's evidence against another's, so shared ancestors are not
+        # double-counted.
+        node_support = np.ones(K) if support is None else np.asarray(support, float)
+        rho = node_support / (node_support + beta)
+        m_c = M @ (rho[:, None] * cons)                        # (N, C)
+        m_theta = np.clip(1.0 - m_c.sum(1), 0.0, 1.0)          # unassigned -> Theta
+    elif rule == "cautious":
+        m_c, m_theta = _cautious_mass(np.arange(K))
+    elif rule == "hybrid":
+        # Structure-aware: cautious within each root->leaf chain (dependent, nested
+        # rules), then Dempster across chains (independent branches).
+        leaves = [i for i, n in enumerate(names)
+                  if not any(o != n and o.startswith(n + "_") for o in names)]
+        Qc, Qt = np.ones((N, C)), np.ones(N)
+        for leaf in leaves:
+            leaf_name = names[leaf]
+            chain = [j for j, n in enumerate(names) if leaf_name == n or leaf_name.startswith(n + "_")]
+            mc, mt = _cautious_mass(chain)
+            Qc *= (mc + mt[:, None])
+            Qt *= mt
+        m_c_un = np.clip(Qc - Qt[:, None], 0.0, None)
+        total = np.where(m_c_un.sum(1) + Qt <= 0, 1.0, m_c_un.sum(1) + Qt)
+        m_c, m_theta = m_c_un / total[:, None], Qt / total
+    else:                                                      # dempster
+        Qc = np.prod(term, axis=1)                             # (N, C)
+        Qtheta = np.prod(one_minus, axis=1)                    # (N,)
+        m_c_un = np.clip(Qc - Qtheta[:, None], 0.0, None)
+        total = m_c_un.sum(axis=1) + Qtheta
+        total = np.where(total <= 0, 1.0, total)
+        m_c = m_c_un / total[:, None]
+        m_theta = Qtheta / total
+
+    belief = m_c
+    plausibility = m_c + m_theta[:, None]
+    betp = m_c + m_theta[:, None] / C
+    return betp, belief, plausibility, m_theta, diagnostics
+
+
+def _random_tree_names(rng, count, depth_limit=12):
+    names, stack = [], [('r', 0)]
+    while stack and len(names) < count:
+        parent, depth = stack.pop()
+        for suffix in ('_1', '_0'):
+            if len(names) < count:
+                names.append(parent + suffix)
+                if depth + 1 < depth_limit and rng.random() < 0.8:
+                    stack.append((parent + suffix, depth + 1))
+    return names
+
+
+def _evidence_inputs(rng, K, n, C, density):
+    M = rng.random((n, K)) * (rng.random((n, K)) < density)
+    M[rng.random((n, K)) < 0.1] = 1.0
+    cons = rng.random((K, C)) ** 2
+    cons[rng.random((K, C)) < 0.2] = 0.0
+    cons /= np.maximum(cons.sum(1, keepdims=True), 1e-9)
+    return M, cons, rng.random(K) * 40
+
+
+def _assert_same_evidence(expected, got):
+    for a, b in zip(expected[:4], got[:4]):
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+    assert expected[4] == got[4]
+
+
+NAME_SETS = {
+    'tree': lambda rng: _random_tree_names(rng, 60),
+    'small tree': lambda rng: _random_tree_names(rng, 7),
+    'shuffled': lambda rng: list(rng.permutation(_random_tree_names(rng, 30))),
+    'repeated': lambda rng: (lambda base: base[:10] + base[3:12] + base[:5])(_random_tree_names(rng, 30)),
+    'not a tree': lambda rng: ['a', 'ab', 'a_b', 'a_b_c', 'ab_c', 'a_bc', 'a_', '_a', '_', 'a__b'],
+    'one node': lambda rng: ['r_0'],
+}
+
+
+@pytest.mark.parametrize('dense,block', [(1 << 20, 1 << 16), (0, 1), (0, 50)])
+@pytest.mark.parametrize('rule', _evidence.RULES)
+@pytest.mark.parametrize('label', list(NAME_SETS))
+def test_every_combination_rule_gives_what_the_pairwise_scans_and_whole_arrays_gave(rule, label, dense, block,
+                                                                                    monkeypatch):
+    # products formed whole, or node by node; the smallest ratios in blocks of one node, of a few, of many
+    monkeypatch.setattr(_evidence, '_DENSE_ELEMENTS', dense)
+    monkeypatch.setattr(_evidence, '_BLOCK_ELEMENTS', block)
+    rng = np.random.default_rng(11)
+    names = NAME_SETS[label](rng)
+    for n, C, density in ((9, 2, 0.3), (31, 3, 0.05), (5, 4, 0.6), (1, 2, 0.5)):
+        M, cons, support = _evidence_inputs(rng, len(names), n, C, density)
+        kwargs = dict(rule=rule, support=support, firing=np.clip(M * 0.9 + 0.02, 0, 1), beta=3.0)
+        expected = _reference_combine_evidence(M, cons, names, C, **kwargs)
+        _assert_same_evidence(expected, _evidence.combine_evidence(M, cons, names, C, **kwargs))
+
+
+def test_structure_of_the_names_is_what_pairwise_prefix_tests_say():
+    rng = np.random.default_rng(12)
+    for label in NAME_SETS:
+        names = NAME_SETS[label](rng)
+        leaves = [i for i, n in enumerate(names) if not any(o != n and o.startswith(n + "_") for o in names)]
+        parent = np.full(len(names), -1, dtype=int)
+        for kk, nk in enumerate(names):
+            best = -1
+            for j, nj in enumerate(names):
+                if j != kk and nk.startswith(nj + "_") and len(nj) > best:
+                    parent[kk], best = j, len(nj)
+        assert _evidence._leaf_indexes(names) == leaves
+        assert np.array_equal(_evidence._parents(names), parent)
+
+
+@pytest.mark.parametrize('rule', _evidence.RULES)
+def test_nodes_a_row_does_not_fire_are_skipped_only_where_their_factor_is_exactly_one(rule, monkeypatch):
+    monkeypatch.setattr(_evidence, '_DENSE_ELEMENTS', 0)
+    rng = np.random.default_rng(14)
+    names = _random_tree_names(rng, 25)
+    M, cons, support = _evidence_inputs(rng, len(names), 20, 3, 0.3)
+    assert len(names) > 14
+    cons[3, 1], cons[7, 0], cons[11, 2] = np.inf, np.nan, -np.inf
+    M[2, 5], M[9, 3], M[4, 4] = np.nan, np.inf, -0.0
+    M[:, 12], M[:, 13] = 0.0, -0.0
+    with np.errstate(all='ignore'):
+        expected = _reference_combine_evidence(M, cons, names, 3, rule=rule, support=support)
+        got = _evidence.combine_evidence(M, cons, names, 3, rule=rule, support=support)
+    for a, b in zip(expected[:4], got[:4]):
+        assert np.array_equal(a, b, equal_nan=True)

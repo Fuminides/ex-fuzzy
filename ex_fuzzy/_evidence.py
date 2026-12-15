@@ -13,6 +13,11 @@ import numpy as np
 #: Combination rules understood by :func:`combine_evidence`.
 RULES = ("dempster", "cautious", "hybrid", "incremental", "incremental_local", "mixture")
 
+#: Elements of the ``(samples, nodes, classes)`` factors formed at a time in the cautious rule: a block that stays in the
+#: cache. A product over the nodes forms them all while they number no more than ``_DENSE_ELEMENTS``.
+_BLOCK_ELEMENTS = 1 << 16
+_DENSE_ELEMENTS = 1 << 20
+
 
 def check_rule(rule: str) -> None:
     """Raise ``ValueError`` for an unknown combination rule."""
@@ -45,6 +50,66 @@ def route_top_p(M: np.ndarray, cons: np.ndarray, top_p: float) -> tuple[np.ndarr
     np.put_along_axis(kept, order, np.where(before < top_p, sorted_cons, 0.0), axis=1)
     kept_mass = kept.sum(1)
     return M * kept_mass[None, :], kept / np.clip(kept_mass[:, None], 1e-12, None)
+
+
+def _proper_prefixes(name: str):
+    """The prefixes of ``name`` that end before a ``"_"``, the longest first: the names of a node's ancestors."""
+    position = name.rfind("_")
+    while position != -1:
+        yield name[:position]
+        position = name.rfind("_", 0, position)
+
+
+def _parents(names: list[str]) -> np.ndarray:
+    """
+    Index of each node's immediate parent, ``-1`` for none: the longest other name that is a proper prefix of its
+    own, ending before a ``"_"``. When a name is repeated the first index holds it.
+    """
+    first = {}
+    for index, name in enumerate(names):
+        first.setdefault(name, index)
+    parent = np.full(len(names), -1, dtype=int)
+    for index, name in enumerate(names):
+        for prefix in _proper_prefixes(name):
+            if prefix in first:
+                parent[index] = first[prefix]
+                break
+    return parent
+
+
+def _leaf_indexes(names: list[str]) -> list[int]:
+    """Indexes of the nodes that are no other node's ancestor (no other name extends theirs with ``"_"``)."""
+    ancestors = {prefix for name in names for prefix in _proper_prefixes(name)}
+    return [index for index, name in enumerate(names) if name not in ancestors]
+
+
+def _node_blocks(n_samples: int, n_nodes: int, n_classes: int):
+    """``(first, last)`` of consecutive blocks of nodes whose factors hold about ``_BLOCK_ELEMENTS`` numbers."""
+    step = max(1, _BLOCK_ELEMENTS // max(1, n_samples * n_classes))
+    return [(first, min(first + step, n_nodes)) for first in range(0, n_nodes, step)]
+
+
+def _product_over_nodes(n_samples: int, n_classes: int, dtype, firing_T: np.ndarray, exact_one: np.ndarray,
+                        factor, dense) -> np.ndarray:
+    """
+    The product over the nodes of their ``(n_samples, n_classes)`` factors, multiplied in node order.
+
+    ``dense()`` forms the whole ``(n_samples, n_nodes, n_classes)`` array of factors, which is used while it is small.
+    ``np.prod`` over its nodes multiplies one node's factor at a time, in node order, and so does the rest of this
+    function, without forming the array: ``factor(k, rows)`` is node ``k``'s factor on ``rows``. Where a node's firing
+    (row ``k`` of ``firing_T``) is zero its factor is exactly ``1.0``, which changes no product, when ``exact_one[k]``
+    says the node's consequent is finite (``0 * inf`` is not zero): those rows are left out.
+    """
+    if n_samples * len(firing_T) * n_classes <= _DENSE_ELEMENTS:
+        return np.prod(dense(), axis=1)
+    product = np.ones((n_samples, n_classes), dtype=dtype)
+    for k in range(len(firing_T)):
+        rows = np.flatnonzero(firing_T[k]) if exact_one[k] else slice(None)
+        if isinstance(rows, slice) or 2 * len(rows) > n_samples:
+            product *= factor(k, slice(None))
+        elif len(rows):
+            product[rows] *= factor(k, rows)
+    return product
 
 
 def combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classes: int,
@@ -84,16 +149,30 @@ def combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classe
 
     firing = M if firing is None else firing
     one_minus = 1.0 - M                                        # (N, K)
-    term = M[:, :, None] * cons[None, :, :] + one_minus[:, :, None]  # (N, K, C)
     diagnostics = None
 
-    def _cautious_mass(cols):
-        """Cautious-combined (m_c, m_theta) over a subset of node columns."""
-        w_nc = one_minus[:, cols, None] / np.clip(term[:, cols, :], 1e-12, None)
-        w_c = np.clip(w_nc.min(axis=1), 1e-12, 1.0)            # (N, C)
+    def _term(k, rows):
+        """Node ``k``'s factor ``M * cons + (1 - M)`` on ``rows``, ``(len(rows), C)``."""
+        firing_k = MT[k][rows][:, None]
+        return firing_k * cons[k][None, :] + (1.0 - firing_k)
+
+    def _cautious_mass(w_min):
+        """Cautious-combined (m_c, m_theta) from the smallest ratio over a set of node columns, ``(N, C)``."""
+        w_c = np.clip(w_min, 1e-12, 1.0)                       # (N, C)
         inv = 1.0 / w_c
         S = (1.0 - C) + inv.sum(axis=1)                        # (N,), >= 1
         return (inv - 1.0) / S[:, None], 1.0 / S
+
+    def _smallest_ratio(columns):
+        """``one_minus / term`` of the nodes in ``columns``, smallest over them (a minimum is exact in any order)."""
+        columns = np.asarray(columns)
+        smallest = None
+        for first, last in _node_blocks(N, len(columns), C):
+            chunk = columns[first:last]
+            term = M[:, chunk, None] * cons[None, chunk, :] + one_minus[:, chunk, None]
+            ratio = (one_minus[:, chunk, None] / np.clip(term, 1e-12, None)).min(axis=1)
+            smallest = ratio if smallest is None else np.minimum(smallest, ratio)
+        return smallest
 
     if rule in ("incremental", "incremental_local"):
         # Incremental (residual) evidence: along each root->leaf chain keep the
@@ -114,12 +193,7 @@ def combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classe
         g = a + t[:, None]                                     # (K, C) base commonality
 
         # Immediate active parent of each node: the longest name that is a prefix.
-        parent = np.full(K, -1, dtype=int)
-        for kk, nk in enumerate(names):
-            best_length = -1
-            for j, nj in enumerate(names):
-                if j != kk and nk.startswith(nj + "_") and len(nj) > best_length:
-                    parent[kk], best_length = j, len(nj)
+        parent = _parents(names)
 
         a_eff = a.copy()                                       # effective singleton mass
         t_eff = t.copy()                                       # effective Theta mass
@@ -149,8 +223,20 @@ def combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classe
             mu[:, is_residual] = firing[:, is_residual] / np.clip(firing[:, parents], 1e-12, None)
             mu = np.clip(mu, 0.0, 1.0)
         f_theta = 1.0 - mu * (1.0 - t_eff[None, :])            # (N, K) discounted Theta
-        f_c = mu[:, :, None] * a_eff[None, :, :] + f_theta[:, :, None]  # (N, K, C) commonality
-        Qc = np.prod(f_c, axis=1)
+
+        # Each node's row contiguous for a product formed node by node; a product formed whole reads mu and f_theta.
+        if N * mu.shape[1] * C > _DENSE_ELEMENTS:
+            mu_T, f_theta_T = np.ascontiguousarray(mu.T), np.ascontiguousarray(f_theta.T)
+        else:
+            mu_T, f_theta_T = mu.T, f_theta.T
+
+        def _commonality(k, rows):
+            return mu_T[k][rows][:, None] * a_eff[k][None, :] + f_theta_T[k][rows][:, None]
+
+        # mu = 0 gives f_theta = 1 and the commonality f_theta + 0 * a_eff = 1 when both are finite
+        exact_one = np.isfinite(a_eff).all(axis=1) & np.isfinite(t_eff)
+        Qc = _product_over_nodes(N, C, np.result_type(mu, a_eff, f_theta), mu_T, exact_one, _commonality,
+                                 lambda: mu[:, :, None] * a_eff[None, :, :] + f_theta[:, :, None])
         Qt = np.prod(f_theta, axis=1)
         m_c_un = np.clip(Qc - Qt[:, None], 0.0, None)
         total = np.where(m_c_un.sum(1) + Qt <= 0, 1.0, m_c_un.sum(1) + Qt)
@@ -165,24 +251,46 @@ def combine_evidence(M: np.ndarray, cons: np.ndarray, names: list[str], n_classe
         m_c = M @ (rho[:, None] * cons)                        # (N, C)
         m_theta = np.clip(1.0 - m_c.sum(1), 0.0, 1.0)          # unassigned -> Theta
     elif rule == "cautious":
-        m_c, m_theta = _cautious_mass(np.arange(K))
+        m_c, m_theta = _cautious_mass(_smallest_ratio(np.arange(K)))
     elif rule == "hybrid":
         # Structure-aware: cautious within each root->leaf chain (dependent, nested
         # rules), then Dempster across chains (independent branches).
-        leaves = [i for i, n in enumerate(names)
-                  if not any(o != n and o.startswith(n + "_") for o in names)]
+        # A chain is the leaf's name and its ancestors' names (every column holding one); the smallest ratio of a
+        # chain is that of the nearest ancestor's chain, kept while a node has descendants, and its own.
+        columns = {}
+        for index, name in enumerate(names):
+            columns.setdefault(name, []).append(index)
+        ancestors = {prefix for name in columns for prefix in _proper_prefixes(name)}
+        chain_ratio = {}
+
+        def _chain_ratio(name):
+            pending, current, below = [], name, None
+            while current is not None:
+                if current in chain_ratio:
+                    below = chain_ratio[current]
+                    break
+                pending.append(current)
+                current = next((prefix for prefix in _proper_prefixes(current) if prefix in columns), None)
+            for node in reversed(pending):
+                own = _smallest_ratio(columns[node])
+                below = own if below is None else np.minimum(below, own)
+                if node in ancestors:
+                    chain_ratio[node] = below
+            return below
+
         Qc, Qt = np.ones((N, C)), np.ones(N)
-        for leaf in leaves:
-            leaf_name = names[leaf]
-            chain = [j for j, n in enumerate(names) if leaf_name == n or leaf_name.startswith(n + "_")]
-            mc, mt = _cautious_mass(chain)
+        for leaf in _leaf_indexes(names):
+            mc, mt = _cautious_mass(_chain_ratio(names[leaf]))
             Qc *= (mc + mt[:, None])
             Qt *= mt
         m_c_un = np.clip(Qc - Qt[:, None], 0.0, None)
         total = np.where(m_c_un.sum(1) + Qt <= 0, 1.0, m_c_un.sum(1) + Qt)
         m_c, m_theta = m_c_un / total[:, None], Qt / total
     else:                                                      # dempster
-        Qc = np.prod(term, axis=1)                             # (N, C)
+        # (K, N): a node's firing contiguous for a product formed node by node; one formed whole reads M.
+        MT = np.ascontiguousarray(M.T) if N * K * C > _DENSE_ELEMENTS else M.T
+        Qc = _product_over_nodes(N, C, np.result_type(M, cons, one_minus), MT, np.isfinite(cons).all(axis=1), _term,
+                                 lambda: M[:, :, None] * cons[None, :, :] + one_minus[:, :, None])  # (N, C)
         Qtheta = np.prod(one_minus, axis=1)                    # (N,)
         m_c_un = np.clip(Qc - Qtheta[:, None], 0.0, None)
         total = m_c_un.sum(axis=1) + Qtheta
