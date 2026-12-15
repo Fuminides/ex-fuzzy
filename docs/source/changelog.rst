@@ -76,6 +76,15 @@ Performance
     1.3 to 1.6 times, a call on 200 rows 1.6 to 2.6 times (CPU time at background priority).
   - With ``backend='cython'`` the kernel module is resolved once per fit, not once per candidate: at most 3%
     of a fit.
+- **FERL**, partitions and pruning. Every tree and prediction is identical to the bit:
+
+  - ``fit_with_pruning`` keeps each node's weight, impurity and subtree sums for one pruning run: 6 to 19
+    times faster on trees of 60 leaves.
+  - With ``coverage_threshold`` above 0, the coverage bound reads the fit's own memberships while the tree
+    grows: 1.3 times faster with CCI, 15.6 with Gini on credit-g. The default threshold of 0 never computes
+    the bound.
+  - MDLP partitions find their cuts from one prefix count of the classes per feature: 1.6 to 2.9 times faster
+    on binary or tied features and real tasks, as before on continuous ones.
 - **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
   ties, string labels and missing values.
 
@@ -106,6 +115,17 @@ Performance
     what they took. Timings on idle cores are pending.
   - A candidate whose partition has all its genes equal emits the RuntimeWarning of a division of 0 by 0
     once per feature rather than once per term; the default warning filter shows it once either way.
+- **Genetic search, other routes**. Every score, the search and the fitted model are identical to the bit:
+
+  - General Type-2 fits consult the genotype cache before scoring a candidate (2.9 times faster), and the
+    built-in objective computes a candidate's firing once instead of at each request (a further 1.1).
+  - With ``runner=N`` the genotypes already scored are not handed to the pool, and checkpointed fits use the
+    cache (1.5 to 1.9 times faster; the checkpoint files are byte for byte the same). A runner assigned to
+    ``thread_runner`` by the caller is still handed every candidate.
+  - Repeated rules of a decoded candidate are found by their bytes (decoding 2.1 times faster with 30 rules,
+    7.8 with 200).
+  - ``RuleMineClassifier`` and ``RuleFineTuneClassifier`` score a selection from the columns of one firing of
+    the rule pool (2.97 times faster per candidate, a fit 1.64, 1.24 with Type-2 sets).
 - **BaseFuzzyRulesRegressor** (genetic search), scoring of a candidate. Every score, the search, the fitted
   model and its predictions are identical to the bit, and so is the PyTorch objective:
 
