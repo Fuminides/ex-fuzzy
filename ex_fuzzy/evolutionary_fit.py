@@ -115,6 +115,7 @@ def _fit_scoped_thread_runner(fit_method):
         pool = ThreadPool(runner_count)
         try:
             self.thread_runner = StarmapParallelization(pool.starmap)
+            self.thread_runner._owned_by_fit = True
             return fit_method(self, *args, **kwargs)
         finally:
             # The wrapper owns a bound pool method.  Drop it and join workers
@@ -192,7 +193,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             domain: list of the limits for each variable. If None (default) the classifier will compute them empirically.
             n_class: number of classes in the problem. If None (default) the classifier will compute it empirically.
             precomputed_rules: MasterRuleBase object. If not None, the classifier will use the rules in the object and ignore the conflicting parameters.
-            runner: number of threads used to evaluate candidates. Threads disable the fit-local fitness and firing caches, so a serial fit (1, the default) is usually faster; more threads only pay off for an expensive custom loss.
+            runner: number of threads used to evaluate candidates. Threads disable the fit-local firing caches (the genotype cache stays, on the main thread), so a serial fit (1, the default) is usually faster; more threads only pay off for an expensive custom loss.
             ds_mode: inference weighting mode: 0 or 'dominance' weights rules by their dominance score, 1 or 'unweighted' uses the firing strengths alone, 2 or 'optimized' lets the genetic search set a weight per rule.
             allow_unknown: what a sample that fires no rule is predicted as. If True, the unknown class (-1, or 'Unknown'); if False (default), the most frequent class of the training data. The genetic objective scores such samples the same way, and explainable_predict reports winning rule -1 for them either way.
             backend: evolutionary backend to use. Options: 'pymoo' (default, CPU) or 'evox' (GPU-accelerated). Install with: pip install ex-fuzzy[evox]
@@ -613,7 +614,7 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
             rules_gene = problem.encode_rulebase(initial_rules, self.lvs is None)
             rules_gene = (np.ones((pop_size, len(rules_gene))) * rules_gene).astype(int)
 
-        from ._fitness import _fitness_cache_scope
+        from ._fitness import _fitness_cache_scope, _runner_cache_scope
         # Only a built-in serial search has a private, stable fit context for
         # the fit-local caches. Keep callbacks, custom losses/backends and
         # workers on their existing evaluation path. EvoX scores whole
@@ -622,6 +623,12 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                          and type(self.backend) in (ev_backends.PyMooBackend,
                                                     ev_backends.EvoXBackend)
                          and self.thread_runner is None)
+        # With the threads of ``runner`` the workers must not share a mutable cache, so only the genotypes are
+        # remembered, and on the main thread: the runner is handed the ones not scored before. A runner the caller
+        # gives (``thread_runner``) may be anywhere, and keeps scoring every candidate it is handed.
+        runner_cache_enabled = (type(problem) is FitRuleBase and self.custom_loss is None and not self.mixture_search
+                                and type(self.backend) is ev_backends.PyMooBackend
+                                and getattr(self.thread_runner, '_owned_by_fit', False))
 
         # The anytime record: every generation's best, and the incumbents to finalize after the search.
         search_log, incumbents = [], []
@@ -653,27 +660,31 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                     else:
                         checkpoint_callback(gen, rule_base)
                 
-                # Call backend's checkpoint optimization
-                result = self.backend.optimize_with_checkpoints(
-                    problem=problem,
-                    n_gen=n_gen,
-                    pop_size=pop_size,
-                    random_state=random_state,
-                    verbose=self.verbose,
-                    checkpoint_freq=checkpoints,
-                    checkpoint_callback=handle_checkpoint,
-                    var_prob=var_prob,
-                    sbx_eta=sbx_eta,
-                    mutation_eta=mutation_eta,
-                    tournament_size=tournament_size,
-                    sampling=rules_gene,
-                    patience=patience,
-                    min_delta=min_delta,
-                    algorithm=self.algorithm,
-                    data_schedule=data_schedule,
-                    deadline=deadline,
-                    on_generation=on_generation
-                )
+                # Call backend's checkpoint optimization. The genotype cache is the one of the other branch, except
+                # with a growing subset of the samples: the cache keeps scores of earlier subsets, which this branch
+                # never did.
+                with _fitness_cache_scope(problem, cache_enabled and data_schedule is None, pop_size), \
+                        _runner_cache_scope(problem, runner_cache_enabled, pop_size):
+                    result = self.backend.optimize_with_checkpoints(
+                        problem=problem,
+                        n_gen=n_gen,
+                        pop_size=pop_size,
+                        random_state=random_state,
+                        verbose=self.verbose,
+                        checkpoint_freq=checkpoints,
+                        checkpoint_callback=handle_checkpoint,
+                        var_prob=var_prob,
+                        sbx_eta=sbx_eta,
+                        mutation_eta=mutation_eta,
+                        tournament_size=tournament_size,
+                        sampling=rules_gene,
+                        patience=patience,
+                        min_delta=min_delta,
+                        algorithm=self.algorithm,
+                        data_schedule=data_schedule,
+                        deadline=deadline,
+                        on_generation=on_generation
+                    )
                 
                 best_individual = result['X']
                 self.performance = 1 - result['F']
@@ -705,7 +716,8 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                 self.performance = 1 - result['F']
         else:
             # Normal optimization without checkpoints
-            with _fitness_cache_scope(problem, cache_enabled, pop_size):
+            with _fitness_cache_scope(problem, cache_enabled, pop_size), \
+                    _runner_cache_scope(problem, runner_cache_enabled, pop_size):
                 result = self.backend.optimize(
                     problem=problem,
                     n_gen=n_gen,
@@ -2377,6 +2389,10 @@ class FitRuleBase(Problem):
         """Use population scoring when it measures faster, else stay scalar."""
         values = np.asarray(X)
         cache = getattr(self, '_fitness_cache', None)
+        if cache is None:
+            runner_cache = getattr(self, '_runner_cache', None)
+            if runner_cache is not None and values.ndim == 2 and '_full_rows' not in self.__dict__:
+                return self._evaluate_with_runner_cache(values, out, runner_cache, *args, **kwargs)
         if (cache is None or values.ndim != 2
                 or not self._can_batch_population(*args, **kwargs)
                 or self._population_chunks(len(values)) is None):
@@ -2387,6 +2403,47 @@ class FitRuleBase(Problem):
         if fitness is None:
             return super()._evaluate_elementwise(X, out, *args, **kwargs)
         out['F'] = fitness
+
+
+    def _evaluate_with_runner_cache(self, values: np.ndarray, out: dict, cache, *args, **kwargs) -> None:
+        """
+        ``Problem._evaluate_elementwise`` handing the runner only the genotypes it has not scored.
+
+        The lookups and the stores happen here, on the main thread; the workers evaluate without a cache. The
+        runner receives the first occurrence of each unseen genotype, in population order, and every other
+        candidate takes the value of an earlier one (the objective is a pure function of the chromosome and the
+        rows, and draws no random numbers). The values are assembled in population order exactly as
+        ``Problem._evaluate_elementwise`` does.
+        """
+        elements = [None] * len(values)
+        keys, fresh, copies, first = {}, [], [], {}
+        for index, gene in enumerate(values):
+            key = cache.key(gene)
+            cached = cache.get(key)
+            if cached is not None:
+                elements[index] = {'F': cached}
+            elif key is not None and key in first:
+                copies.append((index, first[key]))
+            else:
+                if key is not None:
+                    first[key] = index
+                keys[index] = key
+                fresh.append(index)
+        if fresh:
+            function = self.elementwise_func(self, args, kwargs)
+            for index, element in zip(fresh, self.elementwise_runner(function, values[fresh])):
+                elements[index] = element
+                cache.put(keys[index], element['F'])
+        for index, source in copies:
+            elements[index] = {'F': elements[source]['F']}
+        for element in elements:
+            for key, value in element.items():
+                if out.get(key, None) is None:
+                    out[key] = []
+                out[key].append(value)
+        for key in out:
+            if out[key] is not None:
+                out[key] = np.array(out[key])
 
 
     def _cached_population(self, values: np.ndarray, cache, score: Callable) -> Optional[np.ndarray]:

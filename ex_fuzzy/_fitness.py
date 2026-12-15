@@ -225,6 +225,36 @@ class _RuleRowCache(_FiringCache):
 _FITNESS_CACHE_POPULATIONS = 4
 
 
+def _genotype_cache(problem, population: Optional[int]) -> _FitnessCache:
+    """A genotype cache sized for ``population`` candidates (see :func:`_fitness_cache_scope`)."""
+    capacity, key_bytes = 256, 1024 * 1024
+    if population is not None:
+        capacity = max(capacity, _FITNESS_CACHE_POPULATIONS * int(population))
+        n_var = getattr(problem, 'n_var', None)
+        if n_var:
+            key_bytes = max(key_bytes, capacity * (8 * int(n_var) + 8))
+    return _FitnessCache(capacity, key_bytes)
+
+
+@contextmanager
+def _runner_cache_scope(problem, enabled: bool, population: Optional[int] = None) -> Iterator[None]:
+    """
+    A genotype cache for a search whose candidates are scored by an elementwise runner (a thread pool).
+
+    Only ``problem._runner_cache`` is installed, which the problem reads on the main thread to hand the runner the
+    genotypes it has not scored; none of the other fit-local caches (``_fitness_cache``, the firing and row
+    caches), which the workers would share and mutate. Released on return or exception, like the other scope.
+    """
+    if not enabled:
+        yield
+        return
+    problem._runner_cache = _genotype_cache(problem, population)
+    try:
+        yield
+    finally:
+        del problem._runner_cache
+
+
 @contextmanager
 def _fitness_cache_scope(problem, enabled: bool,
                          population: Optional[int] = None) -> Iterator[None]:
@@ -239,13 +269,7 @@ def _fitness_cache_scope(problem, enabled: bool,
     if not enabled:
         yield
         return
-    capacity, key_bytes = 256, 1024 * 1024
-    if population is not None:
-        capacity = max(capacity, _FITNESS_CACHE_POPULATIONS * int(population))
-        n_var = getattr(problem, 'n_var', None)
-        if n_var:
-            key_bytes = max(key_bytes, capacity * (8 * int(n_var) + 8))
-    problem._fitness_cache = _FitnessCache(capacity, key_bytes)
+    problem._fitness_cache = _genotype_cache(problem, population)
     # Firing reuse needs memberships that do not change between candidates.
     fixed_partitions = getattr(problem, 'lvs', None) is not None
     if fixed_partitions:
