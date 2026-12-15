@@ -23,10 +23,12 @@ Theoretical Background:
     directed edges, enabling the modeling of complex feedback systems.
 """
 from __future__ import annotations
-from typing import Union
+from typing import TYPE_CHECKING, Union
 
-import pandas as pd
 import numpy as np
+
+if TYPE_CHECKING:  # only the annotations name pandas; a labelled map is built from a frame, so it is imported already
+    import pandas as pd
 
 
 def _threshold_modules(connections: Union[np.array, pd.DataFrame], threshold) -> Union[np.array, pd.DataFrame]:
@@ -200,6 +202,8 @@ class FuzzyCognitiveMap:
         names = self.var_names()
         if names is None:
             return self.state
+
+        import pandas as pd
 
         return pd.Series(self.state, index=names)
 
