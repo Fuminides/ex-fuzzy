@@ -1,4 +1,5 @@
-"""Faster support and confidence of rules (EVAL-06) give the same numbers as before.
+"""Faster support and confidence of rules (EVAL-06) and the report's single firing (EVAL-07) give the same numbers as
+before.
 
 Each test compares with a reference written here from NumPy calls on one rule at a time (the way the evaluator used to
 compute), not with the code under test.
@@ -199,3 +200,36 @@ def test_a_rule_base_without_rules_gives_empty_arrays():
         evaluator, _ = _evaluator(kind, firing, [], np.zeros(6, dtype=int))
         assert evaluator.compute_pattern_support().shape == (0,)
         assert evaluator.compute_pattern_confidence().shape == (0,)
+
+
+# ------------------------------------------------------------------------ EVAL-07: the report's one firing
+def _wine_like(n=150, d=4, classes=3, seed=3):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d))
+    y = np.argmax(X[:, :classes] + 0.5 * rng.normal(size=(n, classes)), axis=1)
+    return X, y
+
+
+@pytest.mark.parametrize('fuzzy_type', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+def test_rule_report_fires_the_rules_once_and_its_rows_are_the_evaluators(monkeypatch, fuzzy_type):
+    from ex_fuzzy import evolutionary_fit as evf
+    from ex_fuzzy import rule_protocol, rules
+    X, y = _wine_like()
+    model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, fuzzy_type=fuzzy_type, n_linguistic_variables=3)
+    model.fit(X, y, n_gen=3, pop_size=10, random_state=0)
+
+    calls = []
+    original = rules.MasterRuleBase.compute_firing_strengths
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(rules.MasterRuleBase, 'compute_firing_strengths', counted)
+    report = rule_protocol.rule_report(model, X, y)
+    # the report's own firing, and no other for the support and the confidence of its rules
+    assert len(calls) == 1
+    monkeypatch.undo()
+
+    evaluator = eval_rules.evalRuleBase(model.rule_base, X, y)
+    assert [row['support'] for row in report['rules']] == evaluator.compute_pattern_support().tolist()
+    assert [row['confidence'] for row in report['rules']] == evaluator.compute_pattern_confidence().tolist()
