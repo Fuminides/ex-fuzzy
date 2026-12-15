@@ -1209,9 +1209,42 @@ def condition_count(variable) -> int:
     return len(names()) if names is not None else len(variable)
 
 
+#: What an instance of ``fuzzyVariable`` must not have replaced for ``condition_label`` to read one condition off it.
+_LABEL_METHODS = frozenset(('linguistic_variable_names', 'condition_names', 'condition', '_ordinal_size'))
+
+
+def _one_condition_label(variable, code):
+    """
+    The text ``condition_label`` gives, read off the one condition instead of the list of every condition's text;
+    None when the variable (a subclass, or an instance with its own naming) or the code (not an integer, or
+    outside the conditions) is not the plain case, which the caller then answers by naming every condition.
+    """
+    if type(variable) is not fuzzyVariable or not isinstance(code, (int, np.integer)):
+        return None
+    attributes = variable.__dict__
+    terms = attributes.get('linguistic_variables')
+    if type(terms) is not list or not _LABEL_METHODS.isdisjoint(attributes):
+        return None
+    if not has_extra_conditions(variable):
+        return terms[code].name
+    code = int(code)
+    size = variable._ordinal_size()
+    if not 0 <= code < size + len(variable.compound):
+        return None
+    if code < len(terms):
+        return terms[code].name
+    if code < size:
+        operator, term = variable.condition(code)
+        return _OPERATOR_TEXT[operator] + str(terms[term].name)
+    return variable.compound[code - size][0]
+
+
 def condition_label(variable, code: int) -> str:
     """Text of condition ``code`` of ``variable``: the term name, ``at least <term>``, ``at most <term>`` or the
     name of a compound term."""
+    label = _one_condition_label(variable, code)
+    if label is not None:
+        return label
     if has_extra_conditions(variable):
         return variable.condition_names()[int(code)]
     return variable.linguistic_variable_names()[code]

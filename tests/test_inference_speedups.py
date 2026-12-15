@@ -488,3 +488,142 @@ def test_blocked_firing_and_one_piece_agree_through_the_kernel(monkeypatch):
     monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 4096)
     assert same_bits(master.compute_firing_strengths(X), whole)
     assert same_bits(whole, per_base_firing(master, X))
+
+
+# --------------------------------------------------------------------------------------------------- RULES-06
+def named_conditions(variable):
+    """The text of every condition of ``variable`` by the list of all names, built independently of ``condition_label``."""
+    terms = [term.name for term in variable.linguistic_variables]
+    if not variable.ordinal and not variable.compound:
+        return terms
+    names = list(terms)
+    size = variable._ordinal_size()
+    for code in range(len(terms), size):
+        operator, term = variable.condition(code)
+        names.append({'at_least': 'at least ', 'at_most': 'at most '}[operator] + str(terms[term]))
+    return names + [name for name, _ in variable.compound]
+
+
+def label_variable(kind, terms):
+    data = np.random.default_rng(terms).normal(size=(60, 2))
+    variable = utils.construct_partitions(data, fs.FUZZY_SETS.t1, n_partitions=terms, detect_categorical=False)
+    if kind == 'ordinal':
+        return fs.enable_conditions(variable, True)[0]
+    if kind == 'compound':
+        return fs.enable_conditions(variable, None, {0: [('ends', [0, terms - 1]), ('middle', [1, 2])]})[0]
+    if kind == 'both':
+        return fs.enable_conditions(variable, True, {0: [('ends', [0, terms - 1])]})[0]
+    return variable[0]
+
+
+@pytest.mark.parametrize('kind', ['plain', 'ordinal', 'compound', 'both'])
+@pytest.mark.parametrize('terms', [3, 4, 5])
+def test_condition_label_equals_the_name_of_every_condition(kind, terms):
+    variable = label_variable(kind, terms)
+    names = named_conditions(variable)
+    assert len(names) == fs.condition_count(variable)
+    for code in range(len(names)):
+        for typed in (code, np.int64(code), np.int32(code)):
+            assert fs.condition_label(variable, typed) == names[code]
+            assert type(fs.condition_label(variable, typed)) is type(names[code])
+    # the codes the list of names takes from the end, or refuses
+    for code in (-1, -len(names), len(names), len(names) + 3, -len(names) - 1):
+        try:
+            expected = ('ok', names[code])
+        except IndexError as error:
+            expected = ('IndexError', str(error))
+        try:
+            found = ('ok', fs.condition_label(variable, code))
+        except IndexError as error:
+            found = ('IndexError', str(error))
+        assert found == expected, code
+
+
+def test_condition_label_reads_one_term_and_not_the_whole_list(monkeypatch):
+    variable = label_variable('plain', 5)
+    ordinal = label_variable('both', 5)
+    reads = []
+    for owner in (fs.fuzzyVariable,):
+        for method in ('linguistic_variable_names', 'condition_names'):
+            original = getattr(owner, method)
+            monkeypatch.setattr(owner, method, lambda self, _o=original, _m=method: reads.append(_m) or _o(self))
+    for code in range(5):
+        fs.condition_label(variable, code)
+    for code in range(fs.condition_count(ordinal)):
+        fs.condition_label(ordinal, code)
+    assert reads == []
+    assert fs.condition_label(variable, 2) == variable.linguistic_variables[2].name
+
+
+def test_condition_label_follows_what_the_variable_or_a_subclass_replaces():
+    plain = label_variable('plain', 3)
+    plain.linguistic_variables[1].name = 'renamed later'
+    assert fs.condition_label(plain, 1) == 'renamed later'
+    plain.linguistic_variables.append(plain.linguistic_variables[0])
+    assert fs.condition_label(plain, 3) == plain.linguistic_variables[0].name
+
+    class Renaming(fs.fuzzyVariable):
+        def linguistic_variable_names(self):
+            return [f'sub-{term.name}' for term in self.linguistic_variables]
+    sub = Renaming('s', label_variable('plain', 3).linguistic_variables)
+    assert fs.condition_label(sub, 1) == f'sub-{sub.linguistic_variables[1].name}'
+
+    own = label_variable('plain', 3)
+    own.linguistic_variable_names = lambda: ['a', 'b', 'c']
+    assert [fs.condition_label(own, code) for code in range(3)] == ['a', 'b', 'c']
+    own_conditions = label_variable('ordinal', 3)
+    own_conditions.condition_names = lambda: [f'c{code}' for code in range(20)]
+    assert fs.condition_label(own_conditions, 7) == 'c7'
+
+    class Duck:
+        name = 'duck'
+
+        def linguistic_variable_names(self):
+            return ['p', 'q']
+    assert fs.condition_label(Duck(), 1) == 'q'
+
+
+@pytest.mark.parametrize('code', [1.0, '1', None, 2.5, np.float64(1.0), [0], (1,)])
+def test_condition_label_of_codes_that_are_not_integers_goes_through_the_names(code):
+    variable = label_variable('plain', 3)
+    names = named_conditions(variable)
+    try:
+        expected = ('ok', names[code])
+    except Exception as error:
+        expected = (type(error).__name__, str(error))
+    try:
+        found = ('ok', fs.condition_label(variable, code))
+    except Exception as error:
+        found = (type(error).__name__, str(error))
+    assert found == expected
+
+
+def test_rule_text_over_ordinal_compound_and_interval_conditions_is_what_the_names_give():
+    X = np.random.default_rng(5).normal(size=(80, 5))
+    variables = utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=4, detect_categorical=False)
+    variables = fs.enable_conditions(variables, {1, 2}, {0: [('ends', [0, 3])], 3: [('low', [0, 1])]})
+    widths = [fs.condition_count(variable) for variable in variables]
+    rng = np.random.default_rng(6)
+    for rule_format in ('dense', 'sparse'):
+        for _ in range(40):
+            codes = [int(rng.integers(0, widths[f])) if rng.random() < 0.6 else -1 for f in range(5)]
+            rule = rl.SparseRule({f: c for f, c in enumerate(codes) if c >= 0}, 1, n_features=5) if rule_format == 'sparse' else rl.RuleSimple(codes, 1)
+            expected = 'IF ' + (' AND '.join(f'{variables[f].name} IS {named_conditions(variables[f])[c]}' for f, c in enumerate(codes) if c >= 0)
+                                or '(always)')
+            assert rl.antecedent_text(rule, variables) == expected
+            if any(c >= 0 for c in codes):
+                assert rl.generate_rule_string(rule, variables, bootstrap_results=False).startswith(expected)
+
+
+def test_a_tree_of_hundreds_of_interval_terms_prints_every_condition():
+    from sklearn.tree import DecisionTreeClassifier
+    from ex_fuzzy import rule_import
+    X = np.random.default_rng(1).normal(size=(600, 6))
+    y = (X[:, 0] + X[:, 1] * X[:, 2] > 0).astype(int) + (X[:, 3] > 1)
+    model = rule_import.as_rule_classifier(DecisionTreeClassifier(max_leaf_nodes=120, random_state=0).fit(X, y))
+    variables = model.rule_base.antecedents
+    assert max(len(v.linguistic_variables) for v in variables) > 30
+    for rule in model.rule_base.get_rules():
+        expected = 'IF ' + ' AND '.join(f'{variables[f].name} IS {[t.name for t in variables[f].linguistic_variables][c]}'
+                                        for f, c in enumerate(rule.antecedents) if c >= 0)
+        assert rl.antecedent_text(rule, variables) == expected
