@@ -332,3 +332,51 @@ def test_a_map_with_names_labels_only_what_it_returns():
     assert isinstance(fcm.state, np.ndarray)
     pattern = cm.look_pattern_states(fcm, sim_steps=1, pattern_len=6)
     assert all(isinstance(state, np.ndarray) for state in pattern) and len(pattern) == 3
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# REG-29: pandas is imported only where a labelled state is built.
+# ---------------------------------------------------------------------------------------------------------------
+
+def _run_in_a_fresh_interpreter(source, tmp_path):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    env = os.environ.copy()
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
+    return subprocess.run([sys.executable, '-c', textwrap.dedent(source)], cwd=tmp_path, env=env,
+                          check=True, capture_output=True, text=True)
+
+
+def test_the_module_and_maps_of_plain_arrays_do_not_import_pandas(tmp_path):
+    _run_in_a_fresh_interpreter("""
+        import sys
+        import numpy as np
+        import ex_fuzzy
+        assert 'pandas' not in sys.modules
+        from ex_fuzzy import cognitive_maps as cm
+        assert 'pandas' not in sys.modules, 'importing the module loaded pandas'
+
+        fcm = cm.FuzzyCognitiveMap(np.array([[0, 1.0, 0], [0, 0, 1.0], [1.0, 0, 0]]))
+        fcm.set_and_simulate(np.array([1, 0, 0]), 4)
+        cm.look_pattern_states(fcm, sim_steps=2, pattern_len=9)
+        cm.study_attractors_FCM(fcm, max_steps=3, random_inits=2)
+        cm.attractors_report({(0, 0): None})
+        assert fcm.var_names() is None
+        assert 'pandas' not in sys.modules, 'a map without names loaded pandas'
+    """, tmp_path)
+
+
+def test_a_map_with_names_labels_its_states_with_pandas(tmp_path):
+    _run_in_a_fresh_interpreter("""
+        import numpy as np
+        import pandas as pd
+        from ex_fuzzy import cognitive_maps as cm
+
+        frame = pd.DataFrame(np.eye(3), columns=list('abc'), index=list('abc'))
+        state = cm.FuzzyCognitiveMap(frame).set_and_step(np.array([1, 0, 1]))
+        assert isinstance(state, pd.Series) and list(state.index) == ['a', 'b', 'c']
+    """, tmp_path)
