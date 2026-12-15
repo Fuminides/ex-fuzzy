@@ -48,6 +48,41 @@ def _is_torch_tensor(x):
     return isinstance(x, torch.Tensor)
 
 
+#: Scalar types of trapezoid vertices whose arithmetic with a float64 array stays float64, and with a float32 one.
+_FLOAT64_VERTEX_TYPES = frozenset((float, int, np.float64, np.float32, np.int64, np.int32))
+_FLOAT32_VERTEX_TYPES = frozenset((float, int))
+_FLOAT64, _FLOAT32 = np.dtype(np.float64), np.dtype(np.float32)
+
+
+def _fills_in_place(x, a, b, c, d) -> bool:
+    """True when ``trapezoidal_membership`` may write its six steps into two buffers: a native float array whose
+    arithmetic with the vertices has the array's own dtype (float64, or float32 with weak Python numbers), so
+    that the buffers hold what the temporaries held. Anything else keeps the expression form."""
+    if type(x) is not np.ndarray or not x.ndim:
+        return False
+    if x.dtype is _FLOAT64:
+        types = _FLOAT64_VERTEX_TYPES
+    elif x.dtype is _FLOAT32:
+        types = _FLOAT32_VERTEX_TYPES
+    else:
+        return False
+    return type(a) in types and type(b) in types and type(c) in types and type(d) in types
+
+
+def _trapezoid_fill(x: np.ndarray, a, b, c, d, out: np.ndarray = None, scratch: np.ndarray = None) -> np.ndarray:
+    """``np.clip(np.minimum((x - a) / (b - a), (d - x) / (d - c)), 0.0, 1.0)`` with the same ufuncs on the same
+    operands in the same order, the later steps written over the first two results. ``a`` and ``d`` are the
+    already shifted vertices. Without ``out`` / ``scratch`` the two buffers are what the first subtractions
+    allocate (so their dtype and layout are the expression's); given, they hold ``x``'s shape and dtype and
+    do not overlap ``x``, and the result is written into ``out``."""
+    out = np.subtract(x, a, out=out)
+    np.divide(out, b - a, out=out)
+    scratch = np.subtract(d, x, out=scratch)
+    np.divide(scratch, d - c, out=scratch)
+    np.minimum(out, scratch, out=out)
+    return out.clip(0.0, 1.0, out)
+
+
 class FUZZY_SETS(enum.Enum):
     """
     Enumeration defining the types of fuzzy sets supported by the library.
@@ -132,6 +167,9 @@ def trapezoidal_membership(x: np.array, params: list[float], epsilon=10E-5) -> n
         d += epsilon
         if d == c:
             d = np.nextafter(c, np.inf)
+
+    if _fills_in_place(x, a, b, c, d):
+        return _trapezoid_fill(x, a, b, c, d)
 
     aux1 = (x - a) / (b - a)
     aux2 = (d - x) / (d - c)
