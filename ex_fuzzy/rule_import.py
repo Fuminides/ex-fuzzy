@@ -544,17 +544,21 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         return fired
 
 
-    def _leaf_hits(self, prepared: np.ndarray):
-        """The rule each sample reaches in each source tree, or None when the rules must be evaluated: the model
-        did not come from an exact import of trees, or its rules, inference or inputs are no longer the import's."""
+    def _can_route(self, prepared: np.ndarray) -> bool:
+        """Whether the rules are fired by the source trees' walk: the model came from an exact import of trees, and
+        its rules, inference and inputs are still the import's."""
         router = getattr(self, '_leaf_router', None)
-        if (router is None or prepared.shape[0] == 0 or not router.holds(self.rule_base.get_rules())
-                or self.input_dtype is None or np.dtype(self.input_dtype) != np.float32
-                or self.rule_base.fuzzy_type() != fs.FUZZY_SETS.t1
-                # An interval (-inf, high] does not contain -inf, the walk of a tree does: that sample fires nothing.
-                or prepared.min() == -np.inf):
-            return None
-        return router.hits(prepared)
+        return not (router is None or prepared.shape[0] == 0 or not router.holds(self.rule_base.get_rules())
+                    or self.input_dtype is None or np.dtype(self.input_dtype) != np.float32
+                    or self.rule_base.fuzzy_type() != fs.FUZZY_SETS.t1
+                    # An interval (-inf, high] does not contain -inf, the walk of a tree does: that sample fires nothing.
+                    or prepared.min() == -np.inf)
+
+
+    def _leaf_hits(self, prepared: np.ndarray):
+        """The rule each sample reaches in each source tree, or None when the rules must be evaluated (see
+        :meth:`_can_route`)."""
+        return self._leaf_router.hits(prepared) if self._can_route(prepared) else None
 
 
     def _routes_winners(self) -> bool:
@@ -792,6 +796,13 @@ class OneVsRestRuleClassifier(RuleBasedClassifier):
         self.members = members
         self.classes = classes
         self.member_rule_ = origin
+        # Crisp members: the union's rule ``i`` is rule ``member_rule_[i]`` of its member, with the same conditions
+        # (``_union_rule_base`` copies each ``(low, high)``), so it fires where that rule does. The rules themselves
+        # are kept to tell, at each use, that nobody has replaced one of them since.
+        crisp = all(isinstance(term, fs.intervalFS) for member in members
+                    for variable in member.rule_base.antecedents for term in variable)
+        self._union_basis = (tuple(self.rule_base.get_rules()),
+                             tuple(tuple(member.rule_base.get_rules()) for member in members)) if crisp else None
 
 
     def _positive(self, X) -> np.ndarray:
@@ -841,11 +852,52 @@ class OneVsRestRuleClassifier(RuleBasedClassifier):
         return (kinds.pop() if len(kinds) == 1 else 'member_importance'), values
 
 
+    def _members_hold(self) -> bool:
+        """Whether the union's rules are the members' rules as :meth:`__init__` built them (crisp members, no rule
+        replaced or removed since): the union then fires, column by column, as ``member_rule_`` says its members do."""
+        if getattr(self, '_union_basis', None) is None:
+            return False
+        union_rules, member_rules = self._union_basis
+
+        def same_rules(rules, kept):
+            return len(rules) == len(kept) and all(a is b for a, b in zip(rules, kept))
+        return (same_rules(self.rule_base.get_rules(), union_rules)
+                and all(same_rules(member.rule_base.get_rules(), kept) for member, kept in zip(self.members, member_rules)))
+
+
+    def _union_firing(self, member_matrices: list) -> np.ndarray:
+        """The union's firing matrix from the members': column ``i`` is column ``member_rule_[i, 1]`` of member
+        ``member_rule_[i, 0]``. Crisp strengths are 0.0 and 1.0, copied as they are into a new C-ordered
+        ``(samples, rules)`` float64 array, the layout the rule base's own firing has."""
+        out = np.empty((member_matrices[0].shape[0], len(self.member_rule_)))
+        for k, matrix in enumerate(member_matrices):
+            columns = np.flatnonzero(self.member_rule_[:, 0] == k)
+            out[:, columns] = matrix[:, self.member_rule_[columns, 1]]
+        return out
+
+
     def _firing_of(self, prepared: np.ndarray, firing=None) -> _Firing:
-        """The firing of the union rule base, and of every member on the same inputs (see ``_fire``)."""
-        fired = super()._firing_of(prepared, firing)
-        fired.members = [member._firing_of(prepared) for member in self.members]
+        """The firing of every member on the same inputs and of the union rule base (see ``_fire``), the latter from
+        the members' columns where :meth:`_members_hold`."""
+        members = [member._firing_of(prepared) for member in self.members]
+        if (firing is None and prepared.shape[0] and self.rule_base.get_rules() and self._members_hold()
+                and all(fired.raw.ndim == 2 and fired.raw.dtype == np.float64 and fired.raw is fired.matrix
+                        for fired in members)):
+            matrix = self._union_firing([fired.matrix for fired in members])
+            fired = _Firing(prepared, matrix, matrix)
+        else:
+            fired = super()._firing_of(prepared, firing)
+        fired.members = members
         return fired
+
+
+    def _firing_matrix(self, prepared: np.ndarray) -> np.ndarray:
+        """The union's firing matrix; from the members' routed trees where all of them route (a walk of each tree is
+        cheaper than evaluating every rule), else by evaluating the union's rules."""
+        if (self.rule_base.get_rules() and self._members_hold()
+                and all(member._can_route(prepared) for member in self.members)):
+            return self._union_firing([member._firing_matrix(prepared) for member in self.members])
+        return super()._firing_matrix(prepared)
 
 
     def _positive_of(self, fired: _Firing) -> np.ndarray:
