@@ -1387,8 +1387,22 @@ DEAD_PROCESSES_IN_A_ROW = 3
 
 
 def _dead(holder: dict) -> bool:
-    """Whether a claim was left by a process of this host that has died: only that claim can be taken over."""
+    """Whether a claim was left by a process of this host that has died."""
     return holder.get('host') == platform.node() and not _alive(holder.get('pid'))
+
+
+def _takeable(holder: dict) -> bool:
+    """Whether a claim can be taken over: its process has died, and no living parent is still to settle it.
+
+    The process of an isolated worker records its parent (``parent``): when it dies, the parent runs the unit once
+    more or records it as failed (:func:`settle_unit`), and marks a claim it leaves for the retry ``settled``.
+    Until then another worker leaves the claim alone, so that every death of the unit is counted. A claim with no
+    parent, or whose parent has died too, is taken over as soon as its process is dead.
+    """
+    if not _dead(holder):
+        return False
+    parent = holder.get('parent')
+    return parent is None or bool(holder.get('settled')) or not _alive(parent)
 
 
 def _lock_takeover(claim: Path) -> Path | None:
@@ -1417,18 +1431,22 @@ def _replace_claim(claim: Path, holder: dict) -> None:
         staging.unlink(missing_ok=True)
 
 
-def _claim_holder(attempts: int = 0) -> dict:
+def _claim_holder(attempts: int = 0, parent: int | None = None) -> dict:
     holder = dict(host=platform.node(), pid=os.getpid(), utc=datetime.now(timezone.utc).isoformat())
+    if parent is not None:
+        holder['parent'] = parent
     return dict(holder, attempts=attempts) if attempts else holder
 
 
-def claim_unit(unit: Unit, output_dir: Path) -> bool:
+def claim_unit(unit: Unit, output_dir: Path, parent: int | None = None) -> bool:
     """Take the unit for this process, so that workers sharing ``output_dir`` run each unit once.
 
     A claim is a file created exclusively. A claim left by a process of this host that has died is taken over
     under an exclusive lock, with the holder read again under it and the new claim put in place at once; a
-    worker that does not get the lock leaves the unit alone. A claim of another host is never touched. The
-    number of times a process died holding the unit (``attempts``) is carried over to the new claim.
+    worker that does not get the lock leaves the unit alone. A claim of another host is never touched, nor one
+    whose living parent has still to settle it (:func:`_takeable`). The number of times a process died holding the
+    unit (``attempts``) is carried over to the new claim. ``parent`` is the process id of the isolated worker that
+    started this process, if any.
     """
     path = unit.claim_path(output_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1439,7 +1457,7 @@ def claim_unit(unit: Unit, output_dir: Path) -> bool:
             holder = json.loads(path.read_text())
         except (OSError, json.JSONDecodeError):  # being written by its claimant, or just released
             return False
-        if not _dead(holder):
+        if not _takeable(holder):
             return False
         lock = _lock_takeover(path)
         if lock is None:
@@ -1449,14 +1467,14 @@ def claim_unit(unit: Unit, output_dir: Path) -> bool:
                 holder = json.loads(path.read_text())  # another worker may have taken it over meanwhile
             except (OSError, json.JSONDecodeError):
                 return False
-            if not _dead(holder):
+            if not _takeable(holder):
                 return False
-            _replace_claim(path, _claim_holder(holder.get('attempts', 0)))
+            _replace_claim(path, _claim_holder(holder.get('attempts', 0), parent))
             return True
         finally:
             lock.unlink(missing_ok=True)
     with os.fdopen(descriptor, 'w') as handle:
-        json.dump(_claim_holder(), handle)
+        json.dump(_claim_holder(parent=parent), handle)
     return True
 
 
@@ -1547,7 +1565,7 @@ def settle_unit(info: dict, code: int, seconds: float, attempts: dict) -> str:
             return 'done'
         tries = holder.get('attempts', 0) + 1
         if tries <= UNIT_RETRIES:
-            _replace_claim(claim, dict(holder, attempts=tries))
+            _replace_claim(claim, dict(holder, attempts=tries, settled=True))
             return 'retry'
         _write_failed_result(info, code, seconds)
         claim.unlink(missing_ok=True)
@@ -2209,7 +2227,7 @@ def main(argv=None) -> int:
             skipped(f'{head} skipped: result exists')
             continue
         if options.claim:
-            if not claim_unit(unit, options.output_dir):
+            if not claim_unit(unit, options.output_dir, parent=os.getppid() if options.unit_file else None):
                 skipped(f'{head} skipped: claimed by another worker')
                 continue
             if not options.force and has_result(unit, options.output_dir, options.retry_failed):

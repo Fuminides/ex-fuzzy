@@ -58,6 +58,8 @@ class Grid:
         monkeypatch.setattr(bench, 'environment', lambda: {})
         monkeypatch.setattr(bench, 'run_equal_time_unit', self.run_unit)
         self.alive, self.commands, self.hook = set(), [], None  # a fake process is alive while its call runs
+        self.parent = 4000  # the isolated worker: alive throughout, the parent its children record in their claims
+        self.alive.add(self.parent)
         monkeypatch.setattr(bench, '_alive', lambda pid: pid in self.alive)
         self.monkeypatch = monkeypatch
 
@@ -102,6 +104,7 @@ class Grid:
         self.commands.append(command)
         self.alive.add(pid)
         self.monkeypatch.setattr(os, 'getpid', lambda: pid)
+        self.monkeypatch.setattr(os, 'getppid', lambda: self.parent)
         try:
             code = bench.main(command[3:])
             return -9 if self.last_action == 'ok-then-kill' else code  # ended after its result was written
@@ -114,6 +117,7 @@ class Grid:
         finally:
             self.alive.discard(pid)
             self.monkeypatch.setattr(os, 'getpid', _REAL_GETPID)
+            self.monkeypatch.setattr(os, 'getppid', _REAL_GETPPID)
 
     def results(self):
         found = {}
@@ -127,6 +131,7 @@ class Grid:
 
 
 _REAL_GETPID = os.getpid
+_REAL_GETPPID = os.getppid
 
 
 @pytest.fixture
@@ -280,6 +285,43 @@ def _dead_claim(tmp_path, pid=111, **extra):
     claim.parent.mkdir(parents=True, exist_ok=True)
     claim.write_text(json.dumps(dict(host=platform.node(), pid=pid, utc='x', **extra)))
     return unit, claim
+
+
+@pytest.mark.parametrize('settled, parent_alive, taken', [(False, True, False), (True, True, True), (False, False, True)])
+def test_a_dead_childs_claim_is_left_to_its_living_parent_until_it_is_settled(monkeypatch, tmp_path, settled,
+                                                                               parent_alive, taken):
+    unit, claim = _dead_claim(tmp_path, parent=900, attempts=1, **(dict(settled=True) if settled else {}))
+    monkeypatch.setattr(bench, '_alive', lambda pid: parent_alive and pid == 900)
+    before = claim.read_text()
+    with _as_process(monkeypatch, 333):
+        assert bench.claim_unit(unit, tmp_path) == taken
+    if taken:  # the count is carried over, and the new claim is nobody's to settle yet
+        holder = json.loads(claim.read_text())
+        assert holder['pid'] == 333 and holder['attempts'] == 1 and 'settled' not in holder and 'parent' not in holder
+    else:
+        assert claim.read_text() == before
+    assert [path.name for path in claim.parent.iterdir()] == [claim.name]
+
+
+def test_a_worker_that_meets_a_dead_childs_claim_before_its_parent_settles_it_does_not_run_the_unit(monkeypatch, tmp_path):
+    # Another worker scans the unit between the death of the child and its parent's settling: it must leave the unit,
+    # so that the parent counts the death, runs the unit once more, and records it as failed on the second death.
+    grid = Grid(monkeypatch, tmp_path, {UNITS[1]: ['kill']})
+    unit = bench.Unit(*UNITS[1], 0, 0)
+    settle, tried = bench.settle_unit, []
+
+    def settle_after_another_worker_looked(info, code, seconds, attempts):
+        holder = json.loads(unit.claim_path(tmp_path).read_text())
+        assert holder['parent'] == grid.parent and 'settled' not in holder  # the dead child's claim, not settled
+        with _as_process(monkeypatch, 7777):
+            tried.append(bench.claim_unit(unit, tmp_path))
+        return settle(info, code, seconds, attempts)
+
+    monkeypatch.setattr(bench, 'settle_unit', settle_after_another_worker_looked)
+    assert _isolated(grid) == 1
+    assert tried == [False, False]
+    assert grid.runs == [UNITS[0], UNITS[1], UNITS[1], UNITS[2], UNITS[3]] and grid.claims_seen[1:3] == [0, 1]
+    assert grid.results()[UNITS[1]]['status'] == 'failed' and grid.leftovers() == []
 
 
 def test_two_workers_racing_for_one_dead_claim_leave_one_owner(monkeypatch, tmp_path):
