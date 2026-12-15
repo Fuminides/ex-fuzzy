@@ -500,6 +500,43 @@ class _PathProducts:
         return current
 
 
+class _PruningMemo:
+    """
+    What one run of :meth:`FERL.cost_complexity_pruning` keeps of the tree it prunes, by node name.
+
+    The membership of a node and the labels do not change during the run, so a node's weight and impurity, the impurity of
+    the subtree below it, the number of leaves below it and its complexity measure are each worked out once. Pruning a link
+    turns that node into a leaf and changes nothing but it and its ancestors: :meth:`forget` drops their entries and they
+    are worked out again, from the kept values of their children, when next asked. Every value is the one the recursive
+    definition gives, formed by the same operations in the same order (a subtree's impurity is its children's, added one
+    after the other from 0.0 in the children's order), so the floats are the same to the bit.
+    """
+    __slots__ = ('nodes', 'parent', 'terms', 'subtree', 'leaves', 'alpha')
+
+    def __init__(self, root):
+        self.nodes, self.parent = {}, {}
+        pending = [(root, None)]
+        while pending:
+            node, parent = pending.pop()
+            self.nodes[node['name']] = node
+            self.parent[node['name']] = parent
+            pending.extend((child, node) for child in node.get('children', {}).values())
+        self.terms, self.subtree, self.leaves, self.alpha = {}, {}, {}, {}
+
+    def tracks(self, node):
+        """Whether ``node`` is a node of the tree this memo was made for (a copy with the same name is not)."""
+        return self.nodes.get(node.get('name')) is node
+
+    def forget(self, node):
+        """Drop what depends on the subtree of ``node``: its entries and those of all its ancestors."""
+        while node is not None:
+            name = node['name']
+            self.subtree.pop(name, None)
+            self.leaves.pop(name, None)
+            self.alpha.pop(name, None)
+            node = self.parent.get(name)
+
+
 class _CandidateStatics:
     """
     What a (node, feature, fuzzy set) candidate of the fixed CCI scan has that does not depend on the tree's votes:
@@ -3506,31 +3543,57 @@ class FERL(BaseEstimator, ClassifierMixin):
             return 0.0
         return compute_fuzzy_purity(membership, y, 0.0)
 
+    def _pruning_memo_of(self, node: dict):
+        """The memo of the running pruning if ``node`` belongs to the tree it is pruning, else ``None``."""
+        memo = self.__dict__.get('_pruning_memo')
+        return memo if memo is not None and memo.tracks(node) else None
+
     def _calculate_subtree_impurity(self, node: dict, X: np.array, y: np.array) -> float:
         """Calculate the total weighted impurity of a subtree."""
-        membership = node['existing_membership']
-        node_weight = np.sum(membership)
+        memo = self._pruning_memo_of(node)
+        if memo is not None and node['name'] in memo.subtree:
+            return memo.subtree[node['name']]
 
         if 'children' not in node or not node['children']:
             # Leaf node
-            return node_weight * self._calculate_node_impurity(node, X, y)
+            if memo is None:
+                node_weight, node_impurity = np.sum(node['existing_membership']), self._calculate_node_impurity(node, X, y)
+            else:
+                node_weight, node_impurity = self._node_terms(node, memo, X, y)
+            total_impurity = node_weight * node_impurity
+        else:
+            # Internal node - sum of children impurities
+            total_impurity = 0.0
+            for child in node['children'].values():
+                total_impurity += self._calculate_subtree_impurity(child, X, y)
 
-        # Internal node - sum of children impurities
-        total_impurity = 0.0
-        for child in node['children'].values():
-            total_impurity += self._calculate_subtree_impurity(child, X, y)
-
+        if memo is not None:
+            memo.subtree[node['name']] = total_impurity
         return total_impurity
+
+    def _node_terms(self, node: dict, memo, X: np.array, y: np.array) -> tuple:
+        """The weight (membership sum) of a node and its impurity, worked out once per pruning run."""
+        terms = memo.terms.get(node['name'])
+        if terms is None:
+            terms = memo.terms[node['name']] = (np.sum(node['existing_membership']),
+                                                self._calculate_node_impurity(node, X, y))
+        return terms
 
     def _count_leaves(self, node: dict) -> int:
         """Count the number of leaf nodes in a subtree."""
+        memo = self._pruning_memo_of(node)
+        if memo is not None and node['name'] in memo.leaves:
+            return memo.leaves[node['name']]
+
         if 'children' not in node or not node['children']:
-            return 1
+            total_leaves = 1
+        else:
+            total_leaves = 0
+            for child in node['children'].values():
+                total_leaves += self._count_leaves(child)
 
-        total_leaves = 0
-        for child in node['children'].values():
-            total_leaves += self._count_leaves(child)
-
+        if memo is not None:
+            memo.leaves[node['name']] = total_leaves
         return total_leaves
 
     def _calculate_complexity_measure(self, node: dict, X: np.array, y: np.array) -> float:
@@ -3538,8 +3601,16 @@ class FERL(BaseEstimator, ClassifierMixin):
         if 'children' not in node or not node['children']:
             return float('inf')  # Can't prune a leaf
 
+        memo = self._pruning_memo_of(node)
+        if memo is not None and node['name'] in memo.alpha:
+            return memo.alpha[node['name']]
+
         # Impurity if we prune this subtree (make it a leaf)
-        node_impurity = self._calculate_node_impurity(node, X, y) * np.sum(node['existing_membership'])
+        if memo is None:
+            node_impurity = self._calculate_node_impurity(node, X, y) * np.sum(node['existing_membership'])
+        else:
+            node_weight, node_impurity = self._node_terms(node, memo, X, y)
+            node_impurity = node_impurity * node_weight
 
         # Impurity of the current subtree
         subtree_impurity = self._calculate_subtree_impurity(node, X, y)
@@ -3548,10 +3619,13 @@ class FERL(BaseEstimator, ClassifierMixin):
         leaves_removed = self._count_leaves(node) - 1
 
         if leaves_removed <= 0:
-            return float('inf')
+            alpha = float('inf')
+        else:
+            # Complexity measure (alpha)
+            alpha = (node_impurity - subtree_impurity) / leaves_removed
 
-        # Complexity measure (alpha)
-        alpha = (node_impurity - subtree_impurity) / leaves_removed
+        if memo is not None:
+            memo.alpha[node['name']] = alpha
         return alpha
 
     def _find_weakest_link(self, X: np.array, y: np.array) -> tuple[dict, float]:
@@ -3587,6 +3661,11 @@ class FERL(BaseEstimator, ClassifierMixin):
 
             # Remove children reference
             del node['children']
+
+            # Only this node and its ancestors change what the running pruning has kept
+            memo = self._pruning_memo_of(node)
+            if memo is not None:
+                memo.forget(node)
 
             # Recalculate prediction and probabilities for this new leaf
             membership = node['existing_membership']
@@ -3625,20 +3704,25 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         alpha_sequence = [0.0]  # Start with no pruning
 
-        while True:
-            # Find the weakest link
-            weakest_node, min_alpha = self._find_weakest_link(X, y)
+        # What a node contributes is worked out once for the run (see _PruningMemo), not at every step for every ancestor.
+        self._pruning_memo = _PruningMemo(self._root)
+        try:
+            while True:
+                # Find the weakest link
+                weakest_node, min_alpha = self._find_weakest_link(X, y)
 
-            if weakest_node is None or min_alpha >= alpha:
-                break
+                if weakest_node is None or min_alpha >= alpha:
+                    break
 
-            # Prune the weakest link
-            self._prune_subtree(weakest_node, X, y)
-            alpha_sequence.append(min_alpha)
+                # Prune the weakest link
+                self._prune_subtree(weakest_node, X, y)
+                alpha_sequence.append(min_alpha)
 
-            # Stop if tree becomes just the root
-            if 'children' not in self._root or not self._root['children']:
-                break
+                # Stop if tree becomes just the root
+                if 'children' not in self._root or not self._root['children']:
+                    break
+        finally:
+            self.__dict__.pop('_pruning_memo', None)
 
         return alpha_sequence
 

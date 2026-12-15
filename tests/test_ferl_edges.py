@@ -2232,3 +2232,178 @@ def test_the_coverage_bound_while_growing_does_not_rebuild_the_leaf_rows_from_th
         model = FERL(split_mode=split_mode, n_partitions=3, max_rules=10, min_improvement=-1.0, coverage_threshold=0.05,
                      random_state=0).fit(X, y, patience=10)
         assert model.tree_rules > 3
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Pruning keeps what a node contributes and updates only the ancestors of a pruned link
+
+def _slow_weight_and_impurity(node, y):
+    membership = node["existing_membership"]
+    weight = np.sum(membership)
+    return weight, (0.0 if weight == 0 else ferl_module.compute_fuzzy_purity(membership, y, 0.0))
+
+
+def _slow_subtree_impurity(node, y):
+    """The weighted impurity of the leaves below ``node``, summed child after child from 0.0."""
+    if not node.get("children"):
+        weight, impurity = _slow_weight_and_impurity(node, y)
+        return weight * impurity
+    total = 0.0
+    for child in node["children"].values():
+        total += _slow_subtree_impurity(child, y)
+    return total
+
+
+def _slow_leaves(node):
+    return 1 if not node.get("children") else sum(_slow_leaves(child) for child in node["children"].values())
+
+
+def _slow_alpha(node, y):
+    if not node.get("children"):
+        return np.inf
+    weight, impurity = _slow_weight_and_impurity(node, y)
+    removed = _slow_leaves(node) - 1
+    if removed <= 0:
+        return np.inf
+    return (impurity * weight - _slow_subtree_impurity(node, y)) / removed
+
+
+def _slow_pruning(model, X, y, alpha):
+    """``cost_complexity_pruning`` with every quantity recomputed from the tree at every step: the alphas it returns and
+    the names of the links it prunes, in order."""
+    sequence, pruned = [0.0], []
+    while True:
+        best, best_alpha = None, np.inf
+        stack = [model._root]
+        while stack:                                              # preorder, children in order
+            node = stack.pop()
+            if node.get("children"):
+                node_alpha = _slow_alpha(node, y)
+                if node_alpha < best_alpha:
+                    best, best_alpha = node, node_alpha
+                stack.extend(reversed(list(node["children"].values())))
+        if best is None or best_alpha >= alpha:
+            break
+        pruned.append(best["name"])
+        model._prune_subtree(best, X, y)
+        sequence.append(best_alpha)
+        if not model._root.get("children"):
+            break
+    return sequence, pruned
+
+
+def _pruning_fit(split_mode, metric, max_rules=22, seed=3, **extra):
+    X, y = _gini_data(n=320, seed=seed)
+    model = FERL(split_mode=split_mode, target_metric=metric, n_partitions=3, max_rules=max_rules, min_improvement=-1.0,
+                 random_state=0, **extra).fit(X, y, patience=max_rules)
+    return model, X, y
+
+
+def _pruned_links(model, X, y, alpha):
+    links, original = [], FERL._prune_subtree
+
+    def spy(self, node, X_, y_):
+        links.append(node["name"])
+        return original(self, node, X_, y_)
+
+    FERL._prune_subtree = spy
+    try:
+        sequence = model.cost_complexity_pruning(X, y, alpha)
+    finally:
+        FERL._prune_subtree = original
+    return sequence, links
+
+
+@pytest.mark.parametrize("split_mode, metric, extra", [
+    ("fixed", "purity", {}), ("fixed", "cci", {}), ("learned", "cci", {}), ("fixed", "purity", dict(seed=9, max_rules=40)),
+])
+def test_pruning_gives_what_recomputing_every_quantity_at_every_step_gives(split_mode, metric, extra):
+    model, X, y = _pruning_fit(split_mode, metric, **extra)
+    full_sequence, _ = _slow_pruning(copy.deepcopy(model), X, y, np.inf)
+    assert len(full_sequence) > 3
+    middle = sorted(full_sequence)[len(full_sequence) // 2]
+    for alpha in (np.inf, 0.0, middle, full_sequence[2], -np.inf, -0.1, 1e9):
+        reference = copy.deepcopy(model)
+        expected_sequence, expected_links = _slow_pruning(reference, X, y, alpha)
+        pruned = copy.deepcopy(model)
+        sequence, links = _pruned_links(pruned, X, y, alpha)
+        assert sequence == expected_sequence                       # the floats themselves, not close to them
+        assert [type(a) for a in sequence] == [type(a) for a in expected_sequence]
+        assert links == expected_links
+        assert _tree_state(pruned) == _tree_state(reference)
+    # the same model pruned again, from where the last call left it
+    chained = copy.deepcopy(model)
+    again = copy.deepcopy(model)
+    for alpha in sorted([-0.1, 0.0, middle, np.inf]):
+        assert chained.cost_complexity_pruning(X, y, alpha) == _slow_pruning(again, X, y, alpha)[0]
+        assert _tree_state(chained) == _tree_state(again)
+
+
+def test_pruning_sums_a_subtree_child_after_child():
+    # A node with many children: the order of the additions is part of the result.
+    model, X, y = _pruning_fit("fixed", "purity", max_rules=30, multiway_splits=True)
+    wide = [node for node in model.node_dict_access.values() if len(node.get("children", {})) >= 3]
+    assert wide
+    for node in model.node_dict_access.values():
+        if node.get("children"):
+            assert model._calculate_subtree_impurity(node, X, y) == _slow_subtree_impurity(node, y)
+            assert model._calculate_complexity_measure(node, X, y) == _slow_alpha(node, y)
+    sequence, _ = _pruned_links(copy.deepcopy(model), X, y, np.inf)
+    assert sequence == _slow_pruning(copy.deepcopy(model), X, y, np.inf)[0]
+
+
+def test_pruning_evaluates_the_impurity_of_each_node_once(monkeypatch):
+    model, X, y = _pruning_fit("fixed", "cci", max_rules=24)
+    nodes = len(model.node_dict_access)
+    calls = []
+    real = ferl_module.compute_fuzzy_purity
+    monkeypatch.setattr(ferl_module, "compute_fuzzy_purity", lambda *args, **kwargs: calls.append(1) or real(*args, **kwargs))
+    sequence = model.cost_complexity_pruning(X, y, np.inf)
+    assert len(sequence) > 3
+    assert model.tree_rules == 1
+    assert 0 < len(calls) <= nodes                                 # not once per ancestor and per step
+
+
+def test_a_pruning_run_leaves_nothing_on_the_model(monkeypatch):
+    model, X, y = _pruning_fit("fixed", "purity", max_rules=14)
+    before = sorted(vars(model))
+    copy.deepcopy(model).cost_complexity_pruning(X, y, np.inf)
+    model.cost_complexity_pruning(X, y, 0.0)
+    assert sorted(vars(model)) == before
+    failing = copy.deepcopy(model)
+
+    def explode(self, node, X_, y_):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(FERL, "_prune_subtree", explode)
+    with pytest.raises(RuntimeError, match="stop"):
+        failing.cost_complexity_pruning(X, y, np.inf)
+    assert sorted(vars(failing)) == before
+    # the helpers called on their own (no pruning run) keep nothing either
+    node = next(node for node in model.node_dict_access.values() if node.get("children"))
+    model._calculate_complexity_measure(node, X, y)
+    assert sorted(vars(model)) == before
+
+
+@pytest.mark.parametrize("split_mode, metric, mode", [("fixed", "purity", "soft"), ("fixed", "cci", "hard_gate"),
+                                                      ("learned", "cci", "soft_gate"), ("fixed", "purity", "winner")])
+def test_fit_with_pruning_chooses_what_the_slow_definitions_choose(split_mode, metric, mode):
+    X, y = _gini_data(n=300, seed=8)
+    X_val, y_val = _gini_data(n=160, seed=58)
+    kwargs = dict(split_mode=split_mode, target_metric=metric, prediction_mode=mode, n_partitions=3, max_rules=16,
+                  min_improvement=-1.0, random_state=0)
+    fitted = FERL(**kwargs).fit(X, y)
+    sequence, _ = _slow_pruning(copy.deepcopy(fitted), X, y, np.inf)
+    best = None
+    for alpha in sequence:
+        candidate = copy.deepcopy(fitted)
+        _slow_pruning(candidate, X, y, alpha)
+        score = f1_score(y_val, candidate.predict(X_val), average="macro")
+        if best is None or score > best[1]:
+            best = (alpha, score, candidate)
+    model = FERL(**kwargs)
+    alpha, score = model.fit_with_pruning(X, y, X_val, y_val)
+    assert (alpha, score) == best[:2] and type(alpha) is type(best[0])
+    assert model.tree_rules == best[2].tree_rules
+    assert _tree_state(model) == _tree_state(best[2])
+    np.testing.assert_array_equal(model.predict_proba(X_val), best[2].predict_proba(X_val))
