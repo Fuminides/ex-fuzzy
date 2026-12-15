@@ -1,5 +1,5 @@
 """Faster support and confidence of rules (EVAL-06), the report's single firing (EVAL-07) and the imports of the
-evaluation modules (EVAL-24) give the same numbers as before.
+evaluation modules (EVAL-24, REG-17) give the same numbers as before.
 
 Each test compares with a reference written here from NumPy calls on one rule at a time (the way the evaluator used to
 compute), not with the code under test.
@@ -291,5 +291,21 @@ def test_a_classifier_is_told_from_a_rule_base_without_importing_the_mixin():
         import ex_fuzzy.bootstrapping_test as bt
         assert 'sklearn.base' not in sys.modules and not bt._is_sklearn_classifier(object())
         assert 'sklearn.base' not in sys.modules      # asking did not import it
+    """)
+    assert result.returncode == 0, result.stderr
+
+
+# ------------------------------------------------------------------ REG-17: the regressor's imports
+def test_importing_the_regressor_does_not_load_sklearn_metrics_and_fit_and_score_still_work():
+    result = _run_isolated("""
+        import ex_fuzzy.evolutionary_fit_regression as efr
+        assert 'sklearn.metrics' not in sys.modules, 'sklearn.metrics'
+        assert 'ex_fuzzy.utils' not in sys.modules
+        import numpy as np
+        rng = np.random.default_rng(0)
+        X = rng.uniform(size=(60, 3)); y = X[:, 0] + 0.1 * rng.normal(size=60)
+        model = efr.BaseFuzzyRulesRegressor(nRules=4, nAnts=2).fit(X, y, n_gen=2, pop_size=8, random_state=0)
+        from sklearn.metrics import r2_score
+        assert model.score(X, y) == float(r2_score(y, model.predict(X)))
     """)
     assert result.returncode == 0, result.stderr

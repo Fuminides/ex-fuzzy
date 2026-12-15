@@ -21,12 +21,10 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, RegressorMixin
-from sklearn.metrics import r2_score
 from sklearn.utils.validation import check_is_fitted
 
 from . import fuzzy_sets as fs
 from . import rules
-from . import utils
 from . import evolutionary_backends as ev_backends
 from ._problem import Problem
 
@@ -1655,6 +1653,8 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
             )
 
         if self.linguistic_variables is None:
+            from . import utils
+
             linguistic_variables = utils.construct_partitions(
                 X_values,
                 fz_type_studied=self.fuzzy_type,
@@ -1738,6 +1738,8 @@ class BaseFuzzyRulesRegressor(RegressorMixin, BaseEstimator):
 
     def score(self, X, y) -> float:
         """Return the coefficient of determination of the predictions."""
+        from sklearn.metrics import r2_score  # only scoring needs it: importing the module does not load sklearn.metrics
+
         prediction = self.predict(X)
         target = _as_1d_float_array(y, expected_samples=prediction.shape[0])
         return float(r2_score(target, prediction))
