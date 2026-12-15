@@ -308,3 +308,89 @@ def test_evidence_with_blocks_and_a_firing_handed_in_is_the_same_in_every_pass_l
                 if entries is None:
                     assert alone == first
         monkeypatch.undo()
+
+
+# ------------------------------------------------------------------------------------------------------------
+# PROT-10: the refits of the null calibration share their firing and the prepared inputs
+# ------------------------------------------------------------------------------------------------------------
+
+def _refits(X, y, kinds, seed=0):
+    from ex_fuzzy import fuzzy_sets as fs, utils
+    from sklearn.ensemble import GradientBoostingClassifier
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    labels = [rp.permuted_labels(y, seed + b) for b in range(len(kinds))]
+    models = []
+    for kind, shuffled in zip(kinds, labels):
+        if kind == 'tree':
+            models.append(DecisionTreeClassifier(max_leaf_nodes=8, random_state=0).fit(X, shuffled))
+        elif kind == 'snapped':
+            models.append(ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, shuffled), X=X,
+                                         y=shuffled, partitions=partitions))
+        else:
+            models.append(GradientBoostingClassifier(n_estimators=3, max_depth=2, random_state=0).fit(X, shuffled))
+    return models, labels
+
+
+def _null_calibration_by_definition(model, X, y, null_models, null_labels, alpha, n_permutations, random_state):
+    """The calibration as it was written: each refit's evidence and its prediction, each firing the rules on its own."""
+    from sklearn.metrics import balanced_accuracy_score
+    model = ri.as_rule_classifier(model)
+    rng = np.random.default_rng(random_state)
+    naive = rp.rule_evidence(model, X, y, alpha=alpha, n_permutations=n_permutations, random_state=rng)
+    null_max, null_found, null_accuracy = [], [], []
+    for null_model, labels in zip(null_models, null_labels):
+        null_model = ri.as_rule_classifier(null_model)
+        evidence = rp.rule_evidence(null_model, X, labels, alpha=alpha, n_permutations=n_permutations, random_state=rng)
+        null_max.append(evidence['max_z'])
+        null_found.append(evidence['n_significant'])
+        null_accuracy.append(float(balanced_accuracy_score(labels, null_model.predict(X))))
+    return naive, null_max, null_found, null_accuracy, rng.bit_generator.state
+
+
+@pytest.mark.parametrize('blocks', [False, True])
+@pytest.mark.parametrize('kinds', [('tree', 'tree', 'tree'), ('snapped', 'snapped'), ('tree', 'snapped', 'boosting', 'tree')])
+def test_null_calibration_gives_what_each_refit_gives_alone(wine, monkeypatch, kinds, blocks):
+    X, y = wine
+    model = ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y))
+    null_models, null_labels = _refits(X, y, kinds)
+    if blocks:  # blocks of 25 samples: the refits fire block by block, as before
+        monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 8 * 4 * 25)
+    naive, null_max, null_found, null_accuracy, state = _null_calibration_by_definition(
+        model, X, y, null_models, null_labels, 0.05, 29, np.random.default_rng(3))
+    stream = np.random.default_rng(3)
+    got = rp.null_calibration(model, X, y, null_models, null_labels, n_permutations=29, random_state=stream)
+    assert stream.bit_generator.state == state
+    assert got['null_max_z'] == null_max and got['null_n_naive_significant'] == null_found
+    assert got['null_balanced_accuracy'] == null_accuracy
+    assert {key: value for key, value in got['naive'].items() if key != 'rules'} == \
+        {key: value for key, value in naive.items() if key != 'rules'}
+    assert [{k: v for k, v in row.items() if k != 'calibrated_p_value'} for row in got['naive']['rules']] == naive['rules']
+
+
+def test_the_refits_fire_once_and_read_their_inputs_once_for_each_dtype(wine, monkeypatch):
+    X, y = wine
+    model = ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y))
+    null_models, null_labels = _refits(X, y, ('tree', 'tree', 'snapped', 'snapped', 'boosting'))
+    null_models = [ri.as_rule_classifier(m) for m in null_models]
+    for member in null_models + [model]:
+        monkeypatch.setattr(member, '_leaf_router', None)  # rules evaluated as rules
+    firings, prepared = [], []
+    fire, inputs = rl.MasterRuleBase.compute_firing_strengths, ri.RuleBasedClassifier._inputs
+    monkeypatch.setattr(rl.MasterRuleBase, 'compute_firing_strengths',
+                        lambda self, *a, **k: firings.append(1) or fire(self, *a, **k))
+    monkeypatch.setattr(ri.RuleBasedClassifier, '_inputs', lambda self, X: prepared.append(1) or inputs(self, X))
+    rp.null_calibration(model, X, y, null_models, null_labels, n_permutations=19, random_state=0)
+    # The model: its evidence, then its prediction. Each refit: one firing. Inputs: the model's evidence block, one
+    # array for the float32 refits (trees and boosting) and one for the others, and the model's prediction.
+    assert len(firings) == 2 + len(null_models)
+    assert len(prepared) == 1 + 2 + 1
+
+
+def test_null_calibration_rejects_what_the_evidence_rejects_before_it_fires_a_refit(wine):
+    X, y = wine
+    model = ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y))
+    null_models, null_labels = _refits(X, y, ('tree', 'tree'))
+    with pytest.raises(ValueError, match='X has 178 samples and y 177'):
+        rp.null_calibration(model, X, y, null_models, [null_labels[0], null_labels[1][:-1]])
+    with pytest.raises(ValueError, match='alpha'):
+        rp.null_calibration(model, X, y, null_models, null_labels, alpha=2.0)
