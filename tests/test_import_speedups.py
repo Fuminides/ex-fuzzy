@@ -198,3 +198,104 @@ def test_a_snapped_tree_import_has_the_rules_of_the_definition():
     model = ri.import_tree(tree, X=X, partitions=partitions)
     got = {tuple(rule.antecedents) for rule in model.rule_base.get_rules()}
     assert got == expected and len(expected) > 3
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-07 (a): the terms of a fuzzy import are keyed by a tuple, merged exactly when their saved text is equal
+# ------------------------------------------------------------------------------------------------------------
+
+def _text_key(fuzzy_set):
+    """The key as it was: the saved text of the set without its name."""
+    from ex_fuzzy import persistence
+    return persistence._exact_set_line(fuzzy_set).split(';', 1)[1]
+
+
+def _pool():
+    from ex_fuzzy import fuzzy_sets as fs
+    nan, inf = float('nan'), float('inf')
+    ramps = [fs.rampFS(name, center, h, direction)
+             for name in ('r', 'a;b', 'c;b', ';', 'x;')
+             for center, h in ((0.0, 1.0), (-0.0, 1.0), (1.0, 0.5), (1.0, 0.5000000000000001), (1e-310, 2.0))
+             for direction in ('below', 'above')]
+    support = [fs.supportFS('s', low, high, margin) for low in (0.0, -0.0, 1.0) for high in (2.0, 2.5)
+               for margin in (0.5, 0.25)]
+    interval = [fs.intervalFS('i', low, high) for low in (-0.0, 0.0, -inf, 0.5) for high in (1.0, inf, 2.0)]
+    category = [fs.categoricalFS('c', value) for value in (0, 0.0, -0.0, 3, 3.0, np.float32(3.0), True, nan, -nan)]
+    plain = [fs.FS('t', [0.0, 1.0, 2.0, 3.0], domain) for domain in ([0.0, 5.0], [0.0, 6.0], None, [])]
+    plain += [fs.gaussianFS('g', params, [-3.0, 3.0]) for params in ([0.0, 1.0], [-0.0, 1.0], [nan, 1.0], [0.1, 1.0])]
+    plain += [fs.triangularFS('tr', [0.0, 0.5, 1.0], [-2.0, 2.0]), fs.triangularFS('tr', [-0.0, 0.5, 1.0], [-2.0, 2.0])]
+    products = [fs.productFS(name, factors) for name in ('p', 'q;r')
+                for factors in ([ramps[0]], [ramps[0], ramps[2]], [ramps[2], ramps[0]], [ramps[1], ramps[2]],
+                                [ramps[0], support[0]], [support[0], interval[0]], [fs.productFS('n', [ramps[0], ramps[2]])],
+                                [ramps[0], ramps[2], support[1]], [category[1]], [category[2]], [plain[0], ramps[0]])]
+    return ramps + support + interval + category + plain + products
+
+
+def test_term_keys_are_equal_exactly_when_the_saved_texts_are():
+    pool = _pool()
+    texts, keys = [_text_key(item) for item in pool], [ri._term_key(item) for item in pool]
+    equal_texts = 0
+    for i in range(len(pool)):
+        for j in range(len(pool)):
+            same_text, same_key = texts[i] == texts[j], keys[i] == keys[j]
+            assert same_text == same_key, (i, j, texts[i], texts[j], keys[i], keys[j])
+            if same_key:
+                assert hash(keys[i]) == hash(keys[j])
+            equal_texts += same_text and i != j
+    assert equal_texts > 20 and len(set(texts)) > 60  # many distinct terms and many equal ones
+
+
+def test_term_keys_tell_a_negative_zero_from_a_zero_and_join_every_nan():
+    from ex_fuzzy import fuzzy_sets as fs
+    nan = float('nan')
+    assert ri._term_key(fs.intervalFS('a', 0.0, 1.0)) != ri._term_key(fs.intervalFS('a', -0.0, 1.0))
+    assert ri._term_key(fs.intervalFS('a', 0.0, 1.0)) == ri._term_key(fs.intervalFS('b', 0.0, 1.0))
+    assert ri._term_key(fs.categoricalFS('a', nan)) == ri._term_key(fs.categoricalFS('b', -nan))
+    assert ri._term_key(fs.categoricalFS('a', 1)) == ri._term_key(fs.categoricalFS('a', 1.0))
+
+
+def test_term_keys_raise_what_the_saved_text_raises():
+    from ex_fuzzy import fuzzy_sets as fs
+
+    class Odd(fs.FS):
+        pass
+
+    for odd in (fs.categoricalFS('c', 'red'), Odd('o', [0.0, 1.0, 2.0, 3.0], [0.0, 4.0]),
+                fs.productFS('p', [fs.rampFS('r', 0.0, 1.0), fs.categoricalFS('c', 'red')]),
+                fs.productFS('p', [Odd('o', [0.0, 1.0, 2.0, 3.0])])):
+        with pytest.raises(ValueError) as wanted:
+            _text_key(odd)
+        with pytest.raises(ValueError) as got:
+            ri._term_key(odd)
+        assert str(got.value) == str(wanted.value)
+
+
+def _fuzzy_rules(*sets):
+    return [({0: fuzzy_set}, np.array([1.0, 0.0] if index % 2 == 0 else [0.2, 0.8])) for index, fuzzy_set in enumerate(sets)]
+
+
+def test_rules_that_differ_only_in_the_sign_of_a_zero_keep_their_own_terms():
+    from ex_fuzzy import fuzzy_sets as fs
+    rules = _fuzzy_rules(fs.rampFS('a', 0.0, 1.0), fs.rampFS('b', -0.0, 1.0), fs.rampFS('c', 0.0, 1.0),
+                         fs.rampFS('d', -0.0, 1.0), fs.rampFS('e', 0.5, 1.0))
+    model = ri.additive_fuzzy_rule_classifier(rules, 2)
+    assert len(model.rule_base.antecedents[0]) == 3  # 0.0, -0.0 and 0.5; 'c' and 'd' joined 'a' and 'b'
+    assert model.complexity()['n_rules'] == 3
+
+
+def test_a_fuzzy_import_equals_the_one_keyed_by_the_saved_text(monkeypatch):
+    from ex_fuzzy import fuzzy_sets as fs
+    from ex_fuzzy.ferl_deep import DeepFERL
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(250, 4))
+    y = (X[:, 0] + X[:, 1] * X[:, 2] > 0).astype(int) + (X[:, 3] > 0.5)
+    model = DeepFERL(random_state=0, max_depth=5, min_leaf_w=2.0, n_boot=4, criterion='gini').fit(X, y)
+    # (the import renames the sets it is given when two terms of a variable share a name: a fresh pool for each build)
+    for build in (lambda: ri.import_deep_ferl(model),
+                  lambda: ri.additive_fuzzy_rule_classifier(_fuzzy_rules(*_pool()[:40]), 3)):
+        got = ri.save_rule_classifier(build())
+        monkeypatch.setattr(ri, '_term_key', _text_key)
+        want = ri.save_rule_classifier(build())
+        monkeypatch.undo()
+        assert got == want
+    assert len(ri.import_deep_ferl(model).rule_base.get_rules()) > 8
