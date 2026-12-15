@@ -1165,6 +1165,53 @@ def _unclipped(fuzzy_set) -> fs.FS:
     return fuzzy_set if isinstance(fuzzy_set, _UNCLIPPED_SETS) else fs.productFS(fuzzy_set.name, [fuzzy_set])
 
 
+def _float_key(value):
+    """``float(value)`` as a dictionary key that is equal to another exactly when ``repr(float(...))`` is: -0.0 is not
+    0.0 and every NaN is the same."""
+    value = float(value)
+    if value == 0.0:
+        return '-0.0' if math.copysign(1.0, value) < 0 else 0.0
+    return value if value == value else 'nan'
+
+
+def _factor_key(fuzzy_set) -> tuple:
+    """What :func:`ex_fuzzy.persistence._factor_text` prints for one set, as a tuple of its kind and every parameter."""
+    if isinstance(fuzzy_set, fs.rampFS):
+        if fuzzy_set.direction in fs.rampFS.DIRECTIONS:
+            return ('ramp', _float_key(fuzzy_set.center), _float_key(fuzzy_set.h), fuzzy_set.direction)
+    elif isinstance(fuzzy_set, fs.supportFS):
+        return ('support', _float_key(fuzzy_set.low), _float_key(fuzzy_set.high), _float_key(fuzzy_set.margin))
+    elif isinstance(fuzzy_set, fs.intervalFS):
+        return ('interval', _float_key(fuzzy_set.low), _float_key(fuzzy_set.high))
+    elif isinstance(fuzzy_set, fs.categoricalFS):
+        if isinstance(fuzzy_set.category, (int, float, np.number)):
+            return ('cat', _float_key(fuzzy_set.category))
+    elif type(fuzzy_set) in _PLAIN_KINDS:
+        domain = () if fuzzy_set.domain is None else tuple(_float_key(value) for value in fuzzy_set.domain)
+        return (_PLAIN_KINDS[type(fuzzy_set)], tuple(_float_key(value) for value in fuzzy_set.membership_parameters),
+                domain)
+    # A set the text format cannot hold raises here, with its own message; anything else is keyed by its text.
+    return ('text', persistence._factor_text(fuzzy_set))
+
+
+_PLAIN_KINDS = {fs.gaussianFS: 'gauss', fs.triangularFS: 'tri', fs.FS: 'trap'}
+
+
+def _term_key(fuzzy_set) -> tuple:
+    """
+    Two sets have the same key exactly when ``persistence._exact_set_line`` prints the same text for them once their
+    names are left out (the text of the sets is what they were merged by): the same kind and parameters, floats told
+    apart as their ``repr`` does. It is a tuple, not that text, which formats every parameter of every factor.
+    """
+    if isinstance(fuzzy_set, fs.productFS):
+        body = ('product',) + tuple(_factor_key(factor) for factor in fuzzy_set.factors)
+    else:
+        body = _factor_key(fuzzy_set)
+    name = f'{fuzzy_set.name}'
+    # The text is cut at the first ';', which is the name's own if the name has one: what follows it is part of the key.
+    return ('named', name.partition(';')[2], body) if ';' in name else body
+
+
 def additive_fuzzy_rule_classifier(weighted_rules: list, n_features: int, classes=None, link: str = 'normalize',
                                    intercept=None, feature_names: list = None, input_dtype=None,
                                    rule_format: str = 'auto') -> RuleBasedClassifier:
@@ -1214,7 +1261,7 @@ def additive_fuzzy_rule_classifier(weighted_rules: list, n_features: int, classe
                 raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
             fuzzy_set = _unclipped(fuzzy_set)
             # The saved text without the name: two sets that compute the same are one term.
-            key = persistence._exact_set_line(fuzzy_set).split(';', 1)[1]
+            key = _term_key(fuzzy_set)
             terms[feature].setdefault(key, fuzzy_set)
             keyed[feature] = key
         if not keyed:
