@@ -377,8 +377,8 @@ log), *decision* (waits for the maintainer).
 | [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | exact, not faster: dropped |
 | [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | done |
 | [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | done (with GA-13) |
-| [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | open |
-| [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | open |
+| [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | reduced by GA-06, EVAL-26, EVAL-01 and EVAL-02 (a finalisation on credit-g takes a third of the time); still charged |
+| [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | done |
 | [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | (a) and (b) done; (c), custom losses, for sign-off |
 | [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | done |
 | [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | done for the built-in objective; custom losses for sign-off (exact only while a loss does not edit what it is handed) |
@@ -425,7 +425,7 @@ log), *decision* (waits for the maintainer).
 | [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | done (with GA-13) |
 | [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | done (with GA-13) |
 | [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | done |
-| [RULES-04](speedup_audit/rules_sets.md) | bit-identical | measured | Finalization fuzzifies every feature although the rules use a few | open |
+| [RULES-04](speedup_audit/rules_sets.md) | bit-identical | measured | Finalization fuzzifies every feature although the rules use a few | done (as EVAL-26) |
 | [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | exact, not faster: dropped |
 | [RULES-06](speedup_audit/rules_sets.md) | bit-identical | measured | Rule text rebuilds the list of all term names for every condition | done |
 | [RULES-07](speedup_audit/rules_sets.md) | bit-identical | measured | `_winning_rules` reads the association matrix twice | exact, not faster: dropped (at most 1.9% of a predict) |
@@ -467,16 +467,16 @@ log), *decision* (waits for the maintainer).
 | [IMP-09](speedup_audit/protocol.md) | bit-identical | code reading | snapping recomputes a variable's memberships for each distinct interval, though they do not depend on it | open |
 | [IMP-10](speedup_audit/protocol.md) | bit-identical | measured | small per-rule and per-tree overheads of the exact importers | open |
 | [ADAPT-01](speedup_audit/protocol.md) | bit-identical | measured, code reading | per-test and per-condition overheads of the importers | open |
-| [EVAL-01](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence are reduced 6 times per finalization; once is enough | open |
-| [EVAL-02](speedup_audit/evaluation.md) | bit-identical | measured | per-rule accuracy calls sklearn once per rule and computes the winners twice | open |
-| [EVAL-03](speedup_audit/evaluation.md) | bit-identical | measured | finalization fires the rule base 3 times and copies X; 1 firing is enough | open |
-| [EVAL-26](speedup_audit/evaluation.md) | bit-identical | measured | on wide data, finalization fuzzifies every feature for rules that use a few (call site, cross-reference) | open |
+| [EVAL-01](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence are reduced 6 times per finalization; once is enough | done (survivors' weights kept for Type-1 only) |
+| [EVAL-02](speedup_audit/evaluation.md) | bit-identical | measured | per-rule accuracy calls sklearn once per rule and computes the winners twice | done |
+| [EVAL-03](speedup_audit/evaluation.md) | bit-identical | measured | finalization fires the rule base 3 times and copies X; 1 firing is enough | the copy of X and one firing done (GA-06); handing the survivors' firing to the scope exact, 1.01x to 1.02x: dropped |
+| [EVAL-26](speedup_audit/evaluation.md) | bit-identical | measured | on wide data, finalization fuzzifies every feature for rules that use a few (call site, cross-reference) | done |
 | [EVAL-27](speedup_audit/evaluation.md) | bit-identical | measured | Type-2 rule bases fire through a kernel that costs rules x features, not conditions (cross-reference) | open |
-| [EVAL-04](speedup_audit/evaluation.md) | bit-identical | measured | the object fallback evaluates every candidate three times over | open |
+| [EVAL-04](speedup_audit/evaluation.md) | bit-identical | measured | the object fallback evaluates every candidate three times over | the built-in objective runs in a scope since GA-08; `mcc_loss` and `score_rulebase_objects` not done (other files); the rest exact, not faster on a fit: dropped |
 | [EVAL-05](speedup_audit/evaluation.md) | bit-identical | measured | bootstrap intervals fire the model once per draw and hold every resampled copy of X | done |
 | [EVAL-06](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence loops rebuild the class mask per rule; the grouped kernel exists | open |
 | [EVAL-07](speedup_audit/evaluation.md) | bit-identical | grid record, code reading | `rule_report` asks the evaluator for firing it already has (cross-reference) | open |
-| [EVAL-08](speedup_audit/evaluation.md) | bit-identical | code reading | small per-call waste | open |
+| [EVAL-08](speedup_audit/evaluation.md) | bit-identical | code reading | small per-call waste | exact, not faster on a fit: dropped |
 | [EVAL-09](speedup_audit/evaluation.md) | bit-identical | measured | the original prediction is recomputed r + 1 times per test and per rule | done |
 | [EVAL-10](speedup_audit/evaluation.md) | bit-identical | measured | column tests copy X, permute unused columns and re-fuzzify on every draw | done |
 | [EVAL-11](speedup_audit/evaluation.md) | method change | code reading | rule-wise column test draws a fresh set of permuted datasets per rule (method change) | decision |
@@ -610,6 +610,11 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | FERL-23 | 34db7b6 | Against a8aa72f on HEAD plus the commit: 335 of 335 partition cases, the MDLP fits. | `learn_partitions_mdlp` 0.99x to 1.08x continuous, 1.59x binary, 2.88x tied, 2.44x to 2.82x heloc and MIC. |
 | 2026-12-15 | FERL-18 | 0af354e | 125 of 125 fits, the bound compared on 1,833 calls. | With coverage_threshold=0.05: fixed CCI 1.27x to 1.30x, Gini on credit-g 15.6x; default threshold 0.99x (not computed). |
 | 2026-12-15 | FERL-16 | a5ff30f | 116 of 116 pruning cases; the FERL battery, 81 slices. | `fit_with_pruning`, 60 leaves: 19.2x learned, 6.0x fixed CCI. |
+| 2026-12-15 | GA-06 | ccc8fe8 | `fin_identity.py` against 27242fd on HEAD plus the commit: 45 cases (whole fits, every incumbent and Pareto member, exact float types). | Per finalisation 1.01x to 1.02x: one copy of X fewer per finalised model. |
+| 2026-12-15 | EVAL-26, RULES-04 | 62eecd5 | 72 cases (sparse, ordinal, NSGA-II, categorical, 300 to 1,500 features). | Finalisation on 600 x 1,500: 1.87x Type-1, 1.97x Type-2; credit-g 1.00x. |
+| 2026-12-15 | EVAL-01 | 3aea1ca | 65 cases; survivors' weights bit-equal on 400 random Type-1 rule bases up to n = 9,001 (Type-2: 1 of 338 differs at n = 8,193, so it is weighted again). | 1.05x to 1.09x per finalisation. |
+| 2026-12-15 | EVAL-02 | db2fdaf | 1,800 evaluator runs old against new, the fit groups; on the wave's last state `eval_verify` against d0b099f (1,121 cases), `ga_verify`, `ga_identity` (139), `ga2_identity` (60), inference fits: all identical. | Per finalisation 2.77x (credit-g), 1.50x (heloc), 1.26x (wide); whole anytime fit on credit-g with the wave 1.33x. |
+| 2026-12-15 | EVAL-03 (seeding), EVAL-04, EVAL-08 | not committed | Exact (snapshots `65-EVAL-03`, `66-EVAL-04`). | 1.01x to 1.02x per finalisation and 1.00x on a fit; EVAL-04/08 not faster on a fit path: dropped. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:

@@ -126,6 +126,21 @@ Performance
     7.8 with 200).
   - ``RuleMineClassifier`` and ``RuleFineTuneClassifier`` score a selection from the columns of one firing of
     the rule pool (2.97 times faster per candidate, a fit 1.64, 1.24 with Type-2 sets).
+- **Genetic search, finalisation** (what the chosen candidate, every recorded incumbent and every Pareto-front
+  member go through before they become a fitted model). The rule weights, accuracies, ``mcc``, ``acc``,
+  probability weights and predictions are identical to the bit. On credit-g it takes a third of the time, on
+  heloc 0.6 of it, and a whole 20-generation anytime fit on credit-g is 1.33 times faster:
+
+  - A finalised model's evaluator keeps the training array the classifier keeps, not a copy of its own. This
+    saves one copy of the data per Pareto-front member and per incumbent.
+  - With searched partitions only the features the rules read are fuzzified (1.9 to 2.0 times faster on 1,500
+    features).
+  - Support and confidence are reduced once per finalisation instead of six times. The weights of a Type-1 rule
+    that survives pruning are kept rather than computed again (a Type-2 rule is weighted again: summing an
+    interval pair depends on the other rules).
+  - Each rule's accuracy is counted from the winning rules found once, not with one scikit-learn call per rule
+    (2.8 times faster on credit-g). ``evalRuleBase.classification_eval`` and ``add_full_evaluation`` take
+    ``weights_done`` (default ``False``) for a caller that has just weighted the rules.
 - **BaseFuzzyRulesRegressor** (genetic search), scoring of a candidate. Every score, the search, the fitted
   model and its predictions are identical to the bit, and so is the PyTorch objective:
 
