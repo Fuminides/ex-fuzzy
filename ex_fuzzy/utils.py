@@ -14,6 +14,8 @@ Main Components:
 These utilities are essential for creating well-distributed fuzzy partitions and
 preparing data for fuzzy system operations.
 """
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 
@@ -439,6 +441,61 @@ def gt2_fuzzy_partitions_dataset(x0: np.array, resolution_exp:int=2, n_partition
     return res
 
 
+#: Rows tested before the columns of a numeric array are read in full, and elements per block of columns read in full.
+_MASK_PREFIX_ROWS = 64
+_MASK_BLOCK_ELEMENTS = 1 << 20
+
+
+def _distinct_values(values: np.ndarray) -> np.ndarray:
+    """Number of distinct non-NaN values of each column of the 2-D array ``values`` (0.0 and -0.0 are one value, as
+    in ``pandas.Series.nunique``)."""
+    ordered = np.sort(values, axis=0)             # NaN sorts last, so the non-NaN values of a column come first
+    if ordered.dtype.kind != 'f':
+        return 1 + np.count_nonzero(ordered[1:] != ordered[:-1], axis=0)
+    valid = ~np.isnan(ordered)
+    return valid[0].astype(int) + np.count_nonzero((ordered[1:] != ordered[:-1]) & valid[1:], axis=0)
+
+
+def _whole_columns(values: np.ndarray) -> np.ndarray:
+    """Columns of the 2-D numeric array ``values`` whose non-NaN values all satisfy ``floor(x) == x`` (infinities do)."""
+    if values.dtype.kind != 'f':
+        return np.ones(values.shape[1], dtype=bool)
+    return ~np.any((np.floor(values) != values) & ~np.isnan(values), axis=0)
+
+
+def _numeric_categorical_mask(X: np.ndarray, max_unique_numeric: int) -> Optional[np.ndarray]:
+    """
+    :func:`detect_categorical_mask` of a 2-D integer or float32 / float64 array without building a DataFrame, or None
+    for any other array (booleans, objects, strings, dates...), which the pandas route reads.
+
+    Only a column whose non-NaN values are all whole numbers and take at most ``max_unique_numeric`` different
+    values can be categorical, so the first rows are tested for both conditions, and only the columns that pass
+    are read in full, a block of columns at a time (counting and comparing values are order-safe: the mask is
+    made of integers).
+    """
+    if X.ndim != 2 or X.dtype.kind not in 'iuf' or not X.dtype.isnative or X.dtype.itemsize not in (1, 2, 4, 8) or X.dtype == np.float16:
+        return None
+    n_rows, n_columns = X.shape
+    mask = np.zeros(n_columns, dtype=int)
+    if n_rows == 0 or n_columns == 0:
+        return mask
+    prefix = X[:_MASK_PREFIX_ROWS]
+    candidates = np.flatnonzero(_whole_columns(prefix) & (_distinct_values(prefix) <= max_unique_numeric))
+    step = max(1, _MASK_BLOCK_ELEMENTS // n_rows)
+    for first in range(0, len(candidates), step):
+        chosen = candidates[first:first + step]
+        block = X[:, chosen]
+        whole = _whole_columns(block)
+        chosen, block = chosen[whole], block[:, whole]
+        if not len(chosen):
+            continue
+        counts = _distinct_values(block)
+        if block.dtype.kind == 'f':
+            counts = np.where(np.isnan(block).all(axis=0), 0, counts)    # a column of NaNs has no values: not categorical
+        mask[chosen] = np.where(counts <= max_unique_numeric, counts, 0)
+    return mask
+
+
 def detect_categorical_mask(X, max_unique_numeric: int = 5) -> np.array:
     """
     Detect which variables of a dataset should be treated as categorical.
@@ -464,7 +521,14 @@ def detect_categorical_mask(X, max_unique_numeric: int = 5) -> np.array:
         Missing values are ignored when counting categories, so a variable is
         never categorical because of its NaNs alone.
     """
-    frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(np.asarray(X))
+    if isinstance(X, pd.DataFrame):
+        frame = X
+    else:
+        X = np.asarray(X)
+        mask = _numeric_categorical_mask(X, max_unique_numeric)
+        if mask is not None:
+            return mask
+        frame = pd.DataFrame(X)
     # A frame built from an object array carries no per column dtype yet.
     frame = frame.infer_objects()
     mask = np.zeros(frame.shape[1], dtype=int)
