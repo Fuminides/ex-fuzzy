@@ -454,6 +454,8 @@ class MixtureObjective:
         self.threshold = threshold
         self.cache = {}
         self.fits = 0
+        #: The memo key of the rule base ``score`` was last given.
+        self.last_key = None
 
     def _memo_key(self, rule_base, tolerance, alpha, beta) -> bytes:
         """
@@ -489,7 +491,7 @@ class MixtureObjective:
         from . import fuzzy_sets as fs
         from ._fitness import score_rulebase
 
-        key = self._memo_key(rule_base, tolerance, alpha, beta)
+        key = self.last_key = self._memo_key(rule_base, tolerance, alpha, beta)
         if key in self.cache:
             return self.cache[key]
         n_classes = len(rule_base.get_rulebases())

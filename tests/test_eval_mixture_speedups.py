@@ -1,5 +1,5 @@
-"""Faster support and confidence of rules (EVAL-06), the report's single firing (EVAL-07) and the imports of the
-evaluation modules (EVAL-24, REG-17) give the same numbers as before.
+"""Faster support and confidence of rules (EVAL-06), the report's single firing (EVAL-07), the imports of the
+evaluation modules (EVAL-24, REG-17), and the rule-mixture search (REG-20) give the same numbers as before.
 
 Each test compares with a reference written here from NumPy calls on one rule at a time (the way the evaluator used to
 compute), not with the code under test.
@@ -309,3 +309,190 @@ def test_importing_the_regressor_does_not_load_sklearn_metrics_and_fit_and_score
         assert model.score(X, y) == float(r2_score(y, model.predict(X)))
     """)
     assert result.returncode == 0, result.stderr
+
+
+# ------------------------------------------- REG-20: a chromosome the search decoded before is not decoded again
+class _StubObjective:
+    """What ``_MixtureSearchProblem._evaluate`` reads of a ``MixtureObjective``: ``score``, ``cache``, ``last_key``."""
+
+    def __init__(self):
+        self.cache, self.scored, self.last_key = {}, [], None
+
+    def score(self, rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+        self.last_key = rule_base[0]              # the rule base's memo key: its first field
+        self.scored.append(rule_base)
+        if self.last_key not in self.cache:
+            self.cache[self.last_key] = float(len(self.cache))
+        return self.cache[self.last_key]
+
+
+class _StubProblem:
+    """Binds the real ``_evaluate`` to a problem whose decoder maps the chromosome ``[a, b, ...]`` to ``('a', ...)``."""
+
+    def __init__(self, genotypes):
+        import types
+        self.mixture_objective, self._mixture_genotypes = _StubObjective(), genotypes
+        self.decoded = []
+        self.X = self.y = self._precomputed_truth = None
+        self.tolerance, self.alpha_, self.beta_, self.fuzzy_type = 0.0, 0.0, 0.0, None
+        from ex_fuzzy.evolutionary_fit import _MixtureSearchProblem
+        self._evaluate = types.MethodType(_MixtureSearchProblem._evaluate, self)
+
+    def _construct_ruleBase(self, x, fuzzy_type):
+        self.decoded.append(np.asarray(x).tobytes())
+        return (f'rb{int(np.asarray(x)[0]) // 10}', x.tobytes())   # chromosomes of one tens digit decode to one rule base
+
+    def _objectives(self, score):
+        return score
+
+    def evaluate(self, x):
+        out = {}
+        self._evaluate(np.asarray(x), out)
+        return out['F']
+
+
+def _genotype_memo():
+    from ex_fuzzy._fitness import _FitnessCache
+    return _FitnessCache(100, 1 << 20)
+
+
+def test_a_repeated_chromosome_is_neither_decoded_nor_scored_again():
+    problem = _StubProblem(_genotype_memo())
+    first = problem.evaluate([1.0, 2.0, 3.0])
+    assert problem.evaluate([1.0, 2.0, 3.0]) == first
+    assert len(problem.decoded) == 1 and len(problem.mixture_objective.scored) == 1
+    # another chromosome of the same rule base: decoded, and its score comes from the objective's memo
+    assert problem.evaluate([2.0, 2.0, 3.0]) == first
+    assert len(problem.decoded) == 2 and len(problem.mixture_objective.scored) == 2
+    assert problem.evaluate([2.0, 2.0, 3.0]) == first
+    assert len(problem.decoded) == 2 and len(problem.mixture_objective.scored) == 2
+    assert problem.evaluate([11.0, 2.0, 3.0]) != first                    # another rule base is not mistaken for it
+
+
+def test_a_chromosome_whose_score_left_the_objectives_memo_is_scored_again():
+    problem = _StubProblem(_genotype_memo())
+    problem.evaluate([1.0, 2.0])
+    problem.mixture_objective.cache.clear()                                # the objective's memo does not keep it
+    problem.evaluate([1.0, 2.0])
+    assert len(problem.decoded) == 2 and len(problem.mixture_objective.scored) == 2
+
+
+def test_chromosomes_are_told_apart_by_dtype_and_by_every_byte():
+    problem = _StubProblem(_genotype_memo())
+    base = np.array([1.0, 2.0, 3.0, 4.0])
+    problem.evaluate(base)
+    problem.evaluate(base.astype(np.float32))                              # other dtype, other bytes
+    problem.evaluate(base.view(np.int64))                                  # the same bytes as `base`, another dtype
+    last = base.copy()
+    last[-1] = 5.0                                                         # only the last element differs
+    problem.evaluate(last)
+    assert len(problem.decoded) == 4
+
+
+def test_without_a_genotype_memo_every_chromosome_is_decoded_and_scored():
+    problem = _StubProblem(None)
+    for _ in range(3):
+        problem.evaluate([1.0, 2.0])
+    assert len(problem.decoded) == 3 and len(problem.mixture_objective.scored) == 3
+
+
+def test_the_genotype_memo_lives_for_the_fit_and_is_dropped_on_return_and_on_error():
+    from ex_fuzzy._fitness import _FitnessCache, _mixture_genotype_scope
+
+    class Problem:
+        _mixture_genotypes = None
+
+    problem = Problem()
+    with _mixture_genotype_scope(problem, True):
+        assert isinstance(problem._mixture_genotypes, _FitnessCache)
+    assert 'mixture_genotypes' not in ' '.join(vars(problem))
+    with pytest.raises(RuntimeError):
+        with _mixture_genotype_scope(problem, True):
+            raise RuntimeError('a candidate failed')
+    assert 'mixture_genotypes' not in ' '.join(vars(problem))
+    with _mixture_genotype_scope(problem, False):
+        assert 'mixture_genotypes' not in ' '.join(vars(problem))
+
+
+def _recorded_search(monkeypatch, memo, pruning, capacity=None, fixed=False, seed=0):
+    """A seeded mixture search with or without the genotype memo; what it evaluated, scored and remembered."""
+    import contextlib
+    from ex_fuzzy import _fitness, evolutionary_fit as evf, rule_mixture as rm, utils
+    if not memo:
+        monkeypatch.setattr(_fitness, '_mixture_genotype_scope', lambda problem, enabled: contextlib.nullcontext())
+    if capacity is not None:
+        original_init = rm.MixtureObjective.__init__
+
+        def init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            self.capacity = capacity
+
+        monkeypatch.setattr(rm.MixtureObjective, '__init__', init)
+    seen = dict(evaluated=[], scores=0, problem=None)
+    original_evaluate, original_score = evf._MixtureSearchProblem._evaluate, rm.MixtureObjective.score
+
+    def evaluate(self, x, out, *args, **kwargs):
+        original_evaluate(self, x, out, *args, **kwargs)
+        seen['evaluated'].append((np.asarray(x).tobytes(), np.asarray(out['F']).tobytes()))
+        seen['problem'] = self
+
+    def score(self, *args, **kwargs):
+        seen['scores'] += 1
+        return original_score(self, *args, **kwargs)
+
+    monkeypatch.setattr(evf._MixtureSearchProblem, '_evaluate', evaluate)
+    monkeypatch.setattr(rm.MixtureObjective, 'score', score)
+    rng = np.random.default_rng(1)
+    X = rng.uniform(size=(150, 4))
+    y = np.digitize(X[:, 0] + 0.5 * X[:, 1] + 0.1 * rng.normal(size=150), [0.5, 1.0])
+    options = dict(nRules=8, nAnts=2, inference='mixture', mixture_search=True, mixture_pruning=pruning,
+                   n_linguistic_variables=3)
+    if fixed:
+        options['linguistic_variables'] = utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=3)
+    model = evf.BaseFuzzyRulesClassifier(**options).fit(X, y, n_gen=10, pop_size=14, random_state=seed, patience=None)
+    objective = seen['problem'].mixture_objective
+    return dict(evaluated=seen['evaluated'], scores=seen['scores'], fits=objective.fits,
+                memo={k: np.float64(v).tobytes() for k, v in objective.cache.items()},
+                rules=model.print_rules(return_rules=True), proba=np.asarray(model.predict_proba(X)),
+                problem=seen['problem'])
+
+
+@pytest.mark.parametrize('pruning', ['winning_rule', 'mixture'])
+@pytest.mark.parametrize('capacity, fixed', [(None, False), (None, True), (0, False), (6, True)])
+def test_a_mixture_search_returns_what_it_returned_without_the_genotype_memo(monkeypatch, pruning, capacity, fixed):
+    with monkeypatch.context() as patch:
+        plain = _recorded_search(patch, False, pruning, capacity, fixed)
+    with monkeypatch.context() as patch:
+        remembered = _recorded_search(patch, True, pruning, capacity, fixed)
+    assert remembered['evaluated'] == plain['evaluated']          # the same chromosomes, with the same objectives
+    assert remembered['memo'] == plain['memo']                    # the objective's memo, key by key
+    assert remembered['fits'] == plain['fits']
+    assert remembered['rules'] == plain['rules']
+    np.testing.assert_array_equal(remembered['proba'], plain['proba'])
+    assert plain['scores'] == len(plain['evaluated'])             # without it every candidate is scored
+    if capacity == 0:
+        assert remembered['scores'] == plain['scores']            # nothing is in the memo to be found: nothing skipped
+    else:
+        assert remembered['scores'] < plain['scores']             # the search repeats chromosomes
+    for run in (plain, remembered):
+        assert 'mixture_genotypes' not in ' '.join(vars(run['problem']))   # dropped when the fit returned
+
+
+@pytest.mark.parametrize('runner, enabled', [(1, True), (2, False)])
+def test_the_genotype_memo_is_used_only_by_a_serial_search(monkeypatch, runner, enabled):
+    # A thread runner evaluates candidates off the main thread, where the memo is not kept.
+    from ex_fuzzy import _fitness, evolutionary_fit as evf
+    scopes = []
+    original = _fitness._mixture_genotype_scope
+
+    def scope(problem, on):
+        scopes.append(on)
+        return original(problem, on)
+
+    monkeypatch.setattr(_fitness, '_mixture_genotype_scope', scope)
+    rng = np.random.default_rng(2)
+    X = rng.uniform(size=(120, 3))
+    y = (X[:, 0] + 0.3 * rng.normal(size=120) > 0.5).astype(int)
+    evf.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, inference='mixture', mixture_search=True, n_linguistic_variables=3,
+                                 runner=runner).fit(X, y, n_gen=3, pop_size=8, random_state=0, patience=None)
+    assert scopes == [enabled]

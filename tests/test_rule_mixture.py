@@ -506,7 +506,8 @@ def _audited_fit(fixed, pruning='mixture'):
 def test_no_memo_hit_is_wrong_with_optimised_partitions(pruning):
     stats = _audited_fit(fixed=False, pruning=pruning)
     assert stats['wrong'] == 0
-    assert stats['calls'] > 100 and stats['hits'] > 0, 'the memo must still work'
+    # The fit remembers the chromosomes it decoded and does not score a repeated one again, so fewer calls reach `score`.
+    assert stats['calls'] > 50 and stats['hits'] > 0, 'the memo must still work'
 
 
 def test_no_memo_hit_is_wrong_with_fixed_partitions_and_the_memo_is_as_effective_as_the_rule_codes():
