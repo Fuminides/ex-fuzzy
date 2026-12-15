@@ -9,6 +9,7 @@ import pytest
 from sklearn.datasets import load_iris
 
 from ex_fuzzy import _fitness
+from ex_fuzzy import eval_rules
 from ex_fuzzy import evolutionary_fit as evf
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import rules
@@ -140,3 +141,113 @@ def test_a_general_type_2_fit_equals_the_fit_that_scores_every_candidate(monkeyp
     assert cached.rule_base.print_rules(True) == plain.rule_base.print_rules(True)
     assert np.array_equal(cached.predict(X), plain.predict(X))
     assert np.array_equal(cached.predict_proba(X), plain.predict_proba(X))
+
+
+# ---------------------------------------------------------------------------------------------------- GA-08
+def _custom_problem(loss, nRules=8, fixed=True):
+    X, y = load_iris(return_X_y=True)
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1) if fixed else None
+    problem = evf.FitRuleBase(X, y, nRules, 2, 3, linguistic_variables=partitions)
+    problem.fitness_func = loss
+    return problem
+
+
+def _loss_on_the_problem_data(rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+    return float(np.mean(rule_base.winning_rule_predict(X, precomputed_truth=precomputed_truth) == y))
+
+
+def _loss_on_a_copy(rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+    return float(np.mean(rule_base.winning_rule_predict(X.copy(), precomputed_truth=precomputed_truth) == y))
+
+
+def _loss_that_does_not_predict(rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+    return float(sum(rule.score for rule in rule_base.get_rules()))
+
+
+def _loss_that_edits_the_firing(rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+    firing = rule_base.compute_firing_strengths(X, precomputed_truth)
+    kept = float(firing.sum())
+    firing[...] = 0.0                                      # its own array: it may do what it likes with it
+    return kept + float(np.mean(rule_base.winning_rule_predict(X, precomputed_truth=precomputed_truth) == y))
+
+
+def _firing_tables(monkeypatch):
+    """The distinct firing arrays ``MasterRuleBase.compute_firing_strengths`` hands out (a cache hit repeats one),
+    and the number of requests."""
+    seen, requests = [], []
+    original = rules.MasterRuleBase.compute_firing_strengths
+
+    def spy(self, X, precomputed_truth=None):
+        result = original(self, X, precomputed_truth)
+        requests.append(1)
+        if not any(result is earlier for earlier in seen):
+            seen.append(result)
+        return result
+    monkeypatch.setattr(rules.MasterRuleBase, 'compute_firing_strengths', spy)
+    return seen, requests
+
+
+@pytest.mark.parametrize('loss, tables_per_candidate', [
+    (_loss_on_the_problem_data, 2), (_loss_on_a_copy, 2), (_loss_that_does_not_predict, 1),
+    (_loss_that_edits_the_firing, 3)],
+    ids=['predicts-on-the-data', 'predicts-on-a-copy', 'does-not-predict', 'edits-the-firing'])
+def test_a_custom_loss_fires_the_rules_itself_and_scores_as_without_a_scope(monkeypatch, loss, tables_per_candidate):
+    # The weights share one table among themselves; the loss gets fresh ones, so editing them changes nothing.
+    problem = _custom_problem(loss)
+    genes = _genes(problem, 6, 5)
+    reference = []
+    for gene in genes:                                     # the definition, with no scope around it
+        rule_base = problem._construct_ruleBase(gene, problem.fuzzy_type)
+        if rule_base.get_rules():
+            eval_rules.evalRuleBase(rule_base, problem.X, problem.y,
+                                    precomputed_truth=problem._precomputed_truth).add_rule_weights()
+            reference.append(1 - loss(rule_base, problem.X, problem.y, problem.tolerance, problem.alpha_,
+                                      problem.beta_, problem._precomputed_truth))
+        else:
+            reference.append(1 - 0.0)
+    tables, _ = _firing_tables(monkeypatch)
+    found = []
+    for gene in genes:
+        out = {}
+        problem._evaluate(gene.copy(), out)
+        found.append(out['F'])
+    assert found == reference
+    nonempty = sum(1 for gene in genes if problem._construct_ruleBase(gene, problem.fuzzy_type).get_rules())
+    assert len(tables) == nonempty * tables_per_candidate
+
+
+@pytest.mark.parametrize('fuzzy_type', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+def test_the_built_in_objective_computes_the_firing_of_a_candidate_once(monkeypatch, fuzzy_type):
+    X, y = load_iris(return_X_y=True)
+    problem = evf.FitRuleBase(X, y, 8, 2, 3, linguistic_variables=utils.construct_partitions(X, fuzzy_type),
+                              fuzzy_type=fuzzy_type)
+    genes = _genes(problem, 6, 5)
+    reference = []
+    for gene in genes:                                     # the objective called with no scope around it
+        rule_base = problem._construct_ruleBase(gene, problem.fuzzy_type)
+        score = problem.fitness_func(rule_base, problem.X, problem.y, problem.tolerance, problem.alpha_,
+                                     problem.beta_, problem._precomputed_truth)
+        reference.append(problem._objectives(score))
+    tables, requests = _firing_tables(monkeypatch)
+    found = []
+    for gene in genes:
+        out = {}
+        problem._evaluate_slow(gene.copy(), out)
+        found.append(out['F'])
+    assert all(np.array_equal(a, b) for a, b in zip(found, reference))
+    assert len(requests) > 2 * len(genes) and len(tables) <= 2 * len(genes)
+
+
+def test_the_firing_scope_of_a_candidate_is_released_after_its_evaluation():
+    X, y = load_iris(return_X_y=True)
+    problem = evf.FitRuleBase(X, y, 8, 2, 3, linguistic_variables=utils.construct_partitions(X, fs.FUZZY_SETS.t1))
+    holder = []
+    original = problem._construct_ruleBase
+
+    def keep(*arguments, **keywords):
+        rule_base = original(*arguments, **keywords)
+        holder.append(rule_base)
+        return rule_base
+    problem._construct_ruleBase = keep
+    problem._evaluate_slow(_genes(problem, 1, 6)[0], {})
+    assert holder and not hasattr(holder[0], '_scoped_firing_cache')

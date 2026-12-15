@@ -26,6 +26,7 @@ Key Features:
     - Automatic handling of imbalanced datasets
     - Configurable complexity penalties to avoid overfitting
 """
+import contextlib
 import copy
 import os 
 import time
@@ -2235,14 +2236,19 @@ class FitRuleBase(Problem):
         standard_loss = getattr(self.fitness_func, '__func__', None) is FitRuleBase.fitness_func
 
         # The built-in objective scores empty rule bases itself; custom losses never see them.
-        if standard_loss or len(ruleBase.get_rules()) > 0:
-            if not standard_loss:
-                evaluator = evr.evalRuleBase(
-                    ruleBase, self.X, self.y, precomputed_truth=self._precomputed_truth)
-                evaluator.add_rule_weights()
-            score = self.fitness_func(ruleBase, self.X, self.y, self.tolerance, self.alpha_, self.beta_, self._precomputed_truth)
-        else:
-            score = 0.0
+        # The built-in objective asks for this candidate's firing several times on the same ``self.X``: inside the
+        # scope it is computed once. The scope ends with the candidate, so no table outlives the rule base it was
+        # computed for. A custom loss runs outside it, as before: it may edit in place what it is handed (the firing,
+        # the data, the rules) and ask again.
+        with (ruleBase._firing_cache_scope() if standard_loss else contextlib.nullcontext()):
+            if standard_loss or len(ruleBase.get_rules()) > 0:
+                if not standard_loss:
+                    evaluator = evr.evalRuleBase(
+                        ruleBase, self.X, self.y, precomputed_truth=self._precomputed_truth)
+                    evaluator.add_rule_weights()
+                score = self.fitness_func(ruleBase, self.X, self.y, self.tolerance, self.alpha_, self.beta_, self._precomputed_truth)
+            else:
+                score = 0.0
         
         out["F"] = self._objectives(score)
 
