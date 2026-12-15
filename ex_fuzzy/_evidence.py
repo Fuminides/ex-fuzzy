@@ -77,10 +77,15 @@ def _parents(names: list[str]) -> np.ndarray:
     return parent
 
 
-def _leaf_indexes(names: list[str]) -> list[int]:
-    """Indexes of the nodes that are no other node's ancestor (no other name extends theirs with ``"_"``)."""
+def leaf_mask(names: list[str]) -> np.ndarray:
+    """Boolean mask of the nodes that are no other node's ancestor (no other name extends theirs with ``"_"``)."""
     ancestors = {prefix for name in names for prefix in _proper_prefixes(name)}
-    return [index for index, name in enumerate(names) if name not in ancestors]
+    return np.array([name not in ancestors for name in names], dtype=bool)
+
+
+def _leaf_indexes(names: list[str]) -> list[int]:
+    """Indexes of the nodes that are no other node's ancestor."""
+    return np.flatnonzero(leaf_mask(names)).tolist()
 
 
 def _node_blocks(n_samples: int, n_nodes: int, n_classes: int):

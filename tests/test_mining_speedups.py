@@ -453,3 +453,72 @@ def test_nodes_a_row_does_not_fire_are_skipped_only_where_their_factor_is_exactl
         got = _evidence.combine_evidence(M, cons, names, 3, rule=rule, support=support)
     for a, b in zip(expected[:4], got[:4]):
         assert np.array_equal(a, b, equal_nan=True)
+
+
+# ------------------------------------------------------------------------- DEEP-08, DEEP-09, DEEP-11
+def _deep_model(criterion, seed, n=500, classes=3, **params):
+    from ex_fuzzy.ferl_deep import DeepFERL
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 5))
+    score = X[:, 0] + 0.8 * X[:, 1] * X[:, 2] + 0.5 * rng.normal(size=n)
+    y = np.digitize(score, np.quantile(score, np.linspace(0, 1, classes + 1)[1:-1]))
+    return DeepFERL(criterion=criterion, random_state=seed, **params).fit(X, y), X
+
+
+@pytest.mark.parametrize('criterion', ['gini', 'cci'])
+def test_leaf_mask_is_the_pairwise_scan_and_the_trees_own_leaves(criterion):
+    from ex_fuzzy.ferl_deep import DeepFERL
+    model, X = _deep_model(criterion, 3)
+    names = model.node_activation_matrix(X[:5])[2]
+    scan = np.array([not any(o != n and o.startswith(n + "_") for o in names) for n in names], dtype=bool)
+    assert len(names) > 40 and np.array_equal(DeepFERL.leaf_mask(names), scan)
+    assert int(scan.sum()) == model.n_leaves_
+    for label in NAME_SETS:
+        some = NAME_SETS[label](np.random.default_rng(15))
+        expected = np.array([not any(o != n and o.startswith(n + "_") for o in some) for n in some], dtype=bool)
+        assert np.array_equal(DeepFERL.leaf_mask(some), expected)
+    assert DeepFERL.leaf_mask([]).dtype == bool and len(DeepFERL.leaf_mask([])) == 0
+
+
+@pytest.mark.parametrize('rule', _evidence.RULES)
+@pytest.mark.parametrize('criterion', ['gini', 'cci'])
+def test_leaves_alone_are_collected_as_the_leaf_columns_of_all_the_nodes_and_combine_the_same(criterion, rule):
+    model, X = _deep_model(criterion, 4, max_depth=10)
+    rows = X[:120]
+    M, cons, names, support = model.node_activation_matrix(rows)
+    keep = np.flatnonzero([not any(o != n and o.startswith(n + "_") for o in names) for n in names])
+    leaf_M, leaf_cons, leaf_names, leaf_support = model._node_activation(rows, None, True)
+    assert np.array_equal(leaf_M, M[:, keep]) and leaf_M.flags.f_contiguous == M[:, keep].flags.f_contiguous
+    assert np.array_equal(leaf_cons, cons[keep]) and np.array_equal(leaf_support, support[keep])
+    assert leaf_names == [names[i] for i in keep]
+    expected = _evidence.combine_evidence(M[:, keep], cons[keep], [names[i] for i in keep], 3, rule=rule,
+                                          support=support[keep])
+    got = model.predict_ds(rows, leaves_only=True, rule=rule)
+    for a, b in zip(expected[:4], got):
+        assert np.array_equal(a, b)
+    assert np.array_equal(model.firing_strength(rows), M[:, keep].sum(1))
+
+
+def test_a_tree_that_is_one_leaf_has_no_node_columns():
+    from ex_fuzzy.ferl_deep import DeepFERL
+    model = DeepFERL(max_depth=0, random_state=0).fit(np.random.default_rng(0).normal(size=(30, 3)), np.arange(30) % 2)
+    for leaves_only in (False, True):
+        M, cons, names, support = model._node_activation(np.zeros((4, 3)), None, leaves_only)
+        assert M.shape == (4, 0) and cons.shape == (0, 2) and names == [] and support.shape == (0,)
+
+
+def test_the_gini_criterion_loads_neither_the_fitness_module_nor_what_it_loads():
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    program = (
+        "import sys, numpy as np\n"
+        "from ex_fuzzy.ferl_deep import DeepFERL\n"
+        "X = np.random.default_rng(0).normal(size=(80, 3)); y = (X[:, 0] > 0).astype(int)\n"
+        "DeepFERL(random_state=0).fit(X, y).predict_credal(X)\n"
+        "assert 'ex_fuzzy._fitness' not in sys.modules and 'ex_fuzzy.rules' not in sys.modules\n"
+        "DeepFERL(criterion='cci', random_state=0).fit(X, y)\n"
+        "assert 'ex_fuzzy._fitness' in sys.modules\n")
+    subprocess.run([sys.executable, '-c', program], cwd=root, env={**__import__('os').environ, 'PYTHONPATH': str(root)},
+                   check=True, capture_output=True, text=True)
