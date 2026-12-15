@@ -311,6 +311,60 @@ def test_importing_the_regressor_does_not_load_sklearn_metrics_and_fit_and_score
     assert result.returncode == 0, result.stderr
 
 
+# ------------------------------------------------ the pruning of the built-in scorer and the mixture's firing
+def _partition_problem(fuzzy_type=fs.FUZZY_SETS.t1):
+    from ex_fuzzy import utils
+    rng = np.random.default_rng(4)
+    X = rng.uniform(0, 1, size=(400, 2))
+    y = np.digitize(X[:, 0] + 0.3 * X[:, 1] + 0.1 * rng.normal(size=400), [0.45, 0.85])
+    return X, y, utils.construct_partitions(X, fuzzy_type, n_partitions=3)
+
+
+def _three_class_rule_base(variables, fuzzy_type=fs.FUZZY_SETS.t1):
+    from ex_fuzzy import rules
+    rule_lists = [[rules.RuleSimple([0, -1], 0)],
+                  [rules.RuleSimple([1, -1], 1), rules.RuleSimple([-1, 1], 1), rules.RuleSimple([-1, 0], 1)],
+                  [rules.RuleSimple([2, -1], 2), rules.RuleSimple([-1, 2], 2), rules.RuleSimple([2, 2], 2)]]
+    base_class = rules.RuleBaseT1 if fuzzy_type == fs.FUZZY_SETS.t1 else rules.RuleBaseT2
+    return rules.MasterRuleBase([base_class(variables, rule_list) for rule_list in rule_lists])
+
+
+def _rules_of(rule_base):
+    return [(tuple(np.asarray(r.antecedents).tolist()), r.consequent) for r in rule_base.get_rules()]
+
+
+@pytest.mark.parametrize('fuzzy_type', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
+@pytest.mark.parametrize('tolerance', [0.0, 0.05, 0.1])
+def test_with_rule_weights_the_survivors_are_associated_with_their_own_weights(monkeypatch, fuzzy_type, tolerance):
+    # ds_mode 2 weighs the firing by each rule's weight: after pruning, by the weights of the rules that are left.
+    from ex_fuzzy import _fitness
+    X, y, variables = _partition_problem(fuzzy_type)
+    base = _three_class_rule_base(variables, fuzzy_type)
+    base.ds_mode = 2
+    for k, rule in enumerate(base.get_rules()):
+        rule.weight = 0.1 * (k + 1)
+    seen = []
+    original = _fitness._association
+
+    def association(firing, scores, weights, ds_mode):
+        seen.append(np.array(weights, copy=True))
+        return original(firing, scores, weights, ds_mode)
+
+    monkeypatch.setattr(_fitness, '_association', association)
+    _fitness.score_rulebase(base, X, y, tolerance, 0.0, 0.0, max_conditions=6)
+    assert np.array_equal(seen[0], 0.1 * np.arange(1, 8))
+    assert np.array_equal(seen[-1], [rule.weight for rule in base.get_rules()])
+
+
+def test_the_firing_of_an_interval_rule_base_is_the_mean_of_its_bounds():
+    from ex_fuzzy import rule_mixture as rm
+    X, y, variables = _partition_problem(fs.FUZZY_SETS.t2)
+    base = _three_class_rule_base(variables, fs.FUZZY_SETS.t2)
+    bounds = np.asarray(base.compute_firing_strengths(X), dtype=float)
+    assert bounds.shape == (len(X), 7, 2)
+    assert rm.rule_firing(base, X).tobytes() == ((bounds[:, :, 0] + bounds[:, :, 1]) / 2).tobytes()
+
+
 # ------------------------------------------- REG-20: a chromosome the search decoded before is not decoded again
 class _StubObjective:
     """What ``_MixtureSearchProblem._evaluate`` reads of a ``MixtureObjective``: ``score``, ``cache``, ``last_key``."""
