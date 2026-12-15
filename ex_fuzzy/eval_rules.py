@@ -335,7 +335,8 @@ class evalRuleBase():
 
         supports = self.compute_pattern_support()
         confidences = self.compute_pattern_confidence()
-        scores = self.dominance_scores()
+        # The score of ``dominance_scores``: the same product of the same two arrays, in the same order.
+        scores = confidences * supports
 
         aux_counter = 0
         for jx in range(len(rules)):
@@ -417,10 +418,14 @@ class evalRuleBase():
                 
     
     @_shared_firing
-    def classification_eval(self) -> float:
+    def classification_eval(self, weights_done: bool = False) -> float:
         """
         Returns the matthews correlation coefficient for a classification task using
         the rules evaluated.
+
+        Args:
+            weights_done: True when the caller has just computed the rule weights (``add_rule_weights``) and no
+                rule has changed since, so they are not computed again. The default computes them first.
 
         Returns:
             mattews correlation coefficient. (float in [-1, 1])
@@ -432,7 +437,8 @@ class evalRuleBase():
             return self.mcc
 
         from sklearn.metrics import matthews_corrcoef
-        self.add_rule_weights()
+        if not weights_done:
+            self.add_rule_weights()
         preds = self.mrule_base.winning_rule_predict(self.X, precomputed_truth=self.precomputed_truth)
 
         self.mcc = matthews_corrcoef(self.y, preds)
@@ -570,14 +576,21 @@ class evalRuleBase():
 
 
     @_shared_firing
-    def add_full_evaluation(self):
+    def add_full_evaluation(self, weights_done: bool = False):
 
         """
         Adds classification scores, both Dominance Scores and accuracy metrics, for each individual rule.
+
+        Args:
+            weights_done: True when every rule already carries the support, confidence and score of this
+                evaluator's samples (for example the survivors of a pruning that followed ``add_rule_weights``),
+                so they are not computed again. The default computes them.
         """
-        self.add_rule_weights()
+        if not weights_done:
+            self.add_rule_weights()
         self.add_classification_metrics()
-        self.classification_eval()
+        # The weights are in place in either case: classification_eval does not compute them a second time.
+        self.classification_eval(weights_done=True)
     
 
     def bootstrap_support_rules(self, X: np.array, y: np.array, n_samples: int):
