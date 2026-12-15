@@ -329,67 +329,106 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         self._y_idx = y_index
         self._XT = np.ascontiguousarray(X.T)                   # one contiguous row per feature
         self._rng = np.random.default_rng(self.random_state)
+        # Full-length scratch vectors: zeros to sum a node's weights in the order of a full-length vector, the
+        # weights of the node's rows for the cut search, and a mark of the node's rows to filter the orders.
+        self._zeros, self._weights, self._mark = np.zeros(len(X)), np.zeros(len(X)), np.zeros(len(X), dtype=bool)
         self.n_leaves_ = 0
         try:
-            self.root_ = self._build(np.ones(len(X)), 0, _feature_orders(self._XT))
+            self.root_ = self._build((np.arange(len(X)), np.ones(len(X))), 0, _feature_orders(self._XT))
         finally:                                               # release training references
             self._XT = self._y_oh = self._y_idx = self._rng = None
+            self._zeros = self._weights = self._mark = None
         return self
 
+    def _total(self, rows, weights):
+        """
+        ``w.sum()`` of the full-length weight vector ``w`` that is ``weights`` at ``rows`` and zero elsewhere.
+
+        A sum of the node's weights alone would add them in another order than the pairwise order over all
+        samples; the weights are scattered into a vector of zeros the length of the training set and summed there
+        (the zeros are exact), and the vector is cleared again.
+        """
+        zeros = self._zeros
+        zeros[rows] = weights
+        total = zeros.sum()
+        zeros[rows] = 0.0
+        return total
+
+    def _class_sums(self, rows, weights):
+        """
+        ``(y_oh * w[:, None]).sum(0)`` for the full-length ``w`` that is ``weights`` at ``rows``: ``bincount`` adds the
+        weights of each class one at a time in ascending row order, as the sum over the rows of the ``(n, C)``
+        array does (rows of other classes and rows with zero weight add ``0.0``, which changes nothing).
+        """
+        return np.bincount(self._y_idx[rows], weights=weights, minlength=self._y_oh.shape[1])
+
     def _leaf(self, w, W, cls=None):
-        """``W`` is ``w.sum()`` and ``cls`` the class sums ``(y_oh * w[:, None]).sum(0)``, when the caller has them."""
+        """``w`` is ``(rows, weights)``, ``W`` its full-length sum and ``cls`` its class sums, when the caller has them."""
         self.n_leaves_ += 1
         if cls is None:
-            cls = (self._y_oh * w[:, None]).sum(0)
+            cls = self._class_sums(*w)
         cnt = cls + 1.0                                        # Laplace
         return {"leaf": True, "dist": cnt / cnt.sum(), "support": float(W)}
 
     def _build(self, w, depth, orders, W=None):
+        """
+        Grow the node whose fuzzy weights are ``w = (rows, weights)``: the rows with nonzero weight, in ascending
+        order, and their weights. Every other row has weight ``0.0`` and adds nothing to any sum taken in row order.
+        """
+        rows, wc = w
         if W is None:
-            W = w.sum()
+            W = self._total(rows, wc)
         if depth >= self.max_depth or W < 2 * self.min_leaf_w:
             return self._leaf(w, W)
-        cls = (self._y_oh * w[:, None]).sum(0)                 # class sums, shared by p, the leaf and the node
+        cls = self._class_sums(rows, wc)                       # class sums, shared by p, the leaf and the node
         p = cls / W
         parent = 1.0 - (p ** 2).sum()
         if parent < 1e-9:
             return self._leaf(w, W, cls)
-        region = w > 1e-6
+        region = wc > 1e-6
         n_eff = int(region.sum())
         if n_eff < 4:
             return self._leaf(w, W, cls)
-        yr, wr = self._y_oh[region], w[region]
+        in_region, wr = rows[region], wc[region]
+        yr = self._y_oh[in_region]
         Wr = wr.sum()
         pr = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
         # The region's rows per feature, still in stable ascending order (a child's region lies inside its parent's).
-        orders = orders[region[orders]].reshape(len(orders), n_eff)
-        bf, _gain, bthr = _search(self._XT, self._y_oh, w, orders, pr, Wr, self.criterion)   # best feature by gain
+        if n_eff < orders.shape[1]:                            # else every row of the orders is in the region
+            mark = self._mark
+            mark[in_region] = True
+            orders = orders[mark[orders]].reshape(len(orders), n_eff)
+            mark[in_region] = False
+        self._weights[in_region] = wr                          # the cut search reads the weights of the region's rows
+        bf, _gain, bthr = _search(self._XT, self._y_oh, self._weights, orders, pr, Wr, self.criterion)  # best feature
         if bf < 0:
             return self._leaf(w, W, cls)
         g = orders[bf]
         xs = self._XT[bf][g]                                   # the chosen feature in ascending order
         if self.width == "bootstrap":
-            thetas = _bootstrap_thresholds(xs, self._y_idx[g], np.searchsorted(np.flatnonzero(region), g), wr / Wr,
+            thetas = _bootstrap_thresholds(xs, self._y_idx[g], np.searchsorted(in_region, g), wr / Wr,
                                            self._rng, self.n_boot, self._y_oh.shape[1], self.criterion)
             if len(thetas) < 2:
                 return self._leaf(w, W, cls)
             center, h = float(np.mean(thetas)), float(np.std(thetas))
         else:
-            xr = self._XT[bf][region]
+            xr = self._XT[bf][in_region]
             mean = (wr * xr).sum() / Wr
             std = float(np.sqrt((wr * (xr - mean) ** 2).sum() / Wr))
             center, h = bthr, float(self.width) * std
         h = max(h, 1e-3 * (float(xs[-1] - xs[0]) + EPS))
-        ml = _ramp(self._XT[bf], center, h)
-        wl, wR = w * ml, w * (1.0 - ml)
-        Wl, WR = wl.sum(), wR.sum()                            # the children's own ``w.sum()``
+        ml = _ramp(self._XT[bf][rows], center, h)
+        wl, wR = wc * ml, wc * (1.0 - ml)
+        Wl, WR = self._total(rows, wl), self._total(rows, wR)  # the children's own full-length sums
         if Wl < self.min_leaf_w or WR < self.min_leaf_w:
             return self._leaf(w, W, cls)
         cnt = cls + 1.0                                        # internal-node consequent
+        keep_l, keep_r = wl != 0.0, wR != 0.0                  # a child carries the rows with weight
         return {"leaf": False, "f": bf, "center": center, "h": h,
                 "lo": float(xs[0]), "hi": float(xs[-1]),
                 "dist": cnt / cnt.sum(), "support": float(W),
-                "L": self._build(wl, depth + 1, orders, Wl), "R": self._build(wR, depth + 1, orders, WR)}
+                "L": self._build((rows[keep_l], wl[keep_l]), depth + 1, orders, Wl),
+                "R": self._build((rows[keep_r], wR[keep_r]), depth + 1, orders, WR)}
 
     # --------------------------------------------------------------- inference
     def _prepare(self, X, observed_mask):

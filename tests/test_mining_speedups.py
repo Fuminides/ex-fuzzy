@@ -522,3 +522,141 @@ def test_the_gini_criterion_loads_neither_the_fitness_module_nor_what_it_loads()
         "assert 'ex_fuzzy._fitness' in sys.modules\n")
     subprocess.run([sys.executable, '-c', program], cwd=root, env={**__import__('os').environ, 'PYTHONPATH': str(root)},
                    check=True, capture_output=True, text=True)
+
+
+# ------------------------------------------------------------------------------------------------------- DEEP-05
+def _model_with_labels(y_idx, n_classes):
+    from ex_fuzzy.ferl_deep import DeepFERL
+    model = DeepFERL()
+    model._y_idx = np.asarray(y_idx)
+    model._y_oh = np.eye(n_classes)[model._y_idx]
+    model._zeros = np.zeros(len(y_idx))
+    return model
+
+
+@pytest.mark.parametrize('n_classes', [2, 3, 8, 12])
+@pytest.mark.parametrize('n', [37, 8191, 8193, 40001])
+def test_class_sums_of_the_carried_rows_are_those_of_the_full_length_weights(n, n_classes):
+    rng = np.random.default_rng(n + n_classes)
+    model = _model_with_labels(rng.integers(0, n_classes, n), n_classes)
+    for density in (1.0, 0.4, 0.02):
+        rows = np.flatnonzero(rng.random(n) < density)
+        weights = rng.random(len(rows)) ** rng.integers(1, 6)          # widely different magnitudes
+        full = np.zeros(n)
+        full[rows] = weights
+        assert np.array_equal(model._class_sums(rows, weights), (model._y_oh * full[:, None]).sum(0))
+
+
+@pytest.mark.parametrize('n', [3, 129, 8191, 8193, 100003])
+def test_total_of_the_carried_rows_is_the_pairwise_sum_of_the_full_length_weights(n):
+    rng = np.random.default_rng(n)
+    model = _model_with_labels(np.zeros(n, dtype=int), 2)
+    differs = 0
+    for density in (1.0, 0.5, 0.05, 0.003):
+        rows = np.flatnonzero(rng.random(n) < density)
+        weights = rng.random(len(rows)) * 10.0 ** rng.integers(-6, 3, len(rows))
+        full = np.zeros(n)
+        full[rows] = weights
+        got = model._total(rows, weights)
+        assert got == full.sum() and not model._zeros.any()           # and the scratch is clear for the next node
+        differs += got != weights.sum()
+    assert n < 100000 or differs                                      # the carried rows alone add in another order
+
+
+def _full_length_tree(model, X, y):
+    """The tree ``fit`` grows, with the node weights as full-length vectors, as before the rows were carried."""
+    from ex_fuzzy import ferl_deep as fd
+    model.classes_, y_index = np.unique(y, return_inverse=True)
+    y_oh, XT = np.eye(len(model.classes_))[y_index], np.ascontiguousarray(X.T)
+    rng = np.random.default_rng(model.random_state)
+
+    def leaf(w, W, cls=None):
+        cls = (y_oh * w[:, None]).sum(0) if cls is None else cls
+        cnt = cls + 1.0
+        return {"leaf": True, "dist": cnt / cnt.sum(), "support": float(W)}
+
+    def build(w, depth, orders, W=None):
+        W = w.sum() if W is None else W
+        if depth >= model.max_depth or W < 2 * model.min_leaf_w:
+            return leaf(w, W)
+        cls = (y_oh * w[:, None]).sum(0)
+        p = cls / W
+        parent = 1.0 - (p ** 2).sum()
+        if parent < 1e-9:
+            return leaf(w, W, cls)
+        region = w > 1e-6
+        n_eff = int(region.sum())
+        if n_eff < 4:
+            return leaf(w, W, cls)
+        yr, wr = y_oh[region], w[region]
+        Wr = wr.sum()
+        pr = 1.0 - (((yr * wr[:, None]).sum(0) / Wr) ** 2).sum()
+        orders = orders[region[orders]].reshape(len(orders), n_eff)
+        bf, _gain, bthr = fd._search(XT, y_oh, w, orders, pr, Wr, model.criterion)
+        if bf < 0:
+            return leaf(w, W, cls)
+        g = orders[bf]
+        xs = XT[bf][g]
+        if model.width == "bootstrap":
+            thetas = fd._bootstrap_thresholds(xs, y_index[g], np.searchsorted(np.flatnonzero(region), g), wr / Wr, rng,
+                                              model.n_boot, y_oh.shape[1], model.criterion)
+            if len(thetas) < 2:
+                return leaf(w, W, cls)
+            center, h = float(np.mean(thetas)), float(np.std(thetas))
+        else:
+            xr = XT[bf][region]
+            mean = (wr * xr).sum() / Wr
+            std = float(np.sqrt((wr * (xr - mean) ** 2).sum() / Wr))
+            center, h = bthr, float(model.width) * std
+        h = max(h, 1e-3 * (float(xs[-1] - xs[0]) + fd.EPS))
+        ml = fd._ramp(XT[bf], center, h)
+        wl, wR = w * ml, w * (1.0 - ml)
+        Wl, WR = wl.sum(), wR.sum()
+        if Wl < model.min_leaf_w or WR < model.min_leaf_w:
+            return leaf(w, W, cls)
+        cnt = cls + 1.0
+        return {"leaf": False, "f": bf, "center": center, "h": h, "lo": float(xs[0]), "hi": float(xs[-1]),
+                "dist": cnt / cnt.sum(), "support": float(W),
+                "L": build(wl, depth + 1, orders, Wl), "R": build(wR, depth + 1, orders, WR)}
+
+    return build(np.ones(len(X)), 0, fd._feature_orders(XT)), rng
+
+
+def _same_nodes(a, b):
+    if a["leaf"] != b["leaf"] or a["support"] != b["support"] or not np.array_equal(a["dist"], b["dist"]):
+        return False
+    if a["leaf"]:
+        return True
+    return (all(a[key] == b[key] for key in ("f", "center", "h", "lo", "hi"))
+            and _same_nodes(a["L"], b["L"]) and _same_nodes(a["R"], b["R"]))
+
+
+@pytest.mark.parametrize('criterion', ['gini', 'cci'])
+@pytest.mark.parametrize('params', [dict(n_boot=6, max_depth=6, min_leaf_w=2.0), dict(width=0.3, max_depth=9, min_leaf_w=1.0)])
+@pytest.mark.parametrize('n, classes', [(9500, 2), (700, 3)])
+def test_carrying_the_rows_with_weight_grows_the_tree_of_full_length_weights(n, classes, params, criterion):
+    from ex_fuzzy.ferl_deep import DeepFERL
+    rng = np.random.default_rng(n)
+    X = rng.normal(size=(n, 4))
+    X[:, 1] = np.round(X[:, 1])                                        # ties
+    score = X[:, 0] + 0.7 * X[:, 2] * X[:, 3] + 0.6 * rng.normal(size=n)
+    y = np.digitize(score, np.quantile(score, np.linspace(0, 1, classes + 1)[1:-1]))
+    model = DeepFERL(criterion=criterion, random_state=3, **params)
+    expected, reference_rng = _full_length_tree(model, X, y)
+    kept = {}
+
+    class Keeps(DeepFERL):
+        def _build(self, w, depth, *args, **kwargs):
+            if depth == 0:
+                kept['rng'] = self._rng
+            return super()._build(w, depth, *args, **kwargs)
+
+    fitted = Keeps(criterion=criterion, random_state=3, **params).fit(X, y)
+    assert _same_nodes(expected, fitted.root_) and fitted.n_leaves_ > 8
+    assert kept['rng'].bit_generator.state == reference_rng.bit_generator.state
+
+
+def test_a_fit_leaves_no_training_scratch_behind():
+    from ex_fuzzy.ferl_deep import DeepFERL
+    model = DeepFERL(max_depth=4, random_state=0).fit(np.random.default_rng(0).normal(size=(60, 3)), np.arange(60) % 2)
+    assert model._zeros is None and model._weights is None and model._mark is None
