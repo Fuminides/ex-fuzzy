@@ -837,7 +837,11 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
                         self.mixture_non_negative, self.mixture_prune_threshold, finalization_truth)
                 else:
                     rule_base.purge_rules(self.tolerance)
-                evaluation.add_full_evaluation()
+                # A Type-1 survivor's support, confidence and score are those it had before pruning: each reads its
+                # own firing column and the labels, and a column sums the same whatever rules were removed (checked
+                # bit for bit on random rule bases, see tests). A Type-2 column is a strided (n, 2) view, whose
+                # sum depends on the number of rules, so those weights are computed again.
+                evaluation.add_full_evaluation(weights_done=rule_base.fuzzy_type() == fs.FUZZY_SETS.t1)
                 # The weights of predict_proba, on the beliefs of the final rules (see ``_proba``).
                 rule_base.proba_weights = _proba.fit_belief_weights(
                     _class_beliefs(rule_base.compute_association_degrees(X, finalization_truth),

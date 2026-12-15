@@ -189,3 +189,105 @@ def test_a_tolerance_that_prunes_every_rule_still_finalizes():
     reference_base, reference_eval = _reference(model, problem, gene, X_, y_)
     assert not reference_base.get_rules()
     assert _same_float(evaluation.mcc, reference_eval.mcc)
+
+
+# ------------------------------------------------------------------------------------------------ rule weights
+def _random_rule_base(kind, seed, n=300, d=6, fixed=True):
+    from ex_fuzzy import utils
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d))
+    y = np.argmax(X[:, :3] + 0.7 * rng.normal(size=(n, 3)), axis=1)
+    partitions = utils.construct_partitions(X, kind, n_partitions=3) if fixed else None
+    problem = evf.FitRuleBase(X, y, int(rng.integers(2, 25)), int(rng.integers(1, 4)), 3,
+                              linguistic_variables=partitions, n_linguistic_variables=3, fuzzy_type=kind)
+    gene = rng.integers(np.asarray(problem.xl).astype(int), np.asarray(problem.xu).astype(int) + 1)
+    rule_base = problem._construct_ruleBase(gene, kind)
+    truth = problem._precomputed_truth
+    if truth is None:
+        truth = rules.compute_antecedents_memberships(rule_base.antecedents, X)
+    return rule_base, X, y, truth
+
+
+def _count_calls(monkeypatch, owner, name):
+    counted = []
+    original = getattr(owner, name)
+
+    def counting(self, *args, **kwargs):
+        counted.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, counting)
+    return counted
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_rule_weights_reduce_support_and_confidence_once_and_score_as_dominance_scores(monkeypatch, kind):
+    for seed in range(12):
+        rule_base, X, y, truth = _random_rule_base(kind, seed)
+        if not rule_base.get_rules():
+            continue
+        evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+        supports = _count_calls(monkeypatch, eval_rules.evalRuleBase, 'compute_pattern_support')
+        confidences = _count_calls(monkeypatch, eval_rules.evalRuleBase, 'compute_pattern_confidence')
+        evaluation.add_rule_weights()
+        assert len(supports) == len(confidences) == 1
+        dominance = evaluation.dominance_scores()
+        for index, rule in enumerate(rule_base.get_rules()):
+            assert np.float64(rule.score).tobytes() == np.float64(dominance[index]).tobytes()
+        monkeypatch.undo()
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_classification_eval_computes_weights_unless_told_they_are_done(monkeypatch, kind):
+    rule_base, X, y, truth = _random_rule_base(kind, 3)
+    evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+    calls = _count_calls(monkeypatch, eval_rules.evalRuleBase, 'add_rule_weights')
+    alone = evaluation.classification_eval()          # public, called alone (utils.mcc_loss): computes its own
+    assert len(calls) == 1
+    again = evaluation.classification_eval(weights_done=True)
+    assert len(calls) == 1
+    assert alone == again
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_full_evaluation_computes_the_weights_once(monkeypatch, kind):
+    rule_base, X, y, truth = _random_rule_base(kind, 5)
+    evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+    supports = _count_calls(monkeypatch, eval_rules.evalRuleBase, 'compute_pattern_support')
+    evaluation.add_full_evaluation()
+    assert len(supports) == 1
+    evaluation.add_full_evaluation(weights_done=True)
+    assert len(supports) == 1
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_a_finalization_reduces_support_once_for_type_1_and_twice_for_type_2(monkeypatch, kind):
+    model, calls, X, y = _fit(kind)
+    problem, gene, X_, y_ = calls[0]
+    supports = _count_calls(monkeypatch, eval_rules.evalRuleBase, 'compute_pattern_support')
+    model._finalized_rule_base(problem, gene, X_, y_)
+    assert len(supports) == (1 if kind == fs.FUZZY_SETS.t1 else 2)
+
+
+def test_type_1_survivors_keep_the_weights_they_had_before_pruning():
+    # The finalization does not compute them again; this is the property it relies on.
+    kind, compared, pruned = fs.FUZZY_SETS.t1, 0, 0
+    for seed in range(200):
+        rule_base, X, y, truth = _random_rule_base(kind, 1000 + seed, n=int(np.random.default_rng(seed).choice(
+            [37, 300, 1001])), d=int(np.random.default_rng(seed).integers(3, 12)), fixed=bool(seed % 2))
+        if not rule_base.get_rules():
+            continue
+        evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+        with rule_base._firing_cache_scope():
+            evaluation.add_rule_weights()
+            evaluation.add_classification_metrics()
+            before = {id(rule): (rule.score, rule.support, rule.confidence) for rule in rule_base.get_rules()}
+            rule_base.purge_rules(0.02)
+            survivors = rule_base.get_rules()
+            pruned += len(survivors) < len(before)
+            evaluation.add_rule_weights()
+        for rule in survivors:
+            compared += 1
+            for old, new in zip(before[id(rule)], (rule.score, rule.support, rule.confidence)):
+                assert np.float64(old).tobytes() == np.float64(new).tobytes()
+    assert compared > 100 and pruned > 20
