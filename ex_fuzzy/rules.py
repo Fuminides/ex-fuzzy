@@ -136,11 +136,12 @@ confidence_interval the rule's bootstrap confidence interval scaled by that degr
 
 def _gather_rule_firing(rule_bases: list, X: np.ndarray, truth) -> Optional[np.ndarray]:
     """
-    Gather built-in unmodified T2 antecedents in bounded numeric blocks.
+    Fire built-in unmodified T2 antecedents with the product: the entry guards of the former gather over the
+    full feature axis, now answered by :func:`_slot_firing` (a don't-care contributed an explicit 1.0, which
+    changes no bit of the left-to-right product of the conditions).
 
     Return None for unsupported cases so their original inference path runs.
-    The full feature axis (including don't-cares) and its reduction layout are
-    retained. All scratch arrays belong to this call; memberships are read-only.
+    All scratch arrays belong to this call; memberships are read-only.
     """
     if truth is None or not rule_bases or len(X) == 0:
         return None
@@ -161,7 +162,107 @@ def _gather_rule_firing(rule_bases: list, X: np.ndarray, truth) -> Optional[np.n
     if not features or any(len(rule.antecedents) != features for rule in all_rules):
         return None
     antecedents = np.asarray([rule.antecedents for rule in all_rules])
-    return _gather_firing_from_arrays(antecedents, truth, len(X))
+    if antecedents.dtype.kind not in 'biu' or antecedents.ndim != 2:
+        return None  # codes of another kind (floats, strings) go to the rule loop, which raises what it raises
+    if antecedents.dtype.kind == 'b':
+        antecedents = antecedents.astype(np.intp)
+    # The conditions as the integer matrix holds them (a bool or numpy int code is the integer it converts to).
+    items = [(np.flatnonzero(row >= 0).tolist(), row[row >= 0].tolist()) for row in antecedents]
+    return _slot_firing(rule_bases, truth, len(X), items)
+
+
+#: Samples per block of :func:`_slot_firing`: the accumulator and the rows it reads stay in cache.
+_SLOT_BLOCK = 8192
+
+
+def _slot_firing(rule_bases: list, truth, n_samples: int, items: Optional[list] = None) -> Optional[np.ndarray]:
+    """
+    Firing strengths ``(n_samples, n_rules) + tail`` of Type-1 or interval Type-2 rule bases under the product or the
+    minimum: one slot-product kernel for every rule format, or None for what it does not cover (the caller then
+    runs the per-base firing, which raises what it raises).
+
+    A rule's firing is its first condition's membership row multiplied (``np.multiply``, or ``np.minimum``) by
+    the rows of its other conditions, left to right in increasing feature order, in blocks of samples. That is
+    the order of ``np.prod`` / ``np.min`` over the conditions of the rule loop, and of ``reduceat`` in the sparse
+    firing; a don't-care contributes the identity 1.0 of the product, which changes no bit, and the minimum is
+    order-safe. A rule without conditions fires 0. The memberships are read only, and only for the terms some
+    rule uses; the result is the C-contiguous array that concatenating the per-base results gives.
+
+    Not covered: rules with modifiers, other t-norms, subclasses of the two rule bases (or a replaced
+    ``compute_rule_antecedent_memberships``), general Type-2, no samples, no rules, memberships that are not a
+    list, tuple or array of arrays of ``n_samples`` (x tail) numbers per used term, and codes without a term.
+    ``items`` gives the ``(features, codes)`` of every rule of every base, in order, when the caller has them (they
+    are otherwise those of ``_rule_items``).
+    """
+    if truth is None or not rule_bases or not n_samples:
+        return None
+    base_type = type(rule_bases[0])
+    if base_type is RuleBaseT1:
+        tail = ()
+    elif base_type is RuleBaseT2:
+        tail = (2,)
+    else:
+        return None
+    n_features = len(truth)
+    shape = (n_samples,) + tail
+    rows_of_rule, operations, rows = [], [], {}
+    for base in rule_bases:
+        if (type(base) is not base_type or 'compute_rule_antecedent_memberships' in vars(base)
+                or type(base).compute_rule_antecedent_memberships is not RuleBase.compute_rule_antecedent_memberships):
+            return None
+        if base.tnorm is np.prod:
+            operation = np.multiply
+        elif base.tnorm is np.min:
+            operation = np.minimum
+        else:
+            return None
+        for rule in base.rules:
+            if getattr(rule, 'modifiers', None) is not None:
+                return None
+            features, codes = _rule_items(rule) if items is None else items[len(rows_of_rule)]
+            rule_rows = []
+            for feature, code in zip(features, codes):
+                if type(feature) is not int or type(code) is not int:
+                    if (not isinstance(feature, (int, np.integer)) or not isinstance(code, (int, np.integer))
+                            or isinstance(feature, bool) or isinstance(code, bool)):
+                        return None
+                    feature, code = int(feature), int(code)
+                key = (feature, code)
+                row = rows.get(key)
+                if row is None:
+                    if not 0 <= feature < n_features:
+                        return None
+                    terms = truth[feature]
+                    if not isinstance(terms, (list, tuple, np.ndarray)) or code >= len(terms):
+                        return None
+                    row = terms[code]
+                    if type(row) is not np.ndarray or row.shape != shape or row.dtype.kind not in 'biuf':
+                        return None
+                    if row.dtype != np.float64:  # as the scratch of the rule loop held it
+                        row = row.astype(np.float64)
+                    rows[key] = row
+                rule_rows.append(row)
+            rows_of_rule.append(rule_rows)
+            operations.append(operation)
+    if not rows_of_rule:
+        return None
+    result = np.empty((n_samples, len(rows_of_rule)) + tail)
+    block = min(_SLOT_BLOCK, n_samples)
+    accumulator = np.empty((block,) + tail) if any(len(rule_rows) > 1 for rule_rows in rows_of_rule) else None
+    for start in range(0, n_samples, block):
+        stop = min(start + block, n_samples)
+        acc = accumulator[:stop - start] if accumulator is not None else None
+        for column, (rule_rows, operation) in enumerate(zip(rows_of_rule, operations)):
+            if not rule_rows:
+                result[start:stop, column] = 0.0
+            elif len(rule_rows) == 1:
+                result[start:stop, column] = rule_rows[0][start:stop]
+            else:
+                operation(rule_rows[0][start:stop], rule_rows[1][start:stop], out=acc)
+                for row in rule_rows[2:]:
+                    operation(acc, row[start:stop], out=acc)
+                result[start:stop, column] = acc
+    return result
 
 
 def pack_membership_table(truth, n_samples: int, tail: tuple = (2,),
@@ -2325,6 +2426,8 @@ class MasterRuleBase():
     def _firing_from_truth(self, X, truth) -> np.ndarray:
         """Firing strengths of every rule base on ``X``, given its memberships (None: each base computes its own)."""
         gathered = _gather_rule_firing(self.rule_bases, X, truth)
+        if gathered is None:
+            gathered = _slot_firing(self.rule_bases, truth, X.shape[0])
         if gathered is not None:
             result = gathered
         else:
