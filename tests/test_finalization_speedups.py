@@ -132,3 +132,60 @@ def _count_firings(monkeypatch, kind=fs.FUZZY_SETS.t1, **options):
 def test_finalization_fires_the_pruned_rule_base_once_not_twice(monkeypatch, kind):
     # Before pruning, and once for the survivors (the probability weights read the same firing).
     assert _count_firings(monkeypatch, kind) == 2
+
+
+# ---------------------------------------------------------------------------------------------- searched partitions
+def _read_features(rule_base):
+    return {ix for rule in rule_base.get_rules() for ix, code in enumerate(rule.antecedents) if code >= 0}
+
+
+def _count_memberships(monkeypatch):
+    counted = []
+    original = fs.fuzzyVariable.compute_memberships
+
+    def counting(self, *args, **kwargs):
+        counted.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(fs.fuzzyVariable, 'compute_memberships', counting)
+    return counted
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('options', [{}, {'rule_format': 'sparse'}, {'ordinal_conditions': True}, {'tolerance': 0.15}])
+def test_wide_finalization_fuzzifies_only_the_features_the_rules_read(monkeypatch, kind, options):
+    X, y = _data(n=100, d=1000)
+    model, calls, X, y = _fit(kind, X, y, n_gen=3, nRules=8, **options)
+    counted = _count_memberships(monkeypatch)
+    for problem, gene, X_, y_ in calls:
+        before = len(counted)
+        rule_base, evaluation = model._finalized_rule_base(problem, gene, X_, y_)
+        read = _read_features(problem._construct_ruleBase(gene, kind))
+        assert 0 < len(read) <= 8 * 3
+        assert len(counted) - before == len(read)
+        reference_base, reference_eval = _reference(model, problem, gene, X_, y_)
+        _assert_same_finalization(rule_base, evaluation, reference_base, reference_eval)
+
+
+def test_pruning_that_removes_the_only_rules_reading_a_feature_changes_nothing():
+    X, y = _data(n=120, d=40)
+    model, calls, X, y = _fit(fs.FUZZY_SETS.t1, X, y, n_gen=4, nRules=12, tolerance=0.2)
+    shrunk = 0
+    for problem, gene, X_, y_ in calls:
+        rule_base, evaluation = model._finalized_rule_base(problem, gene, X_, y_)
+        before = _read_features(problem._construct_ruleBase(gene, model.fuzzy_type))
+        shrunk += len(_read_features(rule_base)) < len(before)
+        reference_base, reference_eval = _reference(model, problem, gene, X_, y_)
+        _assert_same_finalization(rule_base, evaluation, reference_base, reference_eval)
+    assert shrunk > 0
+
+
+def test_a_tolerance_that_prunes_every_rule_still_finalizes():
+    X, y = _data(n=100, d=30)
+    model, calls, X, y = _fit(fs.FUZZY_SETS.t1, X, y, n_gen=3, nRules=8, tolerance=1.1)
+    problem, gene, X_, y_ = calls[0]
+    rule_base, evaluation = model._finalized_rule_base(problem, gene, X_, y_)
+    assert not rule_base.get_rules()
+    reference_base, reference_eval = _reference(model, problem, gene, X_, y_)
+    assert not reference_base.get_rules()
+    assert _same_float(evaluation.mcc, reference_eval.mcc)

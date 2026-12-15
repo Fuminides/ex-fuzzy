@@ -817,7 +817,11 @@ class BaseFuzzyRulesClassifier(ClassifierMixin, BaseEstimator):
         finalization_truth = getattr(problem, '_precomputed_truth', None)
         if (finalization_truth is None and type(problem) is FitRuleBase
                 and rule_base.get_rules()):
-            finalization_truth = rules.compute_antecedents_memberships(rule_base.antecedents, X)
+            # Only the features some rule reads are fuzzified (the others get an empty entry no rule indexes), as
+            # prediction does: pruning later removes rules, so it can only shrink this set.
+            used = rule_base._shared_used_features()
+            finalization_truth = (rules.compute_antecedents_memberships(rule_base.antecedents, X) if used is None
+                                  else rules._used_antecedents_memberships(rule_base.antecedents, X, used))
         evaluation = evr.evalRuleBase(rule_base, X, y, precomputed_truth=finalization_truth)
         try:
             with rule_base._firing_cache_scope():
