@@ -23,7 +23,6 @@ from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.utils.validation import check_is_fitted
 
 from . import _evidence
-from ._fitness import _macro_f1
 
 EPS = 1e-9
 
@@ -43,6 +42,9 @@ def _best_cut(x, y_oh, w, parent, W, criterion="gini"):
     return _cut_sorted(x[order], y_oh[order], w[order], parent, W, criterion)
 
 
+_macro_f1 = None                                                 # imported by the first "cci" gain
+
+
 def _gains(l, r, Wl, Wr, tot, parent, W, criterion):
     """
     Gain of every candidate cut: ``l`` and ``r`` are the ``(m, C)`` class weights left and right of each cut,
@@ -55,6 +57,9 @@ def _gains(l, r, Wl, Wr, tot, parent, W, criterion):
     gini_gain = parent - (Wl / W * gini_l + Wr / W * gini_r)  # (m,)
     if criterion != "cci":
         return gini_gain
+    global _macro_f1
+    if _macro_f1 is None:                                        # only this criterion needs it (and what it loads)
+        from ._fitness import _macro_f1
     classes = np.arange(l.shape[1])
     hit_l = l.argmax(1)[:, None] == classes                      # (m, C): each child's majority class
     hit_r = r.argmax(1)[:, None] == classes
@@ -499,15 +504,15 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
         from .rule_import import import_deep_ferl
         return import_deep_ferl(self, feature_names=feature_names)
 
-    def _collect(self, node, X, rows, m, name, acc, observed, nan_rows):
-        if name != "r":
+    def _collect(self, node, X, rows, m, name, acc, observed, nan_rows, leaves_only=False):
+        if name != "r" and (node["leaf"] or not leaves_only):
             full = np.zeros(len(X))                              # rows that stopped have weight 0.0 from here down
             full[rows] = m
             acc.append((name, full, node["dist"], node["support"]))
-        if not node["leaf"]:
+        if not node["leaf"]:                                     # leaves only: still descend through the others
             for suffix, (child, child_rows, child_m) in zip(
                     ("_0", "_1"), self._descend(node, X, rows, m, observed, nan_rows)):
-                self._collect(child, X, child_rows, child_m, name + suffix, acc, observed, nan_rows)
+                self._collect(child, X, child_rows, child_m, name + suffix, acc, observed, nan_rows, leaves_only)
 
     def node_activation_matrix(self, X, observed_mask=None):
         """
@@ -520,14 +525,29 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
                 (a child extends its parent's name with ``"_0"`` or ``"_1"``), and
                 each node's fuzzy training support.
         """
+        return self._node_activation(X, observed_mask, leaves_only=False)
+
+    def _node_activation(self, X, observed_mask, leaves_only):
+        """
+        :meth:`node_activation_matrix`, of the leaves alone when ``leaves_only``.
+
+        The leaves' firing is laid out column by column (Fortran order), as picking the leaf columns out of the
+        full matrix returns it, so what is computed from it reduces its rows in the same order.
+        """
         X, observed = self._prepare(X, observed_mask)
         acc = []
-        self._collect(self.root_, X, np.arange(len(X)), np.ones(len(X)), "r", acc, observed, self._nan_rows(X))
+        self._collect(self.root_, X, np.arange(len(X)), np.ones(len(X)), "r", acc, observed, self._nan_rows(X),
+                      leaves_only)
         if not acc:
             return (np.zeros((len(X), 0)), np.zeros((0, len(self.classes_))), [],
                     np.zeros(0))
         names = [entry[0] for entry in acc]
-        M = np.stack([entry[1] for entry in acc], axis=1)
+        if leaves_only:
+            M = np.empty((len(X), len(acc)), order="F")
+            for column, entry in enumerate(acc):
+                M[:, column] = entry[1]
+        else:
+            M = np.stack([entry[1] for entry in acc], axis=1)
         cons = np.stack([entry[2] for entry in acc], axis=0)
         support = np.array([entry[3] for entry in acc], float)
         return M, cons, names, support
@@ -535,8 +555,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
     @staticmethod
     def leaf_mask(names) -> np.ndarray:
         """Boolean mask of the nodes in ``names`` that have no descendant."""
-        return np.array([not any(o != n and o.startswith(n + "_") for o in names)
-                         for n in names], dtype=bool)
+        return _evidence.leaf_mask(names)
 
     @staticmethod
     def node_depths(names) -> np.ndarray:
@@ -585,11 +604,7 @@ class DeepFERL(BaseEstimator, ClassifierMixin):
                 shape (n_samples, n_classes) and ignorance has shape (n_samples,).
         """
         _evidence.check_rule(rule)
-        M, cons, names, support = self.node_activation_matrix(X, observed_mask)
-        if leaves_only and M.shape[1] > 0:
-            keep = np.flatnonzero(self.leaf_mask(names))
-            M, cons, support = M[:, keep], cons[keep], support[keep]
-            names = [names[i] for i in keep]
+        M, cons, names, support = self._node_activation(X, observed_mask, leaves_only)
         if M.shape[1] > 0:
             if top_p is not None:
                 M, cons = _evidence.route_top_p(M, cons, top_p)
