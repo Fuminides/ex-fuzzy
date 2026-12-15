@@ -1,0 +1,201 @@
+"""Faster support and confidence of rules (EVAL-06) give the same numbers as before.
+
+Each test compares with a reference written here from NumPy calls on one rule at a time (the way the evaluator used to
+compute), not with the code under test.
+"""
+import numpy as np
+import pytest
+
+from ex_fuzzy import eval_rules
+from ex_fuzzy import fuzzy_sets as fs
+
+
+# ------------------------------------------------------------------------------ EVAL-06: support and confidence
+class _Rule:
+    pass
+
+
+class _StubRuleBase:
+    """The part of a MasterRuleBase that ``evalRuleBase`` reads, around a given firing matrix."""
+
+    def __init__(self, firing, consequents, fuzzy_type):
+        self.firing, self.consequents, self.kind = firing, list(consequents), fuzzy_type
+        self.rules = [_Rule() for _ in self.consequents]
+
+    def compute_firing_strengths(self, X, precomputed_truth=None):
+        return self.firing
+
+    def get_rules(self):
+        return self.rules
+
+    def get_consequents(self):
+        return self.consequents
+
+    def get_consequents_names(self):
+        return ['a', 'b', 'c', 'd']
+
+    def fuzzy_type(self):
+        return self.kind
+
+
+def _reference_support(firing, y, consequents, interval):
+    """Rule by rule: its class mask, its strided column of the firing, one mean."""
+    res = np.zeros((len(consequents), 2)) if interval else np.zeros(len(consequents))
+    for ix, consequent in enumerate(consequents):
+        match = np.array(np.equal(y, consequent), dtype=int)
+        column = firing[:, ix]
+        if interval:
+            res[ix, 0] = np.mean(column[:, 0] * match)
+            res[ix, 1] = np.mean(column[:, 1] * match)
+        else:
+            res[ix] = np.mean(column * match)
+    return np.mean(res, axis=1) if interval else res
+
+
+def _reference_confidence(firing, y, consequents, interval):
+    res = np.zeros((len(consequents), 2)) if interval else np.zeros(len(consequents))
+    for ix, consequent in enumerate(consequents):
+        match = np.equal(y, consequent)
+        column = firing[:, ix]
+        total = np.sum(column)
+        res[ix] = 0 if total == 0 else np.sum(column[match]) / total
+    return np.mean(res, axis=1) if interval else res
+
+
+def _firing(rng, kind, n, n_rules, variant, dtype):
+    shape = (n, n_rules) if kind == 't1' else (n, n_rules, 2)
+    if variant == 'ties':
+        values = rng.integers(0, 5, size=shape) / 4.0
+    else:
+        values = rng.uniform(size=shape)
+    if kind != 't1':
+        values = np.sort(values, axis=-1)
+    if variant == 'silent':  # rules that fire on nothing, samples that fire nothing
+        values[:, ::3] = 0.0
+        values[rng.random(n) < 0.3] = 0.0
+    if variant == 'nan':
+        values[rng.random(n) < 0.2] = np.nan
+    return values.astype(dtype)
+
+
+CASES = [
+    # (fuzzy type, samples, rules, classes, consequents, variant, dtype)
+    ('t1', 3000, 17, 3, 'grouped', 'uniform', np.float64),
+    ('t1', 3000, 17, 3, 'grouped', 'uniform', np.float32),
+    ('t1', 1001, 9, 4, 'gap', 'ties', np.float64),
+    ('t1', 200, 12, 3, 'interleaved', 'silent', np.float64),
+    ('t1', 129, 5, 2, 'one class', 'nan', np.float64),
+    ('t1', 1, 4, 3, 'grouped', 'uniform', np.float64),
+    ('t1', 7, 1, 2, 'grouped', 'uniform', np.float64),
+    ('t2', 3000, 17, 3, 'grouped', 'uniform', np.float64),
+    ('t2', 3000, 17, 3, 'grouped', 'uniform', np.float32),
+    ('t2', 1001, 9, 4, 'gap', 'ties', np.float64),
+    ('t2', 200, 12, 3, 'interleaved', 'silent', np.float64),
+    ('t2', 129, 5, 2, 'grouped', 'nan', np.float64),
+    ('gt2', 777, 8, 3, 'grouped', 'uniform', np.float64),
+    ('gt2', 64, 6, 3, 'interleaved', 'silent', np.float32),
+]
+
+
+def _consequents(rng, pattern, n_rules, n_classes):
+    if pattern == 'grouped':
+        return sorted(rng.integers(0, n_classes, size=n_rules).tolist())
+    if pattern == 'gap':  # no rule speaks for class 1
+        return sorted(rng.choice([c for c in range(n_classes) if c != 1], size=n_rules).tolist())
+    if pattern == 'one class':
+        return [n_classes - 1] * n_rules
+    return rng.integers(0, n_classes, size=n_rules).tolist()  # not grouped by class
+
+
+@pytest.fixture(params=['default', 'grouped'])
+def route(request, monkeypatch):
+    """The thresholds as shipped, and the grouped route forced on every size of rule base."""
+    if request.param == 'grouped':
+        monkeypatch.setattr(eval_rules, '_GROUPED_MIN_RULES', 1)
+    return request.param
+
+
+def _evaluator(kind, firing, consequents, y):
+    base = _StubRuleBase(firing, consequents, getattr(fs.FUZZY_SETS, kind))
+    return eval_rules.evalRuleBase(base, np.zeros((len(y), 1)), y), base
+
+
+@pytest.mark.parametrize('kind, n, n_rules, n_classes, pattern, variant, dtype', CASES)
+def test_support_and_confidence_are_the_per_rule_values_to_the_bit(route, kind, n, n_rules, n_classes, pattern, variant,
+                                                                  dtype):
+    rng = np.random.default_rng(n * 31 + n_rules)
+    firing = _firing(rng, kind, n, n_rules, variant, dtype)
+    consequents = _consequents(rng, pattern, n_rules, n_classes)
+    y = rng.integers(0, n_classes, size=n)
+    evaluator, base = _evaluator(kind, firing, consequents, y)
+    interval = kind != 't1'
+
+    support = evaluator.compute_pattern_support()
+    confidence = evaluator.compute_pattern_confidence()
+    expected_support = _reference_support(firing, y, consequents, interval)
+    expected_confidence = _reference_confidence(firing, y, consequents, interval)
+
+    assert support.tobytes() == expected_support.tobytes()
+    assert confidence.tobytes() == expected_confidence.tobytes()
+    # the weights written on the rules are the same product of the same two arrays
+    evaluator.add_rule_weights()
+    assert np.array([r.support for r in base.rules]).tobytes() == expected_support.tobytes()
+    assert np.array([r.confidence for r in base.rules]).tobytes() == expected_confidence.tobytes()
+    assert np.array([r.score for r in base.rules]).tobytes() == (expected_confidence * expected_support).tobytes()
+
+
+@pytest.mark.parametrize('kind', ['t1', 't2'])
+def test_sums_follow_numpys_own_for_every_length(route, kind):
+    """The grouped sums reduce contiguous rows of a rules x samples table: they must equal the sum of one strided
+    column, whatever the number of samples (NumPy's pairwise bracketing depends on it)."""
+    rng = np.random.default_rng(5)
+    for n in list(range(1, 40)) + [63, 64, 65, 127, 128, 129, 255, 256, 257, 1000, 4097]:
+        firing = _firing(rng, kind, n, 4, 'uniform', np.float64)
+        y = rng.integers(0, 2, size=n)
+        consequents = [0, 0, 1, 1]
+        evaluator, _ = _evaluator(kind, firing, consequents, y)
+        interval = kind != 't1'
+        assert evaluator.compute_pattern_support().tobytes() == _reference_support(
+            firing, y, consequents, interval).tobytes(), n
+        assert evaluator.compute_pattern_confidence().tobytes() == _reference_confidence(
+            firing, y, consequents, interval).tobytes(), n
+
+
+def test_the_class_masks_are_built_once_per_class_with_rules(monkeypatch):
+    monkeypatch.setattr(eval_rules, '_GROUPED_MIN_RULES', 1)
+    rng = np.random.default_rng(1)
+    firing = _firing(rng, 't1', 50, 9, 'uniform', np.float64)
+    consequents = [0, 0, 0, 2, 2, 2, 2, 3, 3]  # class 1 has no rule: its mask is never needed
+    y = rng.integers(0, 4, size=50)
+    evaluator, _ = _evaluator('t1', firing, consequents, y)
+    calls = []
+    original = np.equal
+    monkeypatch.setattr(eval_rules.np, 'equal', lambda a, b, *args, **kw: calls.append(b) or original(a, b, *args, **kw))
+    evaluator.compute_pattern_support()
+    evaluator.compute_pattern_confidence()
+    assert sorted(calls) == [0, 0, 2, 2, 3, 3]
+
+
+def test_labels_given_as_a_column_keep_their_old_results_and_errors(route):
+    rng = np.random.default_rng(2)
+    firing = _firing(rng, 't1', 40, 5, 'uniform', np.float64)
+    consequents = [0, 0, 1, 1, 2]
+    y = rng.integers(0, 3, size=40)
+    evaluator, _ = _evaluator('t1', firing, consequents, y)
+    column = y.reshape(-1, 1)
+    # the support has always accepted a column of labels; the confidence has always refused it
+    assert evaluator.compute_pattern_support(None, column).tobytes() == _reference_support(
+        firing, y, consequents, False).tobytes()
+    with pytest.raises(IndexError):
+        evaluator.compute_pattern_confidence(None, column)
+    # labels too short for the samples fail in NumPy's broadcast, as they did
+    with pytest.raises(ValueError):
+        evaluator.compute_pattern_support(None, y[:-1])
+
+
+def test_a_rule_base_without_rules_gives_empty_arrays():
+    for kind in ('t1', 't2'):
+        firing = np.zeros((6, 0) if kind == 't1' else (6, 0, 2))
+        evaluator, _ = _evaluator(kind, firing, [], np.zeros(6, dtype=int))
+        assert evaluator.compute_pattern_support().shape == (0,)
+        assert evaluator.compute_pattern_confidence().shape == (0,)
