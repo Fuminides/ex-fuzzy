@@ -926,12 +926,34 @@ def _distributions(values: np.ndarray) -> np.ndarray:
     return values / totals
 
 
-def _snap_condition(variable: fs.fuzzyVariable, x: np.ndarray, low: float, high: float):
-    """Code of the condition of ``variable`` closest to ``low < x <= high`` on ``x`` (fuzzy Jaccard), or None."""
+class _Snapper:
+    """
+    The code of the condition of a linguistic variable closest to each interval of a feature, on reference data ``X``
+    (fuzzy Jaccard), or None. The memberships of a variable on its feature do not depend on the interval, so they are
+    computed once per feature; each distinct ``(feature, interval)`` is scored once, with the same operations as ever.
+    """
+
+    def __init__(self, partitions: list, X: np.ndarray):
+        self.partitions, self.X = partitions, X
+        self._memberships, self._codes = {}, {}
+
+    def code(self, feature: int, interval: tuple):
+        key = (feature, interval)
+        if key not in self._codes:
+            if feature not in self._memberships:
+                x = self.X[:, feature]
+                memberships = np.asarray(self.partitions[feature].compute_memberships(x), dtype=float)
+                if memberships.ndim != 2:
+                    raise ValueError('Snapping needs Type-1 linguistic variables.')
+                self._memberships[feature] = (x, memberships)
+            self._codes[key] = _snap_condition(*self._memberships[feature], *interval)
+        return self._codes[key]
+
+
+def _snap_condition(x: np.ndarray, memberships: np.ndarray, low: float, high: float):
+    """Code of the condition with ``memberships`` (one row per condition, on ``x``) closest to ``low < x <= high``
+    (fuzzy Jaccard), or None."""
     inside = ((x > low) & (x <= high)).astype(float)
-    memberships = np.asarray(variable.compute_memberships(x), dtype=float)
-    if memberships.ndim != 2:
-        raise ValueError('Snapping needs Type-1 linguistic variables.')
     overlap = np.minimum(memberships, inside).sum(axis=1)
     union = np.maximum(memberships, inside).sum(axis=1)
     similarity = np.divide(overlap, union, out=np.zeros_like(overlap), where=union > 0)
@@ -944,15 +966,12 @@ def _snapped_rule_base(conditions: list, consequents: np.ndarray, partitions: li
     """The rules rewritten with the conditions of ``partitions``, scored on ``(X, y_index)``."""
     if len(partitions) != X.shape[1]:
         raise ValueError(f'{len(partitions)} linguistic variables for {X.shape[1]} features.')
-    cache = {}
+    snapper = _Snapper(partitions, X)
     coded = []
     for rule_conditions, consequent in zip(conditions, consequents):
         codes = [-1] * X.shape[1]
         for feature, interval in rule_conditions.items():
-            key = (feature, interval)
-            if key not in cache:
-                cache[key] = _snap_condition(partitions[feature], X[:, feature], *interval)
-            codes[feature] = cache[key]
+            codes[feature] = snapper.code(feature, interval)
         # A condition that covers no reference sample has no counterpart: the rule is dropped.
         if rule_conditions and all(code is not None for code in codes):
             coded.append((codes, int(consequent), None))
@@ -1359,14 +1378,11 @@ def _snapped_ensemble(conditions: list, classes: np.ndarray, partitions: list, X
     # The ensemble's own probabilities are the targets (distillation): its columns follow ``classes``.
     targets = np.asarray(source.predict_proba(X), dtype=float)
 
-    cache, distinct = {}, {}
+    snapper, distinct = _Snapper(partitions, X), {}
     for rule_conditions in conditions:
         codes = [-1] * X.shape[1]
         for feature, interval in rule_conditions.items():
-            key = (feature, interval)
-            if key not in cache:
-                cache[key] = _snap_condition(partitions[feature], X[:, feature], *interval)
-            codes[feature] = cache[key]
+            codes[feature] = snapper.code(feature, interval)
         if rule_conditions and all(code is not None for code in codes):
             distinct.setdefault(tuple(codes), None)
     names = [value.item() if hasattr(value, 'item') else value for value in classes]

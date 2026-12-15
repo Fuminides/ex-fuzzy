@@ -114,3 +114,87 @@ def test_boosting_bias_is_the_initial_prediction_read_through_predict():
         staged = sum(model.learning_rate * tree.predict(probe) for tree in model.estimators_[:, 0])
         want = np.asarray(model.decision_function(probe), dtype=float) - staged  # the definition of the bias
         assert np.array_equal(ri.import_ensemble(model).mixture.intercept_, [0.0, want[0]])
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-09: the memberships of a snapped import's variables, once per feature
+# ------------------------------------------------------------------------------------------------------------
+
+def _slow_snap(variable, x, low, high):
+    """The code of the closest condition as it was written: the variable's memberships recomputed for the interval."""
+    inside = ((x > low) & (x <= high)).astype(float)
+    memberships = np.asarray(variable.compute_memberships(x), dtype=float)
+    overlap = np.minimum(memberships, inside).sum(axis=1)
+    union = np.maximum(memberships, inside).sum(axis=1)
+    similarity = np.divide(overlap, union, out=np.zeros_like(overlap), where=union > 0)
+    best = int(np.argmax(similarity))
+    return best if similarity[best] > 0 else None
+
+
+def _snap_data():
+    from sklearn.datasets import load_wine
+    from ex_fuzzy import fuzzy_sets as fs
+    from ex_fuzzy import utils
+    X, y = load_wine(return_X_y=True)
+    return X[:, :5], y, fs.enable_ordinal_conditions(utils.construct_partitions(X[:, :5], n_partitions=5))
+
+
+def test_snapper_codes_equal_the_definition():
+    X, _, partitions = _snap_data()
+    rng = np.random.default_rng(0)
+    snapper = ri._Snapper(partitions, X)
+    codes = set()
+    for feature in range(X.shape[1]):
+        column = X[:, feature]
+        low, high = column.min(), column.max()
+        intervals = [(-np.inf, low - 1.0), (high + 1.0, np.inf), (-np.inf, np.inf), (low, high), (-np.inf, high),
+                     (low, np.inf), (low - 1e300, 5e-324), (-0.0, 0.0 + 1e-300)]
+        for _ in range(60):
+            a, b = np.sort(rng.uniform(low - 0.1 * (high - low), high + 0.1 * (high - low), size=2))
+            intervals.append((float(a), float(b)))
+        for interval in intervals * 2:  # the second pass answers from the cache
+            got = snapper.code(feature, interval)
+            assert got == _slow_snap(partitions[feature], column, *interval)
+            codes.add(got)
+    assert None in codes and len(codes) > 4  # intervals no condition resembles, and several different conditions
+
+
+def test_snapper_computes_the_memberships_of_a_feature_once():
+    X, _, partitions = _snap_data()
+    calls = []
+    for feature, variable in enumerate(partitions):
+        original = variable.compute_memberships
+        variable.compute_memberships = lambda x, original=original, feature=feature: (calls.append(feature),
+                                                                                     original(x))[1]
+    snapper = ri._Snapper(partitions, X)
+    for low in np.linspace(-1.0, 1.0, 9):
+        for feature in (0, 3, 3, 0):
+            snapper.code(feature, (float(low), float(low) + 0.5))
+    assert sorted(calls) == [0, 3]  # one call per feature used, whatever the number of intervals
+
+
+def test_snapper_rejects_variables_that_are_not_type_one():
+    X, _, partitions = _snap_data()
+
+    class Interval:  # memberships with another number of axes
+        def compute_memberships(self, x):
+            return np.zeros((2, 3, len(x)))
+    with pytest.raises(ValueError, match='Type-1'):
+        ri._Snapper([Interval()] * X.shape[1], X).code(0, (0.0, 1.0))
+
+
+def test_a_snapped_tree_import_has_the_rules_of_the_definition():
+    from sklearn.tree import DecisionTreeClassifier
+    X, y, partitions = _snap_data()
+    tree = DecisionTreeClassifier(max_leaf_nodes=14, random_state=0).fit(X, y)
+    conditions, _, _ = ri._tree_leaves(tree.tree_)
+    expected = set()
+    for rule_conditions in conditions:
+        codes = [-1] * X.shape[1]
+        for feature, interval in rule_conditions.items():
+            codes[feature] = _slow_snap(partitions[feature], X[:, feature], *interval)
+        if rule_conditions and all(code is not None for code in codes):
+            expected.add(tuple(codes))
+    model = ri.import_tree(tree, X=X, partitions=partitions)
+    got = {tuple(rule.antecedents) for rule in model.rule_base.get_rules()}
+    assert got == expected and len(expected) > 3
