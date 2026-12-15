@@ -2188,10 +2188,16 @@ class FERL(BaseEstimator, ClassifierMixin):
 
         Returns:
             float
-                Best possible coverage value achievable by any new node
+                Best possible coverage value achievable by any new node. While the tree is being grown (``X`` is the
+                array the fit trains on, no sample weights) the only reader is the growing loop's test against
+                ``coverage_threshold``, so the search ends at the first coverage that reaches it and returns that
+                coverage, which can be below the maximum.
         """
         if len(X) == 0:
             return 0.0
+
+        if sample_weight is None and X is getattr(self, '_membership_source', None):
+            return self._best_coverage_while_growing(X, self.coverage_threshold)
 
         if sample_weight is None:
             sample_weight = np.ones(len(X))
@@ -2226,6 +2232,45 @@ class FERL(BaseEstimator, ClassifierMixin):
                         if total_weight > 0:
                             coverage = np.sum(weighted_memberships) / total_weight
                             max_coverage = max(max_coverage, coverage)
+
+        return max_coverage
+
+    def _best_coverage_while_growing(self, X, stop_at):
+        """
+        The coverage bound of the growing loop, from what the fit already holds, ending at the first coverage that
+        reaches ``stop_at``.
+
+        The generic computation of :meth:`_get_best_possible_coverage` multiplies the memberships along each leaf's path
+        and evaluates every fuzzy set on the leaf's rows. Here the leaf's rows are those where its stored
+        ``existing_membership`` exceeds 1e-10 (the same product, formed in the same order, as that of the path), and the
+        memberships of a set on them are the entries of the fit's membership table: the same values, summed in the same
+        order over the same rows, so each coverage is the same to the bit. A set learned after the table was built is not
+        in it and is evaluated on the leaf's rows as the generic computation does. The loop only asks whether some
+        coverage reaches the threshold; a NaN coverage never does and is skipped by ``max`` as before.
+        """
+        table = self._get_cached_memberships(X)
+        max_coverage = 0.0
+        for node in self.node_dict_access.values():
+            if len(node.get('children', {})) != 0:
+                continue
+            rows = node['existing_membership'] > 1e-10
+            count = np.count_nonzero(rows)
+            if count == 0:
+                continue
+            node_X = None
+            for feature, fuzzy_sets in enumerate(self.fuzzy_partitions_):
+                tabulated = len(table[feature])
+                for fuzzy_set_idx in range(len(fuzzy_sets)):
+                    if fuzzy_set_idx < tabulated:
+                        memberships = table[feature][fuzzy_set_idx][rows]
+                    else:
+                        if node_X is None:
+                            node_X = X[rows]
+                        memberships = np.asarray(fuzzy_sets[fuzzy_set_idx](node_X[:, feature]), dtype=float)
+                    coverage = np.sum(memberships) / count
+                    if coverage >= stop_at:
+                        return coverage
+                    max_coverage = max(max_coverage, coverage)
 
         return max_coverage
 

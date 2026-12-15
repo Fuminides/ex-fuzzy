@@ -2121,3 +2121,114 @@ def test_a_native_fit_that_fails_leaves_no_kernel_module_on_the_model(monkeypatc
         model.fit(X, y, patience=8)
     assert not hasattr(model, "_native_kernels")
     pickle.dumps(model)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The coverage bound of the growing loop reads the stored memberships and ends at the threshold
+
+def _reference_coverage(model, X):
+    """The best coverage of a new node, slowly and on its own: each leaf's path memberships multiplied in the path's
+    order, the rows above 1e-10, and every fuzzy set of every feature evaluated on those rows."""
+    best = 0.0
+    for node in model.node_dict_access.values():
+        if node.get("children"):
+            continue
+        membership = np.ones(len(X))
+        for feature, term in node["_cached_path"]:
+            membership = membership * model.fuzzy_partitions_[feature][term].membership(X[:, feature])
+        rows = membership > 1e-10
+        if not rows.any():
+            continue
+        for feature, variable in enumerate(model.fuzzy_partitions_):
+            for term in range(len(variable)):
+                best = max(best, float(np.sum(variable[term].membership(X[rows, feature])) / rows.sum()))
+    return best
+
+
+def _watch_the_coverage_bound(monkeypatch):
+    """Wrap the bound: per call of the growing loop its value and threshold, the slow reference, the generic computation
+    (a call with sample weights) and what the same state gives at other thresholds, which the fit never asks (the
+    threshold is read from the model: it is changed for one call)."""
+    calls = []
+    original = FERL._get_best_possible_coverage
+
+    def spy(self, X, y, sample_weight=None):
+        value = original(self, X, y, sample_weight)
+        if sample_weight is None:
+            threshold = self.coverage_threshold
+            reference = _reference_coverage(self, X)
+            probes = {}
+            try:
+                for probe in (0.05, 0.5, 0.9, reference, float(np.nextafter(reference, 2.0)), np.inf):
+                    self.coverage_threshold = probe
+                    probes[probe] = original(self, X, y)
+            finally:
+                self.coverage_threshold = threshold
+            calls.append(dict(value=value, threshold=threshold, reference=reference, probes=probes,
+                              generic=original(self, X, y, np.ones(len(X)))))
+        return value
+
+    monkeypatch.setattr(FERL, "_get_best_possible_coverage", spy)
+    return calls
+
+
+def _assert_the_bound_decides_like_the_maximum(calls):
+    assert len(calls) >= 1
+    for call in calls:
+        reference = call["reference"]
+        assert call["generic"] == reference                      # the generic computation is what it was
+        for threshold, value in [(call["threshold"], call["value"]), *call["probes"].items()]:
+            assert (value >= threshold) == (reference >= threshold)   # the loop decides as with the maximum
+            assert value <= reference
+            if reference < threshold:                            # when the loop would stop the value is the maximum
+                assert value == reference
+        assert call["probes"][np.inf] == reference               # searched to the end, the stored memberships agree
+        assert call["probes"][float(np.nextafter(reference, 2.0))] == reference
+
+
+@pytest.mark.parametrize("split_mode, metric, extra", [
+    ("fixed", "purity", {}), ("fixed", "cci", {}), ("learned", "cci", {}), ("fixed", "purity", dict(multiway_splits=True)),
+    ("fixed", "cci", dict(n_partitions=2)),
+])
+@pytest.mark.parametrize("threshold", [0.02, 0.25])
+def test_the_coverage_bound_while_growing_decides_like_the_full_maximum(monkeypatch, split_mode, metric, extra, threshold):
+    X, y = _gini_data(n=300, seed=4)
+    calls = _watch_the_coverage_bound(monkeypatch)
+    kwargs = dict(split_mode=split_mode, target_metric=metric, n_partitions=3, max_rules=14, min_improvement=-1.0,
+                  coverage_threshold=threshold, random_state=0)
+    FERL(**{**kwargs, **extra}).fit(X, y, patience=14)
+    _assert_the_bound_decides_like_the_maximum(calls)
+    if threshold == 0.02 and split_mode == "fixed" and metric == "purity" and not extra:
+        assert len(calls) > 5 and any(call["value"] < call["reference"] for call in calls)    # the search ended early
+        assert any(value < call["reference"] for call in calls for value in call["probes"].values())
+
+
+def test_the_coverage_bound_while_growing_ignores_memberships_below_the_support_limit(monkeypatch):
+    from ex_fuzzy import fuzzy_sets as fs
+    rng = np.random.default_rng(3)
+    X = np.r_[rng.random((120, 2)), rng.uniform(3.0, 5.0, size=(30, 2))]        # far rows: memberships 1e-40 and less
+    y = np.r_[(X[:120, 0] > 0.5).astype(int), rng.integers(0, 2, size=30)]
+    partitions = [fs.fuzzyVariable(name=f"x{f}", fuzzy_sets=[fs.gaussianFS("low", [0.0, 0.3], [0.0, 5.0]),
+                                                              fs.gaussianFS("high", [1.0, 0.3], [0.0, 5.0])])
+                  for f in range(2)]
+    assert 0.0 < partitions[0][0].membership(np.array([4.0]))[0] < 1e-10
+    for metric in ("purity", "cci"):
+        calls = _watch_the_coverage_bound(monkeypatch)
+        FERL(fuzzy_partitions=partitions, target_metric=metric, max_rules=8, min_improvement=-1.0, coverage_threshold=0.02,
+             random_state=0).fit(X, y, patience=8)
+        assert len(calls) > 2
+        _assert_the_bound_decides_like_the_maximum(calls)
+        monkeypatch.undo()
+
+
+def test_the_coverage_bound_while_growing_does_not_rebuild_the_leaf_rows_from_the_paths(monkeypatch):
+    X, y = _gini_data(n=300, seed=4)
+
+    def forbidden(self, node, X_):
+        raise AssertionError("the growing loop must use the stored memberships")
+
+    monkeypatch.setattr(FERL, "_get_node_samples_mask", forbidden)
+    for split_mode in ("fixed", "learned"):
+        model = FERL(split_mode=split_mode, n_partitions=3, max_rules=10, min_improvement=-1.0, coverage_threshold=0.05,
+                     random_state=0).fit(X, y, patience=10)
+        assert model.tree_rules > 3
