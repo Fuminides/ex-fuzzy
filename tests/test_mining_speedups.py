@@ -88,6 +88,42 @@ def test_pruning_matches_the_rule_by_rule_definition_at_exact_thresholds(kind, d
         assert _kept(mined) == expected
 
 
+class _Float32Variable:
+    """A fuzzy variable whose memberships are float32, as a user's own variable may give them."""
+
+    def __init__(self, variable):
+        self.variable = variable
+
+    def __call__(self, x):
+        return np.asarray(self.variable(x), dtype=np.float32)
+
+    def __len__(self):
+        return len(self.variable)
+
+    def __getattr__(self, name):
+        return getattr(self.variable, name)
+
+
+def test_pruning_of_float32_memberships_matches_the_rule_by_rule_definition_at_exact_thresholds():
+    # The supports are means in single precision: the same means taken in double precision move rules at thresholds
+    # set on the exact confidences and lifts.
+    X, y = _data(kind='continuous', seed=1)
+    variables = [_Float32Variable(v) for v in utils.construct_partitions(X, fs.FUZZY_SETS.t1)]
+    y_index = np.unique(y, return_inverse=True)[1]
+    bases = _unpruned(X, y_index, variables, 0.02, 3)
+    values = [v for per_base in _slow_confidence_lift(X, y_index, bases, variables) for v in per_base]
+    assert np.asarray(variables[0](X[:, 0])).dtype == np.float32
+    thresholds = []
+    for confidence, lift in (values[i] for i in np.random.default_rng(0).choice(len(values), 8, replace=False)):
+        thresholds += [(confidence, 0.0), (np.nextafter(confidence, 0), 0.0), (np.nextafter(confidence, 2), 0.0),
+                       (0.0, lift), (0.0, np.nextafter(lift, 0)), (0.0, np.nextafter(lift, 1e9))]
+    for confidence_threshold, lift_threshold in thresholds:
+        expected = _slow_prune(X, y_index, bases, variables, confidence_threshold, lift_threshold)
+        pruned = rl.MasterRuleBase([copy.copy(base) for base in bases])
+        rm.prune_rules_confidence_lift(X, y_index, pruned, variables, float(confidence_threshold), float(lift_threshold))
+        assert _kept(pruned) == expected
+
+
 @pytest.mark.parametrize('kind', [fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2])
 def test_pruning_of_a_class_with_two_rows_and_float32_data(kind):
     X, y = _data(seed=2, classes=3)
@@ -654,6 +690,28 @@ def test_carrying_the_rows_with_weight_grows_the_tree_of_full_length_weights(n, 
     fitted = Keeps(criterion=criterion, random_state=3, **params).fit(X, y)
     assert _same_nodes(expected, fitted.root_) and fitted.n_leaves_ > 8
     assert kept['rng'].bit_generator.state == reference_rng.bit_generator.state
+
+
+def test_rows_of_tiny_weight_still_count_in_the_children(monkeypatch):
+    # A steep ramp leaves many rows with weights far below 1e-12 but not zero: every sum of a node still holds them.
+    from ex_fuzzy import ferl_deep as fd
+    from ex_fuzzy.ferl_deep import DeepFERL
+    ramp, tiny = fd._ramp, []
+
+    def steep(x, center, h):
+        m = ramp(x, center, h) ** 25
+        tiny.append(bool(np.any((m > 0) & (m < 1e-12))))
+        return m
+
+    monkeypatch.setattr(fd, '_ramp', steep)
+    rng = np.random.default_rng(11)
+    X = rng.normal(size=(3000, 3))
+    y = (X[:, 0] + 0.5 * X[:, 1] * X[:, 2] + 0.5 * rng.normal(size=3000) > 0).astype(int)
+    params = dict(width=0.5, max_depth=6, min_leaf_w=1.0, random_state=0)
+    expected, _ = _full_length_tree(DeepFERL(**params), X, y)
+    fitted = DeepFERL(**params).fit(X, y)
+    assert any(tiny)
+    assert _same_nodes(expected, fitted.root_) and fitted.n_leaves_ > 4
 
 
 def test_a_fit_leaves_no_training_scratch_behind():
