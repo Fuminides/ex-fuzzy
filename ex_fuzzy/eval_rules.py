@@ -31,6 +31,58 @@ def _shared_firing(method):
     return wrapped
 
 
+# Below this many rules the rule-by-rule computation is the faster one: the grouped route's set-up (a transposed
+# copy of the firing, the class masks) is not repaid. Both give the same bits.
+_GROUPED_MIN_RULES = 8
+
+
+def _consequent_runs(consequents: list) -> list:
+    """The ``(start, stop)`` bounds of each maximal run of rules with the same consequent, in order."""
+    bounds, start = [], 0
+    for index in range(1, len(consequents)):
+        if consequents[index] != consequents[index - 1]:
+            bounds.append((start, index))
+            start = index
+    bounds.append((start, len(consequents)))
+    return bounds
+
+
+class _ClassMatches:
+    """
+    The samples of each class, for one evaluation: ``np.equal(y, consequent)`` as the evaluation of a single rule makes
+    it, built the first time a rule of that consequent asks and kept for the others (a class without rules never
+    reads ``y``).
+
+    ``mask`` is None when that is not one flag per sample (labels given as a column, say): the per-rule route, which
+    does whatever it always did with such labels, then takes over.
+    """
+
+    def __init__(self, y, n_samples: int) -> None:
+        self.y = y
+        self.n_samples = n_samples
+        self.masks = {}
+        self.weights_of = {}
+        self.indexes_of = {}
+
+    def mask(self, consequent):
+        if consequent not in self.masks:
+            mask = np.equal(self.y, consequent)
+            regular = mask.dtype == bool and mask.shape == (self.n_samples,)
+            self.masks[consequent] = mask if regular else None
+        return self.masks[consequent]
+
+    def weights(self, consequent) -> np.ndarray:
+        """The 0/1 integers the support multiplies the firing by (an integer array keeps the dtype of the product)."""
+        if consequent not in self.weights_of:
+            self.weights_of[consequent] = np.array(self.mask(consequent), dtype=int)
+        return self.weights_of[consequent]
+
+    def indexes(self, consequent) -> np.ndarray:
+        if consequent not in self.indexes_of:
+            self.indexes_of[consequent] = np.flatnonzero(self.mask(consequent))
+        return self.indexes_of[consequent]
+
+
 class evalRuleBase():
     """
     Class to evaluate a set of rules given a evaluation dataset.
@@ -116,7 +168,13 @@ class evalRuleBase():
 
 
     def _support_from_firing(self, antecedent_memberships: np.array, data_y: np.array) -> np.array:
-        """The pattern support of every rule, given the firing strengths of the samples and their labels."""
+        """
+        The pattern support of every rule, given the firing strengths of the samples and their labels.
+
+        The rules of a consequent are reduced together. Every reduced axis is a contiguous row of a rules x samples
+        table, so NumPy sums it as it summed the strided column of one rule (the same pairwise bracketing); the
+        products are the same elementwise products, and the mean divides the same sum by the same count.
+        """
         patterns = self._get_all_rules()
 
         if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
@@ -127,22 +185,44 @@ class evalRuleBase():
             res = np.zeros((len(patterns), 2))
 
         consequents = self.mrule_base.get_consequents()
+        interval = self.mrule_base.fuzzy_type() in (fs.FUZZY_SETS.t2, fs.FUZZY_SETS.gt2)
+        n_rules = len(patterns)
+        matches = _ClassMatches(data_y, antecedent_memberships.shape[0])
+        if n_rules >= _GROUPED_MIN_RULES and all(matches.mask(consequent) is not None for consequent in set(consequents[:n_rules])):
+            if interval:
+                # The two bounds of a rule are separate rows: ``firing[:, ix, 0]`` is strided, its row is not.
+                bounds = [np.ascontiguousarray(antecedent_memberships[:, :n_rules, side].T) for side in (0, 1)]
+            else:
+                table = np.ascontiguousarray(antecedent_memberships[:, :n_rules].T)
+            for start, stop in _consequent_runs(consequents[:n_rules]):
+                weights = matches.weights(consequents[start])
+                if interval:
+                    for side in (0, 1):
+                        res[start:stop, side] = np.mean(bounds[side][start:stop] * weights, axis=1)
+                else:
+                    res[start:stop] = np.mean(table[start:stop] * weights, axis=1)
+        else:
+            res = self._support_per_rule(antecedent_memberships, data_y, res)
+
+        if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t2 or self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.gt2:
+            res = np.mean(res, axis=1)
+
+        return res
+
+
+    def _support_per_rule(self, antecedent_memberships: np.array, data_y: np.array, res: np.array) -> np.array:
+        """The support of each rule on its own: what labels that are not a flat vector (the grouped route) get."""
+        consequents = self.mrule_base.get_consequents()
         fuzzy_type = self.mrule_base.fuzzy_type()
-        for ix, pattern in enumerate(patterns):
+        for ix, pattern in enumerate(self._get_all_rules()):
             consequent_match = np.array(np.equal(data_y, consequents[ix]), dtype=int)
             pattern_firing_strength = antecedent_memberships[:, ix]
 
-            # Handle T2/GT2 fuzzy sets which have interval-valued memberships
             if fuzzy_type == fs.FUZZY_SETS.t2 or fuzzy_type == fs.FUZZY_SETS.gt2:
-                # pattern_firing_strength is (n_samples, 2) for T2
-                # Compute support for lower and upper bounds separately
                 res[ix, 0] = np.mean(pattern_firing_strength[:, 0] * consequent_match)
                 res[ix, 1] = np.mean(pattern_firing_strength[:, 1] * consequent_match)
             else:
                 res[ix] = np.mean(pattern_firing_strength.reshape(-1, ) * consequent_match.reshape(-1, ))
-            
-        if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t2 or self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.gt2:
-            res = np.mean(res, axis=1)
 
         return res
 
@@ -219,7 +299,13 @@ class evalRuleBase():
 
 
     def _confidence_from_firing(self, antecedent_memberships: np.array, data_y: np.array) -> np.array:
-        """The pattern confidence of every rule, given the firing strengths of the samples and their labels."""
+        """
+        The pattern confidence of every rule, given the firing strengths of the samples and their labels.
+
+        Grouped by consequent as :meth:`_support_from_firing` is, with the same layout rule: each sum runs over a
+        contiguous row. The Type-2 denominator of a rule is one sum over its strided ``(samples, 2)`` view, which
+        no other layout reproduces, so it stays a call per rule.
+        """
         patterns = self._get_all_rules()
 
         if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t1:
@@ -229,7 +315,42 @@ class evalRuleBase():
         else:
             res = np.zeros((len(patterns), 2))
         consequents = self.mrule_base.get_consequents()
-        for ix, pattern in enumerate(patterns):
+        interval = self.mrule_base.fuzzy_type() in (fs.FUZZY_SETS.t2, fs.FUZZY_SETS.gt2)
+        n_rules = len(patterns)
+        matches = _ClassMatches(data_y, antecedent_memberships.shape[0])
+        if n_rules >= _GROUPED_MIN_RULES and all(matches.mask(consequent) is not None for consequent in set(consequents[:n_rules])):
+            if interval:
+                # The sums keep the dtype of the strengths, as the per-rule sums do: the quotient is formed in it.
+                denominators = np.array([np.sum(antecedent_memberships[:, ix]) for ix in range(n_rules)])
+            else:
+                table = np.ascontiguousarray(antecedent_memberships[:, :n_rules].T)
+                denominators = np.sum(table, axis=1)
+            for start, stop in _consequent_runs(consequents[:n_rules]):
+                indexes = matches.indexes(consequents[start])
+                if interval:
+                    # Only the class's samples and this run's rules are copied; each rule's row is its (m, 2) block.
+                    selected = np.ascontiguousarray(np.moveaxis(
+                        antecedent_memberships[:, start:stop][indexes], 1, 0))
+                    numerators = np.sum(selected.reshape(stop - start, -1), axis=1)
+                else:
+                    numerators = np.sum(np.take(table[start:stop], indexes, axis=1), axis=1)
+                divisors = denominators[start:stop]
+                # A rule that fires on nothing has confidence 0.
+                quotients = np.divide(numerators, divisors, out=np.zeros(stop - start), where=divisors != 0)
+                res[start:stop] = quotients[:, None] if interval else quotients
+        else:
+            res = self._confidence_per_rule(antecedent_memberships, data_y, res)
+
+        if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t2 or self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.gt2:
+            res = np.mean(res, axis=1)
+
+        return res
+
+
+    def _confidence_per_rule(self, antecedent_memberships: np.array, data_y: np.array, res: np.array) -> np.array:
+        """The confidence of each rule on its own: what labels that are not a flat vector get."""
+        consequents = self.mrule_base.get_consequents()
+        for ix, pattern in enumerate(self._get_all_rules()):
             antecedent_consequent_match = np.equal(data_y, consequents[ix])
             pattern_firing_strength = antecedent_memberships[:, ix]
             dem = np.sum(pattern_firing_strength)
@@ -238,9 +359,6 @@ class evalRuleBase():
             else:
                 res[ix] = np.sum(
                     pattern_firing_strength[antecedent_consequent_match]) / dem
-
-        if self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.t2 or self.mrule_base.fuzzy_type() == fs.FUZZY_SETS.gt2:
-            res = np.mean(res, axis=1)
 
         return res
 
