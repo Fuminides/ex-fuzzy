@@ -367,16 +367,16 @@ def test_additive_imports_of_wide_models_are_sparse_too():
     assert ri.additive_rule_classifier(narrow, np.zeros(3), 499).rule_base.rule_format == 'dense'
 
 
-def test_the_saved_text_of_a_wide_import_is_version_two_and_loads_back_as_it_was_written():
+def test_a_wide_import_is_saved_with_its_format_and_loads_back_as_it_was_written():
     import json
-    for d, version in ((499, 1), (500, 2)):
+    for d, saved_format in ((499, 'dense'), (500, 'sparse')):
         rules = _wide_rules(d)
         master, _ = ri.rule_base_from_intervals(rules, d, 3)
         model = ri.RuleBasedClassifier(master)
         text = ri.save_rule_classifier(model)
-        assert json.loads(text)['version'] == version
+        assert json.loads(text)['version'] == 2 and json.loads(text)['rule_format'] == saved_format
         loaded = ri.load_rule_classifier(text)
-        assert loaded.rule_base.rule_format == ('sparse' if version == 2 else 'dense')
+        assert loaded.rule_base.rule_format == saved_format
         X = np.random.default_rng(3).normal(size=(40, d))
         assert np.array_equal(loaded.firing(X), model.firing(X))
         assert ri.load_rule_classifier(text, rule_format='dense').rule_base.rule_format == 'dense'
@@ -405,3 +405,155 @@ def test_a_wide_file_of_version_1_loads_dense():
     X = np.random.default_rng(4).normal(size=(40, d))
     assert np.array_equal(loaded.firing(X), model.firing(X))
     assert ri.load_rule_classifier(text, rule_format='auto').rule_base.rule_format == 'sparse'
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-06: every model is saved as version 2 with its rule format, and a one-vs-rest model is not text inside text
+# ------------------------------------------------------------------------------------------------------------
+
+def _models():
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.multiclass import OneVsRestClassifier
+    from sklearn.tree import DecisionTreeClassifier
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 5))
+    y = np.digitize(X[:, 0] + 0.5 * X[:, 1] * X[:, 2], [-0.5, 0.5])
+    labels = np.array(['low', 'mid', 'high'])[y]
+    return X, y, labels, dict(
+        tree=DecisionTreeClassifier(max_leaf_nodes=9, random_state=0).fit(X, labels),
+        gbm=GradientBoostingClassifier(n_estimators=5, max_leaf_nodes=4, random_state=0).fit(X, y),
+        ovr=OneVsRestClassifier(DecisionTreeClassifier(max_leaf_nodes=6, random_state=0)).fit(X, labels))
+
+
+def _dense_codes_of(rule):
+    """The conditions of a rule read from the code of every feature (not from ``used_antecedents``)."""
+    return [[feature, int(code)] for feature, code in enumerate(rule.antecedents) if code >= 0]
+
+
+def _answers(model, X):
+    return (model.firing(X), model.predict(X), model.predict_proba(X), model.rule_base.rule_format)
+
+
+def _equal_answers(a, b):
+    return all(np.array_equal(x, y) if isinstance(x, np.ndarray) else x == y for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize('rule_format', ['dense', 'sparse'])
+def test_a_saved_model_holds_the_conditions_of_its_rules_and_its_format(rule_format):
+    import json
+    X, _, _, sources = _models()
+    for name in ('tree', 'gbm'):
+        model = ri.as_rule_classifier(sources[name], rule_format=rule_format)
+        assert model.rule_base.rule_format == rule_format
+        document = json.loads(ri.save_rule_classifier(model))
+        assert document['version'] == 2 and document['rule_format'] == rule_format
+        saved = [rule for base in document['rule_bases'] for rule in base]
+        rules = [rule for base in model.rule_base.get_rulebases() for rule in base.get_rules()]
+        assert len(saved) == len(rules) > 3
+        for written, rule in zip(saved, rules):
+            assert 'antecedents' not in written
+            assert written['conditions'] == _dense_codes_of(rule)
+        loaded = ri.load_rule_classifier(ri.save_rule_classifier(model))
+        assert _equal_answers(_answers(loaded, X), _answers(model, X))
+        assert loaded.rule_base.rule_format == rule_format
+        assert loaded.rule_base.get_rules() == model.rule_base.get_rules()
+        assert loaded.complexity() == model.complexity()
+
+
+@pytest.mark.parametrize('rule_format', ['dense', 'sparse'])
+def test_files_written_before_load_to_the_same_model_in_every_format(rule_format):
+    """A version 1 file (a code per feature, no format) and a version 2 one without ``rule_format``, written out here as
+    the library did, load as dense (the default), and as asked."""
+    import json
+    X, _, _, sources = _models()
+    model = ri.as_rule_classifier(sources['gbm'], rule_format=rule_format)
+    document = json.loads(ri.save_rule_classifier(model))
+    n_features = X.shape[1]
+
+    def as_version_1(saved):
+        rule_bases = []
+        for base in saved['rule_bases']:
+            rule_bases.append([{**{key: value for key, value in rule.items() if key != 'conditions'},
+                                'antecedents': [dict(map(tuple, rule['conditions'])).get(feature, -1)
+                                                for feature in range(n_features)]} for rule in base])
+        old = {key: value for key, value in saved.items() if key not in ('rule_format', 'rule_bases')}
+        old['version'], old['rule_bases'] = 1, rule_bases
+        return old
+    version_1 = as_version_1(document)
+    version_2_sparse = {key: value for key, value in document.items() if key != 'rule_format'}
+    version_2_sparse['rule_format'] = 'sparse'
+    for saved, default_format in ((version_1, 'dense'), (version_2_sparse, 'sparse')):
+        text = json.dumps(saved)
+        assert ri.load_rule_classifier(text).rule_base.rule_format == default_format
+        for asked in ('dense', 'sparse'):
+            loaded = ri.load_rule_classifier(text, rule_format=asked)
+            assert loaded.rule_base.rule_format == asked
+            assert _equal_answers(_answers(loaded, X)[:3] + (asked,), _answers(model, X)[:3] + (asked,))
+    assert ri.load_rule_classifier(json.dumps(version_1)).rule_base.get_rules() == model.rule_base.get_rules()
+
+
+def test_a_one_vs_rest_model_is_written_and_read_as_dicts(monkeypatch):
+    """One ``json.dumps`` writes the whole model and one ``json.loads`` reads it: the members are not text inside it."""
+    import json
+    X, _, _, sources = _models()
+    model = ri.as_rule_classifier(sources['ovr'], rule_format='sparse')
+    assert len(model.members) == 3
+    calls = {'dumps': 0, 'loads': 0}
+    dumps, loads = json.dumps, json.loads
+
+    def counting_dumps(*args, **kwargs):
+        calls['dumps'] += 1
+        return dumps(*args, **kwargs)
+
+    def counting_loads(*args, **kwargs):
+        calls['loads'] += 1
+        return loads(*args, **kwargs)
+    monkeypatch.setattr(json, 'dumps', counting_dumps)
+    monkeypatch.setattr(json, 'loads', counting_loads)
+    text = ri.save_rule_classifier(model)
+    assert calls == {'dumps': 1, 'loads': 0}
+    loaded = ri.load_rule_classifier(text)
+    assert calls == {'dumps': 1, 'loads': 1}
+    monkeypatch.undo()
+    document = json.loads(text)
+    assert document['version'] == 3 and [member['version'] for member in document['members']] == [2, 2, 2]
+    assert [member['rule_format'] for member in document['members']] == ['sparse'] * 3
+    assert [member.rule_base.rule_format for member in loaded.members] == ['sparse'] * 3
+    assert np.array_equal(loaded.predict_proba(X), model.predict_proba(X))
+    assert np.array_equal(loaded.predict(X), model.predict(X))
+    assert np.array_equal(loaded.firing(X), model.firing(X))
+    dense = ri.load_rule_classifier(text, rule_format='dense')
+    assert [member.rule_base.rule_format for member in dense.members] == ['dense'] * 3
+    assert np.array_equal(dense.predict_proba(X), model.predict_proba(X))
+    dense_model = ri.as_rule_classifier(sources['ovr'], rule_format='dense')
+    again = ri.load_rule_classifier(ri.save_rule_classifier(dense_model))
+    assert [member.rule_base.rule_format for member in again.members] == ['dense'] * 3
+
+
+def test_a_bad_one_vs_rest_document_fails_as_it_did():
+    import json
+    _, _, _, sources = _models()
+    document = json.loads(ri.save_rule_classifier(ri.as_rule_classifier(sources['ovr'])))
+    for broken, message in (
+            (dict(document, kind='other'), 'Unknown rule classifier kind'),
+            (dict(document, members=['not a document'] + document['members'][1:]), 'Not a rule classifier'),
+            (dict(document, members=[dict(document['members'][0], format='x')] + document['members'][1:]),
+             'Not a rule classifier'),
+            (dict(document, members=[dict(document['members'][0], version=9)] + document['members'][1:]),
+             'Unknown rule classifier version')):
+        with pytest.raises(ValueError, match=message):
+            ri.load_rule_classifier(json.dumps(broken))
+
+
+def test_a_model_with_rules_of_both_formats_is_saved_as_sparse():
+    import json
+    X, _, _, sources = _models()
+    model = ri.as_rule_classifier(sources['tree'], rule_format='dense')
+    base = model.rule_base.get_rulebases()[0]
+    base.get_rules()[0] = base.get_rules()[0].as_sparse()
+    assert model.rule_base.rule_format == 'mixed'
+    text = ri.save_rule_classifier(model)
+    assert json.loads(text)['rule_format'] == 'sparse'
+    loaded = ri.load_rule_classifier(text)
+    assert loaded.rule_base.rule_format == 'sparse'
+    assert np.array_equal(loaded.predict_proba(X), model.predict_proba(X))

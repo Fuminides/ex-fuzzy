@@ -331,9 +331,11 @@ def test_save_and_load_round_trip_a_sparse_model(wine):
         as_dense = ri.load_rule_classifier(text, rule_format='dense')
         assert as_dense.rule_base.rule_format == 'dense'
         np.testing.assert_array_equal(as_dense.predict_proba(probes), sparse.predict_proba(probes))
-        # A dense model is still written as version 1, and loads as sparse on request.
+        # A dense model is written as version 2 too, with its format, and loads as sparse on request.
         dense_text = ri.save_rule_classifier(ri.as_rule_classifier(source, rule_format='dense'))
-        assert json.loads(dense_text)['version'] == 1
+        dense_document = json.loads(dense_text)
+        assert dense_document['version'] == 2 and dense_document['rule_format'] == 'dense'
+        assert ri.load_rule_classifier(dense_text).rule_base.rule_format == 'dense'
         assert ri.load_rule_classifier(dense_text, rule_format='sparse').rule_base.rule_format == 'sparse'
 
 
