@@ -178,6 +178,22 @@ Performance
     0.95 to 0.97 times on 3,000 rows with 60 rules and 5 output sets. Timings on idle cores are pending.
   - The class attribute ``condition_gather_elements`` and the method ``_gathers_conditions`` of the regression
     problem are removed: the objective has one gather.
+- **BaseFuzzyRulesRegressor**, prediction and the PyTorch objective; **Type-2 centroids**; **fuzzy cognitive
+  maps**. Predictions, objective values, centroids and simulated states are identical to the bit:
+
+  - ``predict`` validates its input once, not three times, and gathers the firing of product rules from a
+    table of the conditions they read: 0.51 to 0.76 of its time with crisp consequents (one row to 100,000
+    rows) and 0.75 to 0.90 with fuzzy consequents.
+  - The PyTorch objective rounds the population once, skips the decode and the comparisons it does not use,
+    and keeps the memberships so that a chunk of samples is a slice (on the device, in the same bytes):
+    0.67 to 0.83 of its time on nine shapes.
+  - ``compute_centroid_iv`` does what its two end points share once and does not sort a grid that is in
+    order already: 0.68 to 0.85 of its time, and the construction of an interval Type-2 regression rule base
+    0.68 to 0.83.
+  - A cognitive map converts its connections once per run and labels only the state it returns: a map over a
+    DataFrame runs in a twenty-third to a thirty-first of its time, one over an array in 0.80 to 1.0.
+    ``import ex_fuzzy.cognitive_maps`` no longer loads pandas: 0.18 of the import time.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **Inference**: memberships, firing strengths, predictions and rule text are identical to the bit, for
   Type-1 and interval Type-2 rule bases, dense, sparse and mixed, and for imported trees and forests:
 
@@ -268,6 +284,15 @@ Performance
   - Saving writes each rule's conditions, not a code per feature. A one-vs-rest model's members are no
     longer written to text and parsed back. At 1,700 features, saving and loading a dense model takes 0.6
     to 0.7 of the time, a one-vs-rest model 0.56, and the file of a dense model is a fifth of its size.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
+- **Rule import**, second round. Firing, predictions, reports and evidence are identical to the bit:
+
+  - The rule form of a fuzzy tree evaluates each factor shared by several terms once per call, and each
+    shared product of factors once: the rule form of a DeepFERL of depth 12 fires in 0.55 of its time and
+    predicts probabilities in 0.58. FERL rule forms take what they took.
+  - A one-vs-rest model of crisp members copies its union's firing from its members' columns instead of
+    firing the union again: ``rule_report`` takes 0.76 to 0.88 of its time on models of trees and RuleFit,
+    ``rule_evidence`` 0.87 to 0.93.
   - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **Rule mining and evidence combination**: mined rule bases, candidate pools and combined evidence are
   identical to the bit:
