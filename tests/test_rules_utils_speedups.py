@@ -392,3 +392,106 @@ def test_columns_with_few_whole_values_after_a_varied_prefix_or_before_it_are_de
     late[300:, 1] = np.arange(100)            # two values for the first rows, a hundred later
     late[:, 2] = np.arange(n) % 3             # always three values
     assert utils.detect_categorical_mask(late).tolist() == [0, 0, 3]
+
+
+# --------------------------------------------------------------------------------------------------- UTILS-02
+def quantile_matrices():
+    rng = np.random.default_rng(5)
+    out = {}
+    for n, d in ((1, 1), (2, 3), (7, 4), (60, 13), (400, 1), (400, 6)):
+        base = rng.normal(size=(n, d)) * 3
+        out[f'normal {n}x{d}'] = base
+        out[f'float32 {n}x{d}'] = base.astype(np.float32)
+        out[f'int64 {n}x{d}'] = rng.integers(-20, 20, size=(n, d))
+        out[f'uint8 {n}x{d}'] = rng.integers(0, 200, size=(n, d)).astype(np.uint8)
+        out[f'ties {n}x{d}'] = np.round(base)
+        out[f'signed zeros {n}x{d}'] = np.where(rng.random(size=(n, d)) < 0.5, -0.0, 0.0)
+        out[f'F order {n}x{d}'] = np.asfortranarray(base)
+        if n > 2:
+            holes = base.copy()
+            holes[rng.random(size=base.shape) < 0.2] = np.nan
+            out[f'NaN {n}x{d}'] = holes
+            infinite = base.copy()
+            infinite[0, 0] = np.inf
+            out[f'inf {n}x{d}'] = infinite
+            out[f'spread overflows {n}x{d}'] = np.where(rng.random(size=(n, d)) < 0.5, -1e308, 1e308)
+    return out
+
+
+def column_by_column_percentiles(x, quantiles):
+    """What ``np.nanpercentile(x, quantiles, axis=0)`` does: every column on its own, its NaNs left out."""
+    x = np.asarray(x)
+    return np.stack([np.nanpercentile(x[:, column], quantiles) for column in range(x.shape[1])], axis=1)
+
+
+@pytest.mark.parametrize('n_partitions', [2, 3, 4, 6, 8])
+def test_compute_quantiles_equals_the_nanpercentile_of_every_column_in_value_dtype_and_layout(n_partitions):
+    import warnings
+    for name, X in quantile_matrices().items():
+        quantiles = np.linspace(0, 100, n_partitions)
+        with warnings.catch_warnings(record=True) as expected_warnings:
+            warnings.simplefilter('always')
+            expected = np.nanpercentile(X, quantiles, axis=0)
+        with warnings.catch_warnings(record=True) as got_warnings:
+            warnings.simplefilter('always')
+            got = utils.compute_quantiles(X, n_partitions)
+        assert got.dtype == expected.dtype and got.shape == expected.shape and got.strides == expected.strides, name
+        assert got.tobytes() == expected.tobytes(), name
+        assert [str(w.message) for w in got_warnings] == [str(w.message) for w in expected_warnings], name
+        if X.dtype.kind != 'f' or not np.isnan(X).any():
+            assert np.array_equal(got, column_by_column_percentiles(X, quantiles), equal_nan=True), name
+
+
+def test_partition_parameters_are_unchanged_with_and_without_nan_for_every_fuzzy_type():
+    import warnings
+    for name, X in quantile_matrices().items():
+        if X.shape[0] < 3:
+            continue
+        for function in (utils.t1_n_partition_parameters, utils.t1_n_gaussian_partition_parameters, utils.t2_n_partition_parameters):
+            for n_partitions in (2, 3, 5):
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    got = function(X, n_partitions)
+                    reference = utils.np.nanpercentile
+                    try:
+                        # the reference: the same function with the old column by column quantiles
+                        utils._percentile = lambda x, quantiles: np.nanpercentile(x, quantiles, axis=0)
+                        expected = function(X, n_partitions)
+                    finally:
+                        utils._percentile = ORIGINAL_PERCENTILE
+                assert got.dtype == expected.dtype and got.strides == expected.strides, (name, function.__name__, n_partitions)
+                assert got.tobytes() == expected.tobytes(), (name, function.__name__, n_partitions)
+
+
+ORIGINAL_PERCENTILE = utils._percentile
+
+
+def test_a_nan_free_matrix_goes_through_np_percentile_and_any_other_through_nanpercentile(monkeypatch):
+    calls = []
+    real_percentile, real_nanpercentile = np.percentile, np.nanpercentile
+    monkeypatch.setattr(np, 'percentile', lambda *a, **k: calls.append('percentile') or real_percentile(*a, **k))
+    monkeypatch.setattr(np, 'nanpercentile', lambda *a, **k: calls.append('nanpercentile') or real_nanpercentile(*a, **k))
+    X = np.random.default_rng(0).normal(size=(50, 30))
+    utils.compute_quantiles(X, 5)
+    assert calls == ['percentile']
+    del calls[:]
+    X[3, 4] = np.nan
+    utils.compute_quantiles(X, 5)
+    assert calls == ['nanpercentile']
+    del calls[:]
+    X[3, 4] = np.inf
+    utils.compute_quantiles(X, 5)
+    assert calls == ['nanpercentile']
+    del calls[:]
+    utils.compute_quantiles(np.where(np.arange(30) % 2 == 0, -1e308, 1e308) * np.ones((50, 1)), 5)
+    assert calls == ['nanpercentile']          # a spread that overflows warns once per column there
+    del calls[:]
+    utils.compute_quantiles(np.arange(60).reshape(20, 3), 4)
+    assert calls == ['percentile']
+
+
+def test_the_domain_of_a_variable_still_comes_from_nanmin_and_nanmax_because_the_quantile_rows_lose_the_sign_of_zero():
+    X = np.array([[-0.0], [0.0], [0.0]])
+    assert np.signbit(np.nanmin(X, axis=0)).all() and not np.signbit(np.percentile(X, [0], axis=0)).any()
+    variables = utils.t1_fuzzy_partitions_dataset(X)
+    assert np.signbit(variables[0].linguistic_variables[0].domain[0])
