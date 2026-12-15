@@ -537,3 +537,18 @@ def test_per_class_mining_is_the_union_of_one_mining_call_per_class(monkeypatch,
     assert got['features'] == expected['features'] and got['terms'] == expected['terms']
     for key in ('consequent', 'weight', 'confidence', 'support', 'quality', 'firing'):
         np.testing.assert_array_equal(got[key], expected[key])
+
+
+def test_the_rule_form_of_a_wide_model_is_sparse(fitted, iris, monkeypatch):
+    """to_rule_classifier chooses its rule format as the importers do (rule_import.resolve_import_rule_format):
+    sparse from AUTO_SPARSE_FEATURES features on. The threshold is lowered here to the four iris features."""
+    from ex_fuzzy import rule_import as ri
+    X = iris[0].to_numpy()
+    dense = fitted.to_rule_classifier()
+    assert dense.rule_base.rule_format == 'dense'
+    monkeypatch.setattr(ri, 'AUTO_SPARSE_FEATURES', 4)
+    sparse = fitted.to_rule_classifier()
+    assert sparse.rule_base.rule_format == 'sparse'
+    assert np.array_equal(sparse.firing(X), dense.firing(X))
+    assert np.array_equal(sparse.predict_proba(X), dense.predict_proba(X))
+    assert np.array_equal(sparse.predict(X), dense.predict(X))
