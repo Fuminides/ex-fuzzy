@@ -395,6 +395,24 @@ def _numeric_values(column) -> np.ndarray:
     return column.to_numpy(dtype=float, na_value=np.nan)
 
 
+def _level_codes(column, levels: list) -> np.ndarray:
+    """The code of each value of a categorical column: its level's position in ``levels``, and ``len(levels)``
+    for a missing value or a level not in ``levels``.
+
+    The Python dictionary lookup (which is how a level matches a value: 1, 1.0 and True are one level) is done
+    once for each distinct value of the column, not for each row. ``pd.factorize`` finds the distinct values with
+    the same hash and equality, and gives every missing value (NaN, None, NA, NaT) the code -1, which indexes
+    the last entry of the table.
+    """
+    import pandas as pd
+
+    positions = {level: float(index) for index, level in enumerate(levels)}
+    other = float(len(levels))
+    rows, distinct = pd.factorize(column.astype(object).to_numpy())
+    table = np.array([positions.get(value, other) for value in distinct.tolist()] + [other], dtype=float)
+    return table[rows]
+
+
 class Preprocessor:
     """The one preprocessing every method shares, fitted on a training fold.
 
@@ -409,6 +427,15 @@ class Preprocessor:
     """
 
     def fit(self, frame) -> 'Preprocessor':
+        self._fit(frame)
+        return self
+
+    def fit_transform(self, frame) -> np.ndarray:
+        """``fit(frame).transform(frame)``, encoding the frame once."""
+        return self._fit(frame)[:, self.keep_]
+
+    def _fit(self, frame) -> np.ndarray:
+        """Fit on ``frame``; the encoded matrix of all its columns, before the constant ones are dropped."""
         import pandas as pd
 
         self.columns_ = []
@@ -429,12 +456,15 @@ class Preprocessor:
                     levels = sorted(column.dropna().unique().tolist(), key=str)
                 self.columns_.append(dict(name=str(name), source=name, kind='categorical', levels=levels))
         matrix, names, categorical = self._encode(frame)
-        keep = np.array([np.unique(matrix[:, index]).size > 1 for index in range(matrix.shape[1])], dtype=bool)
+        # min != max is "more than one distinct value", as the sorting np.unique counted them (-0.0 and 0.0 are
+        # one value in both). A NaN can only come from the median of a column holding both infinities: such a
+        # column has two distinct values, and NaN != NaN keeps it, as it is kept there.
+        keep = (matrix.min(axis=0) != matrix.max(axis=0)) if len(matrix) else np.zeros(matrix.shape[1], dtype=bool)
         self.keep_ = keep
         self.feature_names_ = [name for name, kept in zip(names, keep) if kept]
         self.categorical_ = np.array([flag for flag, kept in zip(categorical, keep) if kept], dtype=bool)
         self.dropped_constant_ = [name for name, kept in zip(names, keep) if not kept]
-        return self
+        return matrix
 
     def _encode(self, frame) -> tuple:
         blocks, names, categorical = [], [], []
@@ -451,10 +481,7 @@ class Preprocessor:
                     names.append(f'{spec["name"]}__missing')
                     categorical.append(True)
             else:
-                codes = {level: float(index) for index, level in enumerate(spec['levels'])}
-                other = float(len(spec['levels']))
-                blocks.append(np.array([codes.get(value, other) for value in column.astype(object).tolist()],
-                                       dtype=float))
+                blocks.append(_level_codes(column, spec['levels']))
                 names.append(spec['name'])
                 categorical.append(True)
         matrix = np.column_stack(blocks) if blocks else np.zeros((len(frame), 0))
@@ -1971,8 +1998,8 @@ def prepare_split(data: TaskData, repeat: int, fold: int, structure: bool = Fals
     also how its training fold divides for the equal-time protocol (:func:`inner_structure`)."""
     train, test = data.split(repeat, fold)
     train, test = np.asarray(train, dtype=int), np.asarray(test, dtype=int)
-    preprocessor = Preprocessor().fit(data.X.iloc[train])
-    return dict(X_train=preprocessor.transform(data.X.iloc[train]), y_train=data.y[train],
+    preprocessor = Preprocessor()
+    return dict(X_train=preprocessor.fit_transform(data.X.iloc[train]), y_train=data.y[train],
                 X_test=preprocessor.transform(data.X.iloc[test]), y_test=data.y[test],
                 feature_names=preprocessor.feature_names_, preprocessing=preprocessor.summary(),
                 n_train=int(len(train)), n_test=int(len(test)),

@@ -340,3 +340,112 @@ def test_the_lock_is_removed_when_the_takeover_fails(monkeypatch, tmp_path):
         bench.claim_unit(unit, tmp_path)
     assert [path.name for path in claim.parent.iterdir()] == [claim.name]
     assert json.loads(claim.read_text())['pid'] == 111  # the dead claim is still there to be taken later
+
+
+# ------------------------------------------------------------------------------------------- preparing a split
+
+def _slow_codes(column, levels):
+    """The code of each row by one dictionary lookup per row: the definition the fast encoding must keep."""
+    codes = {level: float(index) for index, level in enumerate(levels)}
+    other = float(len(levels))
+    return np.array([codes.get(value, other) for value in column.astype(object).tolist()], dtype=float)
+
+
+def _categorical_columns():
+    rng = np.random.default_rng(5)
+    n = 300
+    strings = pd.Series(rng.choice(['a', 'b', 'c', 'zz'], n).tolist(), dtype=object)
+    strings[::7], strings[3::11], strings[5::13] = None, np.nan, pd.NA
+    pool = [1, 1.0, True, 0, False, 2.0, 'x']  # a Python list: NumPy would turn it into strings
+    mixed = pd.Series([pool[i] for i in rng.integers(0, len(pool), n)], dtype=object)
+    ordered = pd.Series(pd.Categorical(rng.choice(['lo', 'mid', 'hi'], n), categories=['hi', 'mid', 'lo', 'none'],
+                                       ordered=True))
+    ordered[::9] = np.nan
+    nullable = pd.Series(pd.array(rng.random(n) < 0.5, dtype='boolean'))
+    nullable[::8] = pd.NA
+    return dict(strings=strings, mixed=mixed, ordered=ordered, nullable=nullable,
+                integers=pd.Series(pd.Categorical(rng.integers(0, 6, n))), flags=pd.Series(rng.random(n) < 0.3),
+                nothing=pd.Series([None] * n, dtype=object))
+
+
+@pytest.mark.parametrize('name', list(_categorical_columns()))
+def test_level_codes_are_the_dictionary_lookup_of_every_row_with_missing_and_unseen_on_the_extra_code(name):
+    column = _categorical_columns()[name]
+    seen = column.iloc[:200]
+    levels = sorted(seen.dropna().unique().tolist(), key=str)
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        present = set(seen.dropna().unique().tolist())
+        levels = [level for level in column.cat.categories.tolist() if level in present]
+    for part in (seen, column.iloc[200:], column):  # the training rows, rows with levels it never saw, all
+        fast = bench._level_codes(part, levels)
+        assert fast.dtype == np.float64 and np.array_equal(fast, _slow_codes(part, levels))
+    if name in ('strings', 'ordered', 'nullable', 'nothing'):  # columns with missing values: the extra code is used
+        assert (bench._level_codes(column, levels) == len(levels)).any()
+
+
+def test_the_extra_code_goes_to_missing_values_and_to_levels_the_training_fold_lacks():
+    frame = pd.DataFrame({'c': pd.Series(['b', 'a', None, 'b', 'a'], dtype=object)})
+    preprocessor = bench.Preprocessor().fit(frame)
+    test = pd.DataFrame({'c': pd.Series(['a', 'b', 'new', None, np.nan], dtype=object)})
+    assert preprocessor.transform(test).ravel().tolist() == [0.0, 1.0, 2.0, 2.0, 2.0]
+    assert preprocessor.transform(frame).ravel().tolist() == [1.0, 0.0, 2.0, 1.0, 0.0]
+
+
+def _preprocessing_frames():
+    rng = np.random.default_rng(11)
+    n = 200
+    tiny = rng.normal(size=n) * 1e-300
+    return pd.DataFrame({
+        'plain': rng.normal(size=n), 'tiny': tiny, 'huge': rng.normal(size=n) * 1e300,
+        'constant': np.full(n, 2.5), 'constant_int': np.full(n, 4), 'allnan': np.full(n, np.nan),
+        'signed_zero': np.where(rng.random(n) < 0.5, 0.0, -0.0), 'infinite': np.where(rng.random(n) < 0.1, np.inf, 1.0),
+        'both_infinite': np.where(rng.random(n) < 0.5, np.inf, -np.inf), 'only_infinite': np.full(n, np.inf),
+        'missing_once': pd.Series([1.0] * (n - 1) + [np.nan]),
+        'inf_pair_missing': pd.Series([np.inf, -np.inf] + [np.nan] * (n - 2)),
+        'letters': pd.Series(rng.choice(list('abc'), n),
+                                                                                      dtype=object),
+        'one_letter': pd.Series(['q'] * n, dtype=object), 'letter_or_missing': pd.Series(
+            ['q'] * (n - 2) + [None, None], dtype=object)})
+
+
+@pytest.mark.filterwarnings('ignore:invalid value encountered')  # the median of both infinities
+def test_columns_constant_in_the_training_fold_are_found_as_the_sorting_np_unique_finds_them():
+    frame = _preprocessing_frames()
+    preprocessor = bench.Preprocessor().fit(frame)
+    matrix = preprocessor._encode(frame)[0]
+    slow = np.array([np.unique(matrix[:, index]).size > 1 for index in range(matrix.shape[1])])
+    assert np.array_equal(preprocessor.keep_, slow)
+    dropped = set(preprocessor.dropped_constant_)
+    # a column the median fills to one value is constant: only its missing-value indicator varies
+    assert {'constant', 'constant_int', 'allnan', 'signed_zero', 'only_infinite', 'one_letter',
+            'missing_once'} <= dropped
+    # the median of both infinities is NaN: the column keeps two infinities and the NaN
+    assert {'plain', 'tiny', 'huge', 'infinite', 'both_infinite', 'inf_pair_missing', 'inf_pair_missing__missing',
+            'missing_once__missing', 'letters', 'letter_or_missing'}.isdisjoint(dropped)
+
+
+@pytest.mark.filterwarnings('ignore:invalid value encountered')
+def test_fit_transform_is_fit_then_transform_and_a_frame_without_rows_keeps_no_column():
+    frame = _preprocessing_frames()
+    together = bench.Preprocessor()
+    expected = bench.Preprocessor().fit(frame)
+    assert np.array_equal(together.fit_transform(frame), expected.transform(frame), equal_nan=True)
+    assert together.feature_names_ == expected.feature_names_ and together.summary() == expected.summary()
+    empty = bench.Preprocessor().fit(frame.iloc[:0])
+    assert empty.feature_names_ == [] and empty.transform(frame).shape == (len(frame), 0)
+
+
+def test_prepare_split_encodes_the_training_fold_once(monkeypatch):
+    encoded = []
+    encode = bench.Preprocessor._encode
+
+    def counting(self, frame):
+        encoded.append(len(frame))
+        return encode(self, frame)
+
+    monkeypatch.setattr(bench.Preprocessor, '_encode', counting)
+    data = _tiny_task(bench.get_task('diabetes'))
+    prepared = bench.prepare_split(data, 0, 0)
+    train, test = data.split(0, 0)
+    assert encoded == [len(train), len(test)]
+    assert prepared['X_train'].shape[0] == len(train) and prepared['X_test'].shape[0] == len(test)
