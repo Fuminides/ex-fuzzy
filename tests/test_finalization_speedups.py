@@ -291,3 +291,112 @@ def test_type_1_survivors_keep_the_weights_they_had_before_pruning():
             for old, new in zip(before[id(rule)], (rule.score, rule.support, rule.confidence)):
                 assert np.float64(old).tobytes() == np.float64(new).tobytes()
     assert compared > 100 and pruned > 20
+
+
+# ------------------------------------------------------------------------------------------- per-rule accuracy
+def _accuracies_with_scikit_learn(evaluation, rule_base, X, labels):
+    """What ``add_classification_metrics`` computed one rule at a time, with scikit-learn, before it counted."""
+    from sklearn.metrics import accuracy_score
+    winners, _ = rule_base._winning_rules(X, precomputed_truth=evaluation.precomputed_truth)
+    preds = rule_base.winning_rule_predict(X, precomputed_truth=evaluation.precomputed_truth)
+    names = rule_base.get_consequents_names()
+    if isinstance(labels[0], str):
+        preds = np.array([str(names[int(p)]) if p != -1 else 'Unknown' for p in preds])
+    out = []
+    for index in range(len(rule_base.get_rules())):
+        mine = winners == index
+        out.append(float(accuracy_score(labels[mine], preds[mine])) if mine.sum() else 0.0)
+    return out
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('strings', [False, True])
+@pytest.mark.parametrize('unknown', [False, True])
+@pytest.mark.parametrize('absent_class', [False, True])
+def test_per_rule_accuracy_equals_the_scikit_learn_one(kind, strings, unknown, absent_class):
+    from ex_fuzzy import utils
+    checked = never_win = unwon_samples = 0
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(150, 5))
+        y = np.argmax(X[:, :3] + 0.7 * rng.normal(size=(150, 3)), axis=1)
+        if absent_class:
+            y = np.where(y == 2, 0, y)
+        problem = evf.FitRuleBase(X, y, int(rng.integers(2, 20)), 2, 3,
+                                  linguistic_variables=utils.construct_partitions(X, kind, n_partitions=3),
+                                  fuzzy_type=kind, allow_unknown=unknown)
+        rule_base = problem._construct_ruleBase(
+            rng.integers(np.asarray(problem.xl).astype(int), np.asarray(problem.xu).astype(int) + 1), kind)
+        if not rule_base.get_rules():
+            continue
+        labels = y
+        if strings:
+            rule_base.rename_cons(['alpha', 'beta', 'gamma'])
+            labels = np.asarray(['alpha', 'beta', 'gamma'])[y]
+        evaluation = eval_rules.evalRuleBase(rule_base, X, labels, precomputed_truth=problem._precomputed_truth)
+        evaluation.add_rule_weights()
+        evaluation.add_classification_metrics()
+        expected = _accuracies_with_scikit_learn(evaluation, rule_base, X, evaluation.y)
+        actual = [rule.accuracy for rule in rule_base.get_rules()]
+        assert all(type(value) is float for value in actual)
+        assert [np.float64(a).tobytes() for a in actual] == [np.float64(b).tobytes() for b in expected]
+        winners = rule_base._winning_rules(X, precomputed_truth=problem._precomputed_truth)[0]
+        never_win += sum(1 for index in range(len(actual)) if not (winners == index).any())
+        unwon_samples += int((winners == -1).sum())
+        checked += 1
+    assert checked > 3
+
+
+def test_the_unwon_samples_and_the_rules_that_never_win_are_exercised():
+    # Rule bases where some rule wins nothing and some samples fire no rule: accuracy 0.0, and -1 counts for none.
+    from ex_fuzzy import utils
+    found = 0
+    for seed in range(30):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(120, 4))
+        y = (X[:, 0] > 0).astype(int)
+        problem = evf.FitRuleBase(X, y, 25, 2, 2, linguistic_variables=utils.construct_partitions(
+            X, fs.FUZZY_SETS.t1, n_partitions=3), allow_unknown=True)
+        rule_base = problem._construct_ruleBase(
+            rng.integers(np.asarray(problem.xl).astype(int), np.asarray(problem.xu).astype(int) + 1), fs.FUZZY_SETS.t1)
+        if not rule_base.get_rules():
+            continue
+        evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=problem._precomputed_truth)
+        evaluation.add_rule_weights()
+        evaluation.add_classification_metrics()
+        winners = rule_base._winning_rules(X, precomputed_truth=problem._precomputed_truth)[0]
+        silent = [index for index in range(len(rule_base.get_rules())) if not (winners == index).any()]
+        if silent and (winners == -1).any():
+            found += 1
+            assert all(rule_base.get_rules()[index].accuracy == 0.0 for index in silent)
+            assert [rule.accuracy for rule in rule_base.get_rules()] == _accuracies_with_scikit_learn(
+                evaluation, rule_base, X, y)
+    assert found > 0
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_a_full_evaluation_finds_the_winners_once(monkeypatch, kind):
+    rule_base, X, y, truth = _random_rule_base(kind, 7)
+    evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
+    winners = _count_calls(monkeypatch, rules.MasterRuleBase, '_winning_rules')
+    accuracy = []
+    original = eval_rules.accuracy_score
+    monkeypatch.setattr(eval_rules, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
+    evaluation.add_full_evaluation()
+    assert len(winners) == 1
+    assert len(accuracy) == 1                       # the global one: none per rule
+    del winners[:]
+    evaluation.add_classification_metrics()
+    assert len(winners) == 1
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_a_finalization_finds_the_winners_twice_and_asks_scikit_learn_for_one_accuracy(monkeypatch, kind):
+    model, calls, X, y = _fit(kind)
+    problem, gene, X_, y_ = calls[0]
+    winners = _count_calls(monkeypatch, rules.MasterRuleBase, '_winning_rules')
+    accuracy = []
+    original = eval_rules.accuracy_score
+    monkeypatch.setattr(eval_rules, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
+    model._finalized_rule_base(problem, gene, X_, y_)
+    assert len(winners) == 2 and len(accuracy) == 1

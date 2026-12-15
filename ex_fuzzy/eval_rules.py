@@ -367,8 +367,15 @@ class evalRuleBase():
                 aux_counter += 1
 
 
+    def _winners(self, X: np.array) -> tuple:
+        """The winning rule of each sample of ``X`` (-1: none) and the consequent each one predicts."""
+        winning_rules, _winning_association_degrees = self.mrule_base._winning_rules(
+            X, precomputed_truth=self.precomputed_truth)
+        return winning_rules, self.mrule_base._winning_consequents(winning_rules, False)
+
+
     @_shared_firing
-    def add_classification_metrics(self, X: np.array=None, y: np.array=None) -> None:
+    def add_classification_metrics(self, X: np.array=None, y: np.array=None, winners: tuple=None) -> None:
         """
         Adds the accuracy of each rule in the master rule base. It also adds the f1, precision and recall scores.
         If X and y are None uses the train set.
@@ -376,6 +383,8 @@ class evalRuleBase():
         Args:
             X: array of shape samples x features
             y: array of shape samples
+            winners: the result of ``_winners`` for these samples, when the caller has it already (the rule
+                weights must not have changed since).
         """
         # Early return if no rules exist
         if len(self.mrule_base.get_rules()) == 0:
@@ -395,8 +404,7 @@ class evalRuleBase():
             self.add_rule_weights()
 
 
-        winning_rules, _winning_association_degrees = self.mrule_base._winning_rules(actual_X, precomputed_truth=self.precomputed_truth)
-        preds = self.mrule_base.winning_rule_predict(actual_X, precomputed_truth=self.precomputed_truth)
+        winning_rules, preds = self._winners(actual_X) if winners is None else winners
 
 
         # Predictions are consequent indexes, so they are named when the labels are names.
@@ -404,21 +412,21 @@ class evalRuleBase():
         if isinstance(actual_y[0], str):
             preds = np.array([str(consequents_names[int(p)]) if p != -1 else 'Unknown' for p in preds])
 
-
+        # A rule's accuracy is the share of the samples it wins that its consequent classifies as the label says: two
+        # integer counts and one division, as ``accuracy_score`` makes it. A sample no rule wins (-1) counts for none.
+        actual_y = np.asarray(actual_y)
+        if actual_y.ndim == 2 and actual_y.shape[1] == 1:
+            actual_y = actual_y[:, 0]
         rules = self.mrule_base.get_rules()
+        won = winning_rules >= 0
+        wins = np.bincount(winning_rules[won], minlength=len(rules))
+        hits = np.bincount(winning_rules[won & (actual_y == preds)], minlength=len(rules))
         for jx in range(len(rules)):
-                relevant_samples = winning_rules == jx
-                if np.sum(relevant_samples) > 0:
-                    relevant_labels = actual_y[relevant_samples]
-                    relevant_preds = preds[relevant_samples]
-
-                    rules[jx].accuracy = accuracy_score(relevant_labels, relevant_preds)
-                else:
-                    rules[jx].accuracy = 0.0
+                rules[jx].accuracy = float(hits[jx] / wins[jx]) if wins[jx] > 0 else 0.0
                 
     
     @_shared_firing
-    def classification_eval(self, weights_done: bool = False) -> float:
+    def classification_eval(self, weights_done: bool = False, winners: tuple = None) -> float:
         """
         Returns the matthews correlation coefficient for a classification task using
         the rules evaluated.
@@ -426,6 +434,8 @@ class evalRuleBase():
         Args:
             weights_done: True when the caller has just computed the rule weights (``add_rule_weights``) and no
                 rule has changed since, so they are not computed again. The default computes them first.
+            winners: the result of ``_winners`` for the evaluator's samples, when the caller has it already (with
+                the same rule weights).
 
         Returns:
             mattews correlation coefficient. (float in [-1, 1])
@@ -439,7 +449,7 @@ class evalRuleBase():
         from sklearn.metrics import matthews_corrcoef
         if not weights_done:
             self.add_rule_weights()
-        preds = self.mrule_base.winning_rule_predict(self.X, precomputed_truth=self.precomputed_truth)
+        preds = (self._winners(self.X) if winners is None else winners)[1]
 
         self.mcc = matthews_corrcoef(self.y, preds)
         self.acc = accuracy_score(self.y, preds)
@@ -588,9 +598,11 @@ class evalRuleBase():
         """
         if not weights_done:
             self.add_rule_weights()
-        self.add_classification_metrics()
+        # The winners are the same for the per-rule accuracies and for the global metrics: found once.
+        winners = self._winners(self.X) if self.mrule_base.get_rules() else None
+        self.add_classification_metrics(winners=winners)
         # The weights are in place in either case: classification_eval does not compute them a second time.
-        self.classification_eval(weights_done=True)
+        self.classification_eval(weights_done=True, winners=winners)
     
 
     def bootstrap_support_rules(self, X: np.array, y: np.array, n_samples: int):
