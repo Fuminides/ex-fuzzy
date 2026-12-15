@@ -240,6 +240,44 @@ class _FiredRuleBase:
         return getattr(self._rule_base, name)
 
 
+def _crisp_support_confidence(firing: np.ndarray, y_index: np.ndarray, class_indexes: np.ndarray,
+                              for_class: np.ndarray, n_classes: int) -> tuple:
+    """Support and confidence of rules whose firing is 0 or 1 on every sample, from counts: sums of 0/1 values are
+    integers, exact in any order (``evalRuleBase`` and the matrix form below sum the same integers). A rule against its
+    class speaks for every other label, an unknown one included."""
+    n_samples, n_rules = firing.shape
+    known = np.flatnonzero(y_index >= 0)
+    onehot = np.zeros((n_samples, n_classes))
+    onehot[known, y_index[known]] = 1.0
+    of_class = (firing.T @ onehot)[np.arange(n_rules), class_indexes]
+    totals = firing.sum(axis=0)
+    matched = np.where(for_class, of_class, totals - of_class)
+    return matched / n_samples, np.divide(matched, totals, out=np.zeros_like(matched), where=totals > 0)
+
+
+def _fuzzy_support_confidence(firing: np.ndarray, y_index: np.ndarray, consequents: np.ndarray) -> tuple:
+    """``evalRuleBase.compute_pattern_support`` and ``compute_pattern_confidence`` of a Type-1 firing matrix, forming
+    each rule's sums as they do: the mean of the firing times the 0/1 match, a sum of the firing and a sum of the
+    firing of the matching samples, each a pairwise sum of one contiguous vector (the rule's row of the transposed
+    matrix, which holds the same values as its strided column)."""
+    n_samples, n_rules = firing.shape
+    rows = np.ascontiguousarray(firing.T)
+    matches = {}
+    support, confidence = np.zeros(n_rules), np.zeros(n_rules)
+    for index in range(n_rules):
+        label = int(consequents[index])
+        if label not in matches:
+            hit = y_index == label
+            matches[label] = hit, hit.astype(float)
+        hit, weight = matches[label]
+        row = rows[index]
+        support[index] = np.mean(row * weight)
+        total = np.sum(row)
+        if total != 0:
+            confidence[index] = np.sum(row[hit]) / total
+    return support, confidence
+
+
 def _rule_rows(model: rule_import.RuleBasedClassifier, fired, y_index: np.ndarray) -> list:
     rules_list = model.rule_base.get_rules()
     if not rules_list:
@@ -252,7 +290,17 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, fired, y_index: np.ndarra
     for_class = _rule_for_class(model)
 
     coverage = firing.mean(axis=0)
-    if np.array_equal(class_indexes, consequents) and for_class.all():
+    by_evaluator = np.array_equal(class_indexes, consequents) and for_class.all()
+    # evalRuleBase's own arithmetic is reproduced for Type-1 strengths held as float64 (an interval Type-2 rule base
+    # averages its two bounds, and strengths of another dtype are summed in it): those keep its route.
+    raw = fired.raw
+    reproduced = not by_evaluator or (model.rule_base.fuzzy_type() == fs.FUZZY_SETS.t1 and raw.ndim == 2
+                                      and raw.dtype == np.float64)
+    if reproduced and np.all((firing == 0) | (firing == 1)):
+        support, confidence = _crisp_support_confidence(firing, y_index, class_indexes, for_class, int(model.nclasses_))
+    elif by_evaluator and reproduced:
+        support, confidence = _fuzzy_support_confidence(firing, y_index, consequents)
+    elif by_evaluator:
         evaluator = eval_rules.evalRuleBase(_FiredRuleBase(model.rule_base, fired.raw), fired.prepared, y_index)
         support = np.asarray(evaluator.compute_pattern_support(), dtype=float)
         confidence = np.asarray(evaluator.compute_pattern_confidence(), dtype=float)

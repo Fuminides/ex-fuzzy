@@ -118,3 +118,92 @@ def test_the_labels_of_a_model_are_indexed_in_its_class_order(wine):
     # A series, as the benchmark passes labels.
     import pandas as pd
     assert np.array_equal(rp._labels_index(model, pd.Series(labels)), rp._labels_index(model, labels))
+
+
+# ------------------------------------------------------------------------------------------------------------
+# PROT-06: support and confidence of the rules without evalRuleBase's loop
+# ------------------------------------------------------------------------------------------------------------
+
+def _eval_rule_base_arithmetic(firing, y_index, consequents):
+    """What ``eval_rules.evalRuleBase`` does for each rule of a Type-1 firing matrix: the strided column of the rule
+    and a comparison of all the labels with its consequent, one rule at a time."""
+    support, confidence = np.zeros(firing.shape[1]), np.zeros(firing.shape[1])
+    for index in range(firing.shape[1]):
+        match = np.array(np.equal(y_index, consequents[index]), dtype=int)
+        column = firing[:, index]
+        support[index] = np.mean(column.reshape(-1, ) * match.reshape(-1, ))
+        denominator = np.sum(column)
+        confidence[index] = 0 if denominator == 0 else np.sum(column[np.equal(y_index, consequents[index])]) / denominator
+    return support, confidence
+
+
+@pytest.mark.parametrize('n_samples', [1, 7, 9, 130, 1000, 20000])
+@pytest.mark.parametrize('n_rules', [1, 3, 11])
+def test_fuzzy_support_and_confidence_are_the_sums_of_evalrulebase(n_samples, n_rules):
+    # Pairwise sums of a column and of a contiguous copy of it agree at every length (NumPy itself is the judge).
+    rng = np.random.default_rng(n_samples * 31 + n_rules)
+    firing = rng.random((n_samples, n_rules)) ** 3
+    firing[rng.random((n_samples, n_rules)) < 0.5] = 0.0
+    firing[:, -1] = 0.0 if n_rules > 1 else firing[:, -1]  # a rule that never fires
+    y_index = rng.integers(-1, 3, size=n_samples)
+    consequents = rng.integers(0, 4, size=n_rules)  # class 3 has no samples
+    want = _eval_rule_base_arithmetic(firing, y_index, consequents)
+    got = rp._fuzzy_support_confidence(firing, y_index, consequents)
+    assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1])
+
+
+@pytest.mark.parametrize('n_samples', [1, 9, 400])
+def test_crisp_support_and_confidence_are_counts_for_and_against_a_class(n_samples):
+    rng = np.random.default_rng(n_samples)
+    n_rules = 7
+    firing = (rng.random((n_samples, n_rules)) < 0.3).astype(float)
+    y_index = rng.integers(-1, 3, size=n_samples)
+    class_indexes = rng.integers(0, 3, size=n_rules)
+    for_class = rng.random(n_rules) < 0.6
+    support, confidence = rp._crisp_support_confidence(firing, y_index, class_indexes, for_class, 3)
+    for index in range(n_rules):
+        match = y_index == class_indexes[index]
+        target = match if for_class[index] else ~match
+        matched = float(firing[:, index][target].sum())
+        total = float(firing[:, index].sum())
+        assert support[index] == matched / n_samples
+        assert confidence[index] == (matched / total if total > 0 else 0.0)
+
+
+@pytest.mark.parametrize('kind', ['tree', 'snapped', 'boosting', 'one_vs_rest', 'interval_type2'])
+def test_report_rows_are_those_of_evalrulebase_by_the_route_of_their_firing(wine, monkeypatch, kind):
+    import ex_fuzzy
+    from ex_fuzzy import eval_rules, fuzzy_sets as fs, utils
+    from sklearn.ensemble import GradientBoostingClassifier
+    X, y = wine
+    if kind == 'tree':
+        model = ri.import_tree(DecisionTreeClassifier(max_leaf_nodes=12, random_state=0).fit(X, y))
+    elif kind == 'snapped':
+        model = ri.import_tree(DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y), X=X, y=y,
+                               partitions=utils.construct_partitions(X, fs.FUZZY_SETS.t1))
+    elif kind == 'boosting':
+        model = ri.as_rule_classifier(GradientBoostingClassifier(n_estimators=4, max_depth=2, random_state=0).fit(X, y))
+    elif kind == 'one_vs_rest':
+        from sklearn.multiclass import OneVsRestClassifier
+        model = ri.as_rule_classifier(OneVsRestClassifier(DecisionTreeClassifier(max_depth=2, random_state=0)).fit(X, y))
+    else:
+        native = ex_fuzzy.BaseFuzzyRulesClassifier(nRules=6, nAnts=2, fuzzy_type=fs.FUZZY_SETS.t2)
+        model = ri.as_rule_classifier(native.fit(X, y, n_gen=3, pop_size=10, random_state=0))
+    y_index = rp._labels_index(model, y)
+    evaluated = []
+    original = eval_rules.evalRuleBase
+    monkeypatch.setattr(eval_rules, 'evalRuleBase', lambda *a, **k: evaluated.append(1) or original(*a, **k))
+    rows = rp.rule_report(model, X, y)['rules']
+    # Only an interval Type-2 model is still evaluated by evalRuleBase.
+    assert bool(evaluated) == (kind == 'interval_type2')
+    if rp._rule_for_class(model).all() and np.array_equal(rp._rule_class_indexes(model), model.rule_base.get_consequents()):
+        evaluator = original(model.rule_base, model.prepare_inputs(X), y_index)
+        assert [row['support'] for row in rows] == evaluator.compute_pattern_support().tolist()
+        assert [row['confidence'] for row in rows] == evaluator.compute_pattern_confidence().tolist()
+    elif kind in ('boosting', 'one_vs_rest'):
+        firing = model.firing(X)
+        classes, for_class = rp._rule_class_indexes(model), rp._rule_for_class(model)
+        match = y_index[:, None] == classes[None, :]
+        target = np.where(for_class[None, :], match, ~match).astype(float)
+        matched = (firing * target).sum(axis=0)
+        assert [row['support'] for row in rows] == (matched / len(X)).tolist()
