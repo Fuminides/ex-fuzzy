@@ -251,6 +251,43 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
                               firing_cache, packed)
     if firing is None:
         return None
+    return score_firing(decoded, firing, y, n_classes, ds_mode, allow_unknown, tolerance, alpha, beta, interval,
+                        labels, max_conditions=max_conditions, pareto=pareto)
+
+
+class _ConditionCounts:
+    """
+    The conditions of each rule of a candidate whose rules are columns of a pool's firing table: what
+    ``_DecodedCandidate.antecedents`` gives the objective when the antecedents themselves are not at hand.
+    """
+
+    __slots__ = ('counts',)
+
+    def __init__(self, counts: np.ndarray) -> None:
+        self.counts = counts
+
+    def __getitem__(self, keep: np.ndarray) -> '_ConditionCounts':
+        return _ConditionCounts(self.counts[keep])
+
+    def n_conditions(self) -> int:
+        return int(self.counts.sum())
+
+
+def score_firing(decoded: _DecodedCandidate, firing: np.ndarray, y: np.ndarray,
+                 n_classes: int, ds_mode: int, allow_unknown: bool,
+                 tolerance: float, alpha: float, beta: float,
+                 interval: bool, labels: Optional[_LabelDomain] = None, *,
+                 max_conditions: int, pareto: bool = False,
+                 record: Optional[dict] = None):
+    """
+    The part of :func:`score_candidate` after the firing strengths: ``firing`` is the ``(samples, rules)``
+    table (``(samples, rules, 2)`` for ``interval``) of the candidate's rules in class-major order, a contiguous
+    array of its own, as ``_fitness.score_rulebase`` reads it. ``decoded.antecedents`` may be
+    :class:`_ConditionCounts`.
+    ``record``, a dict, receives what the rule base route leaves on the rules it scores: the scores and the
+    accuracies of the first pass, the rules kept, and (interval) the scores of the second pass.
+    """
+    n_rules = len(decoded.consequents)
     # score_rulebase normalizes the labels here: a pandas Series would broadcast
     # against the grouped (rules, samples) reductions instead of masking them.
     y = np.asarray(y)
@@ -267,9 +304,13 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     wins = np.bincount(winners[eligible], minlength=n_rules)
     accuracy = np.divide(correct_wins, wins, out=np.zeros(n_rules),
                          where=wins != 0)
+    if record is not None:
+        record.update(scores=scores, accuracy=accuracy, wins=wins)
     # prune_bad_rules drops 'score < tolerance or accuracy == 0.0'.  A NaN score
     # is retained because 'NaN < tolerance' is False.
     keep = ~(scores < tolerance) & (accuracy != 0.0)
+    if record is not None:
+        record['keep'] = keep
     if not keep.any():
         return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta,
                                               pareto))
@@ -277,6 +318,8 @@ def score_candidate(decoded: _DecodedCandidate, truth, X: np.ndarray, y: np.ndar
     if interval:
         firing = np.ascontiguousarray(firing[:, keep])
         scores = _dominance(firing, y, consequents, mask_cache)
+        if record is not None:
+            record['final'] = scores
         association = _association(firing, scores, weights[keep], ds_mode)
         winners = np.argmax(association, axis=1)
         best = np.max(association, axis=1)
@@ -305,7 +348,8 @@ def _objective(prediction: np.ndarray, consequents: np.ndarray, antecedents, y: 
     counts = (_class_counts(y, prediction, n_classes) if labels is None
               else _class_counts_encoded(prediction, labels))
     covered = np.count_nonzero(np.bincount(consequents, minlength=n_classes))
-    conditions = _decoded_conditions(antecedents)
+    conditions = (antecedents.n_conditions() if isinstance(antecedents, _ConditionCounts)
+                  else _decoded_conditions(antecedents))
     return _as_score(_penalized_objective(_macro_f1(*counts), covered, conditions, n_classes,
                                           max_conditions, alpha, beta, pareto))
 
@@ -391,7 +435,8 @@ def score_candidate_rule_major(decoded: _DecodedCandidate, table: Optional[np.nd
                                class_rows: _ClassRows, n_classes: int, ds_mode: int, allow_unknown: bool,
                                tolerance: float, alpha: float, beta: float,
                                labels: Optional[_LabelDomain] = None, *, max_conditions: int,
-                               pareto: bool = False):
+                               pareto: bool = False,
+                               record: Optional[dict] = None):
     """
     :func:`score_candidate` for a Type-1 candidate of condition rows, on a rule-major firing table.
 
@@ -421,8 +466,12 @@ def score_candidate_rule_major(decoded: _DecodedCandidate, table: Optional[np.nd
     correct_wins = np.bincount(winners[correct], minlength=n_rules)
     wins = np.bincount(winners[eligible], minlength=n_rules)
     accuracy = np.divide(correct_wins, wins, out=np.zeros(n_rules), where=wins != 0)
+    if record is not None:
+        record.update(scores=scores, accuracy=accuracy, wins=wins)
     # A NaN score is retained because 'NaN < tolerance' is False, as in score_candidate.
     keep = ~(scores < tolerance) & (accuracy != 0.0)
+    if record is not None:
+        record['keep'] = keep
     if not keep.any():
         return _as_score(_penalized_objective(0.0, 0, 0, n_classes, max_conditions, alpha, beta, pareto))
     consequents = consequents[keep]
