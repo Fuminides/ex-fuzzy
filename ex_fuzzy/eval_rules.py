@@ -4,11 +4,9 @@ This file contains the classes to perform rule classification evaluation.
 from functools import wraps
 
 import numpy as np
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, confusion_matrix
 
 from . import rules
 from . import fuzzy_sets as fs
-from . import permutation_test as pt
 from . import bootstrapping_test as bt
 
 
@@ -564,7 +562,7 @@ class evalRuleBase():
             self.acc = 0.0
             return self.mcc
 
-        from sklearn.metrics import matthews_corrcoef
+        from sklearn.metrics import accuracy_score, matthews_corrcoef
         if not weights_done:
             self.add_rule_weights()
         preds = (self._winners(self.X) if winners is None else winners)[1]
@@ -666,6 +664,7 @@ class evalRuleBase():
         Returns:
             p-value of the permutation test.
         """
+        from . import permutation_test as pt  # it defines a scikit-learn classifier: only the tests that need it load it
         X = self.X if X is None else X
         y = self.y if y is None else y
         rng = np.random.default_rng(random_state)

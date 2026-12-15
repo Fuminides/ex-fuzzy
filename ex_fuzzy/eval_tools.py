@@ -25,8 +25,6 @@ The module is designed to provide both quick evaluation capabilities and in-dept
 analysis tools for understanding fuzzy model behavior and performance characteristics.
 """
 import numpy as np
-import pandas as pd
-import sklearn.metrics as metrics
 
 from . import evolutionary_fit as evf
 
@@ -190,6 +188,7 @@ class FuzzyEvaluator():
         if y_true.dtype.kind in 'OUS' and y_pred.dtype.kind not in 'OUS':
             y_true = _label_indexes(self.fl_classifier.classes_names, y_true)
 
+        import sklearn.metrics as metrics
         try:
             metric_function = getattr(metrics, metric)
         except AttributeError:
