@@ -106,6 +106,15 @@ Performance
   - Measured at background priority, a default fit takes 0.28 to 0.50 of its former time on three tasks of
     1,500 to 6,000 rows, and fits with other depths, criteria and numbers of resamples on 7,000 to 20,000
     rows take 0.24 to 0.70. Timings on idle cores are pending.
+- **DeepFERL**, second round. Fits and every prediction are identical to the bit:
+
+  - The leaf read-outs (``predict_ds`` with ``leaves_only``, ``predict_credal``, ``predict_set``,
+    ``firing_strength``) collect the leaves alone and find them from the node names' prefixes, not by a
+    pairwise scan of the names: 0.18 to 0.26 of their time on 3,000 rows. ``predict_proba`` is unchanged.
+  - A node carries only its rows with weight, not weight vectors over the whole training set: a fit takes
+    0.70 of its time on 20,000 rows, 0.87 on 60,000 rows at depth 8 and 0.91 on 3,000 rows.
+  - ``ferl_deep`` imports the fitness module only for the first fit with the CCI criterion.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **BaseFuzzyRulesClassifier** (genetic search), scoring of a candidate. Every score, the search and the
   fitted model are identical to the bit:
 
@@ -259,6 +268,23 @@ Performance
   - Saving writes each rule's conditions, not a code per feature. A one-vs-rest model's members are no
     longer written to text and parsed back. At 1,700 features, saving and loading a dense model takes 0.6
     to 0.7 of the time, a one-vs-rest model 0.56, and the file of a dense model is a fifth of its size.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
+- **Rule mining and evidence combination**: mined rule bases, candidate pools and combined evidence are
+  identical to the bit:
+
+  - ``prune_rules_confidence_lift`` computes the supports of all the rules of a length at once, and Type-1
+    mining reuses the class supports its itemset search computed: ``multiclass_mine_rulebase`` takes 0.23 to
+    0.44 of its time.
+  - ``rule_search`` extends each frequent itemset's per-sample minimum by one feature at a time, and the
+    memberships are evaluated once for all classes: a further 0.47 to 0.58. A ``RuleMineClassifier`` fit
+    takes 0.21 to 0.37 of its time.
+  - The pruned candidate search (``nAnts`` of 4 and more) looks sub-rules up in a table and keeps no firing
+    for rules that nothing extends: 0.89 to 1.0 of its time.
+  - ``combine_evidence`` reads the tree from dictionaries of node names, forms its products node by node
+    above 2**20 elements, reuses the hybrid rule's shared chains and no longer builds the samples by nodes by
+    classes array for the mixture rule. On 300 rows and 1,000 nodes the incremental rules take 0.13 of their
+    time, the hybrid rule 0.20, the mixture rule 0.08 and the cautious rule 0.74; Dempster's rule on 5,000
+    rows 0.33, and on small inputs what it took.
   - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **FuzzyRulesClassifier** (mine, then select): the selected rules, their weights and the predictions are
   identical to the bit, in both rule modes.

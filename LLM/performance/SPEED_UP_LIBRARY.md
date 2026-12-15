@@ -214,6 +214,7 @@ defect changes results; they are handled as defects (section above), not as open
 | [MINE-05](speedup_audit/deep_mine.md) | rounding-only | class scores by one matrix product per class |
 | [DEEP-10](speedup_audit/deep_mine.md) | method change | options that change the tree |
 | [MINE-09](speedup_audit/deep_mine.md) | method change | the default support threshold of 0 makes the Apriori search exhaustive |
+| [MINE-15](speedup_audit/deep_mine.md) (b) | bit-identical, memory against time | keep the pruned search's firing only while `MEMORY_BUDGET` lasts and rebuild the rest: at 3,000 x 16 and `min_support=0.01` the firing kept is 727 MB (about 9.5 GB at 40,000 rows) and would be capped at 256 MB, for 0.88x of the time where the budget binds |
 | [GA-19](speedup_audit/ga_classifier.md) | method change | Between a quarter and two thirds of each generation's offspring are exact copies of scored genotypes |
 | [GA-17](speedup_audit/ga_classifier.md) | method change | pymoo's import and set-up are charged to the first fit's time budget (cross-reference to HARN-08) |
 | [GA-20](speedup_audit/ga_classifier.md) | method change | The growing-data schedule is tied to `n_gen`, so it cannot be used by an anytime run |
@@ -354,25 +355,25 @@ log), *decision* (waits for the maintainer).
 | [MINE-05](speedup_audit/deep_mine.md) | rounding-only | measured | class scores by one matrix product per class | decision |
 | [MINE-06](speedup_audit/deep_mine.md) | bit-identical | measured | mining re-runs identical work per class when features are capped | (a), (b) done; (c) exact, not faster, dropped |
 | [MINE-07](speedup_audit/deep_mine.md) | bit-identical | measured | prescreen copies the class's columns of the firing matrix at every pick | done |
-| [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | open |
+| [MINE-15](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the pruned (Apriori) search keeps the firing of every extendable rule of a level | (a), (c) done; (b) needs a decision (0.88x where the budget binds) |
 | [MINE-08](speedup_audit/deep_mine.md) | bit-identical | measured | mutual information is computed once per class over every column | (a), (b) done; (c) needs a decision |
 | [DEEP-01](speedup_audit/deep_mine.md) | bit-identical | measured | all bootstrap replicates of a node from one histogram of the draws | done |
 | [DEEP-02](speedup_audit/deep_mine.md) | bit-identical | measured | draw the resamples without `Generator.choice` | done |
 | [DEEP-03](speedup_audit/deep_mine.md) | bit-identical | measured | sort each feature once at the root and hand the orders down | done |
 | [DEEP-04](speedup_audit/deep_mine.md) | bit-identical | measured | search all features of a node in one batch | done |
-| [DEEP-05](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the node body passes over all n samples about ten times, and computes the class sums twice | (a), (b) done; (c), (d) open |
+| [DEEP-05](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | the node body passes over all n samples about ten times, and computes the class sums twice | done ((c) was in place) |
 | [DEEP-06](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | compiled kernel for the cut search and the bootstrap | open |
 | [DEEP-07](speedup_audit/deep_mine.md) | bit-identical | measured | prediction sends every sample through every node | done |
-| [DEEP-08](speedup_audit/deep_mine.md) | bit-identical | measured | `leaf_mask` scans the node names pairwise | open |
-| [DEEP-09](speedup_audit/deep_mine.md) | bit-identical | code reading | `leaves_only` collects every node and then drops the internal ones | open |
+| [DEEP-08](speedup_audit/deep_mine.md) | bit-identical | measured | `leaf_mask` scans the node names pairwise | done |
+| [DEEP-09](speedup_audit/deep_mine.md) | bit-identical | code reading | `leaves_only` collects every node and then drops the internal ones | done |
 | [DEEP-10](speedup_audit/deep_mine.md) | method change | code reading | options that change the tree | decision |
-| [DEEP-11](speedup_audit/deep_mine.md) | bit-identical | measured | `_fitness` is imported for the CCI criterion only | open |
+| [DEEP-11](speedup_audit/deep_mine.md) | bit-identical | measured | `_fitness` is imported for the CCI criterion only | done |
 | [MINE-09](speedup_audit/deep_mine.md) | method change | measured, code reading | the default support threshold of 0 makes the Apriori search exhaustive | decision |
-| [MINE-10](speedup_audit/deep_mine.md) | bit-identical | measured | the confidence and lift pruning recomputes every rule's support from scratch, in a Python loop | open |
-| [MINE-11](speedup_audit/deep_mine.md) | bit-identical | measured | `rule_search` rebuilds each itemset's minimum from all its items and evaluates memberships per class | open |
-| [MINE-12](speedup_audit/deep_mine.md) | bit-identical | measured | the tree structure is recovered from the node names by quadratic string scans | open |
-| [MINE-13](speedup_audit/deep_mine.md) | bit-identical | measured | the `(N, K, C)` array is built for every rule and is the memory ceiling | open |
-| [MINE-14](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | `hybrid` recomputes the cautious mass of shared ancestors for every leaf | open |
+| [MINE-10](speedup_audit/deep_mine.md) | bit-identical | measured | the confidence and lift pruning recomputes every rule's support from scratch, in a Python loop | done |
+| [MINE-11](speedup_audit/deep_mine.md) | bit-identical | measured | `rule_search` rebuilds each itemset's minimum from all its items and evaluates memberships per class | done |
+| [MINE-12](speedup_audit/deep_mine.md) | bit-identical | measured | the tree structure is recovered from the node names by quadratic string scans | done |
+| [MINE-13](speedup_audit/deep_mine.md) | bit-identical | measured | the `(N, K, C)` array is built for every rule and is the memory ceiling | (a), (b) done; (c) done for the Dempster and incremental products, open for the other rules |
+| [MINE-14](speedup_audit/deep_mine.md) | bit-identical | measured, code reading | `hybrid` recomputes the cautious mass of shared ancestors for every leaf | done |
 | [GA-01](speedup_audit/ga_classifier.md) | bit-identical | measured | The partitions of every feature are decoded for each candidate, although only the used ones are read | done |
 | [GA-02](speedup_audit/ga_classifier.md) | bit-identical | measured | No membership reuse between candidates under optimised partitions; a per-feature key makes it exact | exact, not faster: dropped |
 | [GA-03](speedup_audit/ga_classifier.md) | bit-identical | measured | No firing reuse under optimised partitions; a composite key extends B04 exactly | done |
@@ -627,10 +628,21 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | PROT-10 (a), (b) | 82b7e4b | 2,530 cases (evidence, null). | `null_calibration` on 5,000 rows, 99 permutations: DeepFERL 1.22x / 1.20x, tree and gradient boosting 1.01x to 1.03x. |
 | 2026-12-15 | PROT-11 | 44efdff | 3,753 of 3,768 cases (all six groups); the 15 others differ the same way on HEAD alone (12 genetic Type-2 cases where 27242fd raised in `check_shared_variables`, 3 FIGS cases that vary between runs); `prot_verify6.py` all identical. 17 mutations of the wave: 15 caught by the implementer's tests; one equivalent (a sample that reaches no rule of a tree is counted at position 0 instead of past the last: only trees with no rule have such samples, and there both are 0); one caught by a test added in 98d20b3 (routed predictions relabelled). | `model_set_stability` on 20,000 rows: 209-rule tree 16.88x / 17.03x, forest 1.66x / 1.63x, gradient boosting 1.61x / 1.64x; on 2,000 rows 1.04x (forest) to 4.13x (230-rule tree). Whole wave on the 209-rule tree: report 2.69x, evidence 1.49x, stability 17.73x. |
 | 2026-12-15 | PROT-09 | not committed | Exact (snapshot `82-PROT-09`). | About 1.0x (implementer): dropped; the later snapshots were rebuilt without it (`83c` to `86c`). |
+| 2026-12-15 | MINE-10 | 4c3a970 | `mine3_identity.py` against 27242fd on HEAD plus the commit (mining, thresholds, big, classifier): 442 cases. | `multiclass_mine_rulebase` 2.13x / 2.27x (400 x 8), 4.80x / 4.36x (3,000 x 6), 2.91x / 2.93x (Type-2, 1,500 x 6). |
+| 2026-12-15 | MINE-11 | fb34279 | 458 cases (with budgets that force the kept minima out); float32 memberships through the search, 36 of 36 at 600 to 20,000 rows. | 1.94x / 2.15x, 1.73x / 1.76x, 1.81x / 1.72x on the same shapes; with MINE-10, `RuleMineClassifier` fits 2.63x / 2.70x (1,000 x 6) and 4.55x / 4.76x (4,000 x 8). |
+| 2026-12-15 | MINE-15 (a), (c) | dd65ee4 | 68 cases (candidates, fit); 76 with the whole wave. | `mine_candidates` 1.00x to 1.12x (medians) on four shapes, 1.07x at 3,000 x 16 and `min_support=0.01`. (b) held for a decision (0.88x where the budget binds). |
+| 2026-12-15 | MINE-12, -13, -14 | 3b63eaf | 762 cases (evidence, ferl, deep), products formed whole and node by node. | 300 rows, 1,000 nodes: incremental 7.52x, incremental_local 7.47x, hybrid 5.06x, mixture 13.14x, cautious 1.35x (medians); 5,000 rows: Dempster 3.00x, hybrid 3.84x; Dempster below 2**20 elements 0.94x to 1.03x (the same arithmetic). |
+| 2026-12-15 | DEEP-08, -09, -11 | c90a965 | 42 cases (deep). | 3,000 x 8: `predict_credal` 5.21x, `predict_set` 5.42x, `predict_ds` 5.39x, `firing_strength` 3.85x (medians); `predict_proba` 1.05x (unchanged path). |
+| 2026-12-15 | DEEP-05 (d) | 359417c | `deep_identity.py`: 340 whole fits (to 40,000 rows, one class); `mine3_identity.py` on the whole wave: all identical. 21 mutations of the wave: 17 caught, two equivalent, two caught by tests added in 3e0c0b0. | Fits 1.43x (20,000 x 6), 1.15x (60,000 x 6), 1.10x (3,000 x 8), 1.07x (CCI), 1.06x (300 x 5), medians. Whole wave: mining 7.50x, `RuleMineClassifier` 4.99x, hybrid evidence 5.28x, `predict_ds` 6.39x, DeepFERL fit 1.42x. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
 
+- Mining wave: the timings of memory-bound calls on the efficiency cores while the grid ran differed by up to 15%
+  between two runs of the same code (MINE-15's first 0.79x was such a run, on a shape where its budget never
+  binds). The wave's lines were taken again one at a time, in CPU time and shuffled order, with medians.
+- MINE-12: the transposed firing was first copied for every call; it is now copied only for products formed node
+  by node. Dempster's rule below 2**20 elements then does the old arithmetic.
 - DEEP-07 as written in the finding was not exact for rows with an unmasked NaN cell (`0.0 * nan` is `nan` in the old
   code). Such rows are never dropped; a test covers it.
 - `side='right'` in DEEP-02's lookup cannot be pinned by a test: it only matters when a uniform lands exactly on a
