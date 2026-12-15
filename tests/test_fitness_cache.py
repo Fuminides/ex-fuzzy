@@ -136,3 +136,20 @@ def test_a_runner_given_by_the_caller_bypasses_cache(monkeypatch):
     with ThreadPool(2) as pool:
         model.thread_runner = evf.StarmapParallelization(pool.starmap)
         model.fit(X, y, n_gen=3, pop_size=10, random_state=7, patience=None)
+
+
+def test_a_checkpointed_fit_reports_every_checkpoint_and_uses_cache(monkeypatch):
+    X, y = load_iris(return_X_y=True)
+    model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=3)
+    lookups, checkpoints = [], []
+    get = _fitness._FitnessCache.get
+
+    def counted(self, key):
+        lookups.append(key)
+        return get(self, key)
+
+    monkeypatch.setattr(_fitness._FitnessCache, 'get', counted)
+    model.fit(X, y, n_gen=3, pop_size=10, random_state=7, patience=None,
+              checkpoints=1, checkpoint_callback=lambda gen, base: checkpoints.append(gen))
+    assert checkpoints == [0, 1, 2]
+    assert lookups
