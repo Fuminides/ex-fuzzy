@@ -122,6 +122,10 @@ def _combinations(memberships, max_conditions: int):
             yield feature_tuple, shape, firing
 
 
+#: Largest table of term-index keys built to test the sub-rules of a rule; beyond it the keys are searched.
+_KEY_TABLE_SIZE = 1 << 16
+
+
 def _row_keys(terms: np.ndarray, base: int) -> np.ndarray:
     """Encode each row of small term indices as one integer, for set membership tests."""
     weights = base ** np.arange(terms.shape[1] - 1, -1, -1, dtype=np.int64)
@@ -247,7 +251,13 @@ def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_condit
                         if sibling is None:
                             alive[:] = False
                             break
-                        alive &= np.isin(_row_keys(np.delete(terms, drop, axis=1), base), sibling[2])
+                        keys = _row_keys(np.delete(terms, drop, axis=1), base)
+                        if base ** (depth - 1) <= _KEY_TABLE_SIZE:
+                            known = np.zeros(base ** (depth - 1), dtype=bool)
+                            known[sibling[2]] = True
+                            alive &= known[keys]
+                        else:
+                            alive &= np.isin(keys, sibling[2])
                     if not alive.any():
                         continue
                     terms, parent_rows = terms[alive], parent_rows[alive]
@@ -257,7 +267,9 @@ def mine_candidates(memberships, y_index: np.ndarray, n_classes: int, max_condit
                     extendable = (by_class / class_mass).max(1) >= threshold
                     if extendable.any():
                         survivors = terms[extendable]
-                        current[feature_tuple] = (survivors, firing[extendable], _row_keys(survivors, base))
+                        # A tuple ending in the last feature has nothing to extend it: its firing is not kept.
+                        stored_firing = firing[extendable] if feature_tuple[-1] < n_features - 1 else None
+                        current[feature_tuple] = (survivors, stored_firing, _row_keys(survivors, base))
             previous = current
 
     pools = []

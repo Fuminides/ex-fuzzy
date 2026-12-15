@@ -187,3 +187,55 @@ def test_memberships_shared_by_the_classes_give_the_rules_each_class_mines_alone
 def test_rules_of_the_itemsets_hold_their_labels_at_their_features():
     rules = rm.generate_rules_from_itemsets([((0, 2),), ((1, 0), (3, 1))], 4)
     assert [rule.antecedents for rule in rules] == [[2, -1, -1, -1], [-1, 0, -1, 1]]
+
+
+# ----------------------------------------------------------------------------------------- MINE-15
+def _pool_fields_equal(a, b):
+    for key in ('features', 'terms'):
+        if a[key] != b[key]:
+            return False
+    keys = ('consequent', 'weight', 'confidence', 'support', 'quality', 'firing')
+    return all(np.array_equal(a[key], b[key]) for key in keys)
+
+
+def _random_memberships(labels, n, seed):
+    rng = np.random.default_rng(seed)
+    return [rng.random((t, n)) * (rng.random((t, n)) > 0.35) for t in labels]
+
+
+@pytest.mark.parametrize('labels,depth', [((4, 3, 5, 3, 4, 3), 4), ((3, 4, 3, 4, 3, 3, 4), 5)])
+def test_pruned_search_firing_is_the_product_of_its_memberships_left_to_right(labels, depth):
+    from ex_fuzzy import _fuzzy_association as association
+    memberships = _random_memberships(labels, 60, 8)
+    y_index = np.arange(60) % 3
+    pool = association.mine_candidates(memberships, y_index, 3, max_conditions=depth, min_support=0.0,
+                                       min_confidence=0.0, prune=True)
+    assert max(len(features) for features in pool['features']) == depth
+    for row, (features, terms) in enumerate(zip(pool['features'], pool['terms'])):
+        firing = memberships[features[0]][terms[0]]
+        for feature, term in zip(features[1:], terms[1:]):
+            firing = firing * memberships[feature][term]
+        assert np.array_equal(pool['firing'][row], firing)
+
+
+@pytest.mark.parametrize('labels,depth', [((4, 3, 5, 3, 4, 3), 4), ((3, 4, 3, 4, 3, 3, 4), 5), ((30, 40, 3, 4, 3, 2), 4)])
+def test_pruned_search_gives_one_pool_however_it_looks_siblings_up(labels, depth, monkeypatch):
+    from ex_fuzzy import _fuzzy_association as association
+    memberships = _random_memberships(labels, 70, 9)
+    y_index = np.arange(70) % 3
+    kwargs = dict(max_conditions=depth, min_support=0.01, min_confidence=0.0, per_class_cap=400, prune=True)
+    looked_up = association.mine_candidates(memberships, y_index, 3, **kwargs)
+    assert len(looked_up['consequent']) > 100
+    monkeypatch.setattr(association, '_KEY_TABLE_SIZE', 0)          # sibling keys searched, not looked up
+    assert _pool_fields_equal(looked_up, association.mine_candidates(memberships, y_index, 3, **kwargs))
+
+
+def test_pruned_search_keeps_the_candidates_of_the_exhaustive_search():
+    from ex_fuzzy import _fuzzy_association as association
+    memberships = _random_memberships((3, 4, 3, 4, 3, 4), 80, 10)
+    y_index = np.arange(80) % 2
+    kwargs = dict(max_conditions=4, min_support=0.02, min_confidence=0.0)
+    pruned = association.mine_candidates(memberships, y_index, 2, prune=True, **kwargs)
+    exhaustive = association.mine_candidates(memberships, y_index, 2, prune=False, **kwargs)
+    assert pruned['features'] == exhaustive['features'] and pruned['terms'] == exhaustive['terms']
+    assert np.array_equal(pruned['firing'], exhaustive['firing'])
