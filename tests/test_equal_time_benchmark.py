@@ -655,14 +655,15 @@ def test_isolate_starts_one_process_per_unit_until_none_is_left():
     argv = ['--equal-time', '600', '--isolate', '--claim']
     assert bench.run_isolated(argv, fake([0, 0, bench.NOTHING_LEFT])) == 0
     assert len(calls) == 3 and calls[0][0] == sys.executable and calls[0][2].endswith('benchmark_tabarena.py')
-    assert calls[0][3:] == ['--equal-time', '600', '--claim', '--max-units', '1']
+    assert calls[0][3:8] == ['--equal-time', '600', '--claim', '--max-units', '1']
+    assert calls[0][8] == '--unit-file'  # where the process says which unit it took
     calls.clear()
     assert bench.run_isolated(argv, fake([0, 1, 0, bench.NOTHING_LEFT])) == 1  # a failed unit: go on, report it
     assert len(calls) == 4
     calls.clear()
     assert bench.run_isolated(argv, fake([0, 2])) == 2 and len(calls) == 2  # no data: stop
     calls.clear()
-    assert bench.run_isolated(argv, fake([-9])) == 1 and len(calls) == 1  # a crash: stop, do not loop on it
+    assert bench.run_isolated(argv, fake([-9, -9, -9])) == 1 and len(calls) == 3  # crashes in a row: stop
 
 
 def test_isolate_and_max_units_are_checked(offline, tmp_path):
