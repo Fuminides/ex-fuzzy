@@ -43,6 +43,49 @@ def supports_shape(population: int, n_samples: int, n_rules: int,
                                          gather_budget))
 
 
+#: From this many rules a candidate's repeated rules are found with a set of keys; below it the pairwise comparison
+#: of the whole population at once is cheaper (both give the same rules, see ``_drop_repeated_rules``).
+_DICTIONARY_RULES = 5
+
+
+def _drop_repeated_rules_pairwise(active: np.ndarray, consequents: np.ndarray, effective: np.ndarray) -> None:
+    """:func:`_drop_repeated_rules` by comparing each rule with every earlier active one, all candidates at once."""
+    for source in range(1, effective.shape[1]):
+        same = np.all(effective[:, :source] == effective[:, source, None], axis=2)
+        duplicate = (active[:, :source]
+                     & (consequents[:, :source] == consequents[:, source, None])
+                     & same)
+        active[:, source] &= ~np.any(duplicate, axis=1)
+
+
+def _drop_repeated_rules(active: np.ndarray, consequents: np.ndarray, effective: np.ndarray) -> None:
+    """
+    Deactivate, in each candidate, every active rule that repeats an earlier active one (same consequent, same
+    conditions), keeping the first occurrence in its place.
+
+    A rule is a duplicate exactly when an earlier active rule has its consequent and its row, and the first of the
+    equal rules is itself active (a rule is only dropped for an earlier one), so one pass over the active rules in
+    order with the set of keys seen so far gives the rules the pairwise comparison against the earlier kept rules
+    gives. A key is the bytes of the consequent followed by the row.
+    """
+    population, n_rules, n_features = effective.shape
+    keys = np.empty((population, n_rules, n_features + 1), dtype=np.int64)
+    keys[:, :, 0] = consequents
+    keys[:, :, 1:] = effective
+    buffer, step = keys.tobytes(), 8 * (n_features + 1)
+    candidates, sources = np.nonzero(active)
+    previous, seen = -1, set()
+    for candidate, source in zip(candidates.tolist(), sources.tolist()):
+        if candidate != previous:
+            previous, seen = candidate, set()
+        offset = (candidate * n_rules + source) * step
+        key = buffer[offset:offset + step]
+        if key in seen:
+            active[candidate, source] = False
+        else:
+            seen.add(key)
+
+
 def _decode_population(genes: np.ndarray, n_rules: int, n_ants: int,
                        n_features: int, n_classes: int,
                        term_counts: np.ndarray, fourth_pointer: int):
@@ -72,12 +115,10 @@ def _decode_population(genes: np.ndarray, n_rules: int, n_ants: int,
         effective[batch_rows, rule_rows, selected_features] = selected_terms
 
     active = (consequents != -1) & np.any(effective != -1, axis=2)
-    for source in range(1, n_rules):
-        same = np.all(effective[:, :source] == effective[:, source, None], axis=2)
-        duplicate = (active[:, :source]
-                     & (consequents[:, :source] == consequents[:, source, None])
-                     & same)
-        active[:, source] &= ~np.any(duplicate, axis=1)
+    if n_rules < _DICTIONARY_RULES:
+        _drop_repeated_rules_pairwise(active, consequents, effective)
+    else:
+        _drop_repeated_rules(active, consequents, effective)
 
     key = np.where(active, consequents, n_classes)
     order = np.argsort(key, axis=1, kind='stable')

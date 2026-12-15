@@ -424,3 +424,113 @@ def test_a_checkpointed_fit_with_a_growing_subset_keeps_no_scores_across_subsets
     plain, plain_files = run(tmp_path / 'plain')
     assert cached_files == plain_files
     assert np.array_equal(cached.search_log_['performance'], plain.search_log_['performance'])
+
+
+# ---------------------------------------------------------------------------------------------------- GA-18
+def _planted_population(rng, population, n_rules, n_ants, n_features, n_classes, max_terms):
+    """Chromosomes of the fixed-partition layout in which later rules repeat earlier ones (the same rule, its slots
+    in another order, another consequent, one term changed, no conditions at all)."""
+    features = rng.integers(0, n_features, size=(population, n_rules, n_ants))
+    terms = rng.integers(-1, max_terms, size=(population, n_rules, n_ants))
+    consequents = rng.integers(-1, n_classes, size=(population, n_rules))
+    for candidate in range(population):
+        for target in range(1, n_rules):
+            if rng.random() < 0.4:
+                source = int(rng.integers(0, target))
+                features[candidate, target] = features[candidate, source]
+                terms[candidate, target] = terms[candidate, source]
+                consequents[candidate, target] = consequents[candidate, source]
+                kind = int(rng.integers(0, 4))
+                if kind == 1:
+                    order = rng.permutation(n_ants)
+                    features[candidate, target] = features[candidate, source][order]
+                    terms[candidate, target] = terms[candidate, source][order]
+                elif kind == 2:
+                    consequents[candidate, target] = rng.integers(-1, n_classes)
+                elif kind == 3:
+                    terms[candidate, target, int(rng.integers(n_ants))] = int(rng.integers(-1, max_terms))
+    return np.concatenate((features.reshape(population, -1), terms.reshape(population, -1), consequents), axis=1)
+
+
+def _decode_one_by_one(genes, n_rules, n_ants, n_features, n_classes, term_counts):
+    """What ``_decode_population`` returns, one candidate and one rule at a time: the rules of the definition (a
+    rule is its consequent and its conditions; the first of equal rules stays), the active ones first in class
+    order, the rest after them in their own order."""
+    max_terms = int(term_counts.max())
+    effective = np.full((len(genes), n_rules, n_features), -1, dtype=np.int64)
+    consequents = np.empty((len(genes), n_rules), dtype=np.int64)
+    active = np.zeros((len(genes), n_rules), dtype=bool)
+    for candidate, gene in enumerate(genes):
+        features = gene[:n_rules * n_ants].reshape(n_rules, n_ants)
+        terms = gene[n_rules * n_ants:2 * n_rules * n_ants].reshape(n_rules, n_ants)
+        rows, klass, seen = [], gene[2 * n_rules * n_ants:], set()
+        for rule in range(n_rules):
+            row = [-1] * n_features
+            for slot in range(n_ants):
+                feature = features[rule, slot]
+                row[feature] = _fitness.remap_term(int(terms[rule, slot]), int(term_counts[feature]), max_terms)
+            rows.append(row)
+            if klass[rule] != -1 and any(value != -1 for value in row):
+                mark = (int(klass[rule]), tuple(row))
+                active[candidate, rule] = mark not in seen
+                seen.add(mark)
+        key = [int(klass[rule]) if active[candidate, rule] else n_classes for rule in range(n_rules)]
+        order = sorted(range(n_rules), key=lambda rule: (key[rule], rule))
+        effective[candidate] = np.asarray(rows, dtype=np.int64)[order]
+        consequents[candidate] = klass[order]
+        active[candidate] = active[candidate][order]
+    return effective, consequents, active
+
+
+@pytest.mark.parametrize('n_rules', [1, 2, 4, 5, 6, 30, 120])
+def test_decoded_populations_keep_the_first_of_equal_rules_in_order(n_rules):
+    from ex_fuzzy import _population_fitness as popfit
+    n_ants, n_features, n_classes = 3, 7, 3
+    rng = np.random.default_rng(n_rules)
+    term_counts = rng.integers(2, 5, size=n_features)
+    genes = _planted_population(rng, 30, n_rules, n_ants, n_features, n_classes, int(term_counts.max()))
+    decoded = popfit._decode_population(genes, n_rules, n_ants, n_features, n_classes, term_counts,
+                                        2 * n_rules * n_ants)
+    expected = _decode_one_by_one(genes, n_rules, n_ants, n_features, n_classes, term_counts)
+    for name, found, wanted in zip(('effective', 'consequents', 'active'), decoded, expected):
+        assert np.array_equal(found, wanted), name
+    # Some rules were dropped as repeats, or the test would not reach the code it is for.
+    plain = genes[:, 2 * n_rules * n_ants:] != -1
+    assert n_rules == 1 or decoded[2].sum() < plain.sum()
+
+
+@pytest.mark.parametrize('n_rules', [2, 5, 40])
+def test_both_ways_of_finding_repeated_rules_agree(n_rules):
+    from ex_fuzzy import _population_fitness as popfit
+    rng = np.random.default_rng(100 + n_rules)
+    effective = rng.integers(-1, 3, size=(25, n_rules, 3)).astype(np.int64)
+    consequents = rng.integers(-1, 3, size=(25, n_rules))
+    for candidate in range(25):                           # repeat rules, also of rules that are themselves repeats
+        for target in range(1, n_rules):
+            if rng.random() < 0.5:
+                source = int(rng.integers(0, target))
+                effective[candidate, target] = effective[candidate, source]
+                consequents[candidate, target] = consequents[candidate, source]
+    start = (consequents != -1) & np.any(effective != -1, axis=2)
+    by_set, pairwise = start.copy(), start.copy()
+    popfit._drop_repeated_rules(by_set, consequents, effective)
+    popfit._drop_repeated_rules_pairwise(pairwise, consequents, effective)
+    slow = start.copy()
+    for candidate in range(25):
+        seen = set()
+        for rule in range(n_rules):
+            if start[candidate, rule]:
+                mark = (int(consequents[candidate, rule]), effective[candidate, rule].tobytes())
+                slow[candidate, rule] = mark not in seen
+                seen.add(mark)
+    assert np.array_equal(by_set, slow) and np.array_equal(pairwise, slow)
+    assert slow.sum() < start.sum()
+
+
+def test_a_rule_repeated_with_another_consequent_is_kept():
+    from ex_fuzzy import _population_fitness as popfit
+    effective = np.array([[[0, 1], [0, 1], [0, 1], [1, 1], [0, 1], [1, 1]]], dtype=np.int64)
+    consequents = np.array([[0, 1, 0, 1, 1, 0]])
+    active = np.ones((1, 6), dtype=bool)
+    popfit._drop_repeated_rules(active, consequents, effective)
+    assert active.tolist() == [[True, True, False, True, False, True]]
