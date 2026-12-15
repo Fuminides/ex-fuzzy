@@ -120,6 +120,33 @@ def compute_quantiles(x, n_partitions):
         numpy array, quantiles for partitioning.
     """
     quantiles = np.linspace(0, 100, n_partitions)
+    return _percentile(x, quantiles)
+
+
+def _spread_is_finite(x: np.ndarray) -> bool:
+    """True when ``x`` (a float array) holds no NaN or infinity and no two values are so far apart that their difference
+    overflows, the cases where the interpolation of a percentile warns (once per column in ``nanpercentile``)."""
+    with np.errstate(all='ignore'):
+        return bool(np.isfinite(x.max() - x.min()))
+
+
+def _percentile(x, quantiles):
+    """
+    ``np.nanpercentile(x, quantiles, axis=0)``, through ``np.percentile`` when no value is NaN or infinite and no spread overflows.
+
+    ``nanpercentile`` takes the percentiles of a matrix one column at a time (``apply_along_axis``), dropping each
+    column's NaNs. Without NaN that is ``np.percentile`` of every column with the same interpolation, so the numbers
+    are the same bit for bit; any other array keeps the column-wise route (so does every warning it raises).
+    """
+    if (isinstance(x, np.ndarray) and x.size and x.dtype.isnative and x.dtype.itemsize in (1, 2, 4, 8) and x.dtype != np.float16
+            and (x.dtype.kind in 'iu' or (x.dtype.kind == 'f' and _spread_is_finite(x)))):
+        # nanpercentile moves the quantile axis in front of the columns it filled one by one: a column-major result.
+        result = np.percentile(x, quantiles, axis=0)
+        if result.ndim == 2:
+            column_major = np.empty(result.shape[::-1], dtype=result.dtype)
+            column_major[:] = result.T
+            result = column_major.T
+        return result
     return np.nanpercentile(x, quantiles, axis=0)
 
 
@@ -272,7 +299,7 @@ def t1_simple_triangular_partition_parameters(x: np.array) -> np.array:
     n_partitions = 3
     trap_memberships_size = 4
     #quantile_numbers = partition3_quantile_compute(x)
-    quantile_numbers = np.nanpercentile(x, [0, 25, 50, 75, 100], axis=0)
+    quantile_numbers = _percentile(x, [0, 25, 50, 75, 100])
     partition_parameters = np.zeros(
         (x.shape[1], n_partitions, trap_memberships_size))
     
