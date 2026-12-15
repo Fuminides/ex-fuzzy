@@ -1824,9 +1824,13 @@ class RuleBase():
         Returns:
             a copy of the RuleBase.
         """
-        # Deep copy all components
+        return self._copy_with_antecedents(copy.deepcopy(self.antecedents))
+
+
+    def _copy_with_antecedents(self, copied_antecedents):
+        """A copy of the rule base whose rules and consequent are deep copies and whose antecedents are the given
+        list (``MasterRuleBase.copy`` hands one copy to every rule base that shared the original list)."""
         copied_rules = copy.deepcopy(self.rules)
-        copied_antecedents = copy.deepcopy(self.antecedents)
         copied_consequent = copy.deepcopy(self.consequent) if self.consequent is not None else None
         
         # Create new instance based on the type
@@ -2835,7 +2839,18 @@ class MasterRuleBase():
         """
         if deep:
             # Deep copy all rule bases and other attributes
-            copied_rule_bases = [rb.copy() for rb in self.rule_bases]
+            # Rule bases that shared their antecedents list keep sharing one copy of it: inference fuzzifies once
+            # for all of them only while they hold the same list (``_shared_used_features``).
+            copied_antecedents = {}
+            copied_rule_bases = []
+            for rb in self.rule_bases:
+                if type(rb).copy is not RuleBase.copy:
+                    copied_rule_bases.append(rb.copy())
+                    continue
+                key = id(rb.antecedents)
+                if key not in copied_antecedents:
+                    copied_antecedents[key] = copy.deepcopy(rb.antecedents)
+                copied_rule_bases.append(rb._copy_with_antecedents(copied_antecedents[key]))
             copied_consequent_names = copy.deepcopy(self.consequent_names)
         else:
             # Shallow copy - copy the list but not the rule bases themselves
