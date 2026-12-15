@@ -339,13 +339,13 @@ log), *decision* (waits for the maintainer).
 | [FERL-10](speedup_audit/ferl.md) | bit-identical | measured | per-scan Python overhead that grows with d: dead debug arrays, d tiny `logical_and` calls, list-of-arrays paths | dropped: the debug arrays were already gone, the rest under 1% of a scan |
 | [FERL-14](speedup_audit/ferl.md) | bit-identical | measured | learned/cci housekeeping per scan and per fit | exact, not faster: dropped |
 | [FERL-12](speedup_audit/ferl.md) | rounding-only | measured, code reading | restrict the Gini scan and the class sums to the node's support (rounding-only) | decision |
-| [FERL-16](speedup_audit/ferl.md) | bit-identical | code reading | pruning recomputes every subtree impurity for every ancestor, every step and every alpha | open |
+| [FERL-16](speedup_audit/ferl.md) | bit-identical | code reading | pruning recomputes every subtree impurity for every ancestor, every step and every alpha | done (one walk of the alpha sequence not done: a test pins the calls) |
 | [FERL-17](speedup_audit/ferl.md) | bit-identical | code reading | `predict_ds` copies the firing matrix; the leaf helpers loop over samples | exact, not faster: dropped |
-| [FERL-18](speedup_audit/ferl.md) | bit-identical | code reading | the coverage bound, when a coverage threshold is set | open |
+| [FERL-18](speedup_audit/ferl.md) | bit-identical | code reading | the coverage bound, when a coverage threshold is set | done |
 | [FERL-26](speedup_audit/ferl.md) | bit-identical | measured | `sklearn.metrics` is imported at module load for one call in `fit_with_pruning` | dropped: `utils` and `_fitness` import it anyway |
 | [FERL-21](speedup_audit/ferl.md) | bit-identical | code reading | parallel node and feature scans, and what blocks them | open |
 | [FERL-22](speedup_audit/ferl.md) | rounding-only | code reading | numerics-changing options (listed, not proposed as exact) | decision |
-| [FERL-23](speedup_audit/ferl.md) | bit-identical | code reading | MDLP repeats per feature what depends only on y, and per level what a prefix sum gives | open |
+| [FERL-23](speedup_audit/ferl.md) | bit-identical | code reading | MDLP repeats per feature what depends only on y, and per level what a prefix sum gives | done |
 | [FERL-24](speedup_audit/ferl.md) | bit-identical | measured | the kernel covers one of five per-candidate steps and is resolved again for every candidate | lookup done; the fused kernel open |
 | [MINE-01](speedup_audit/deep_mine.md) | bit-identical | measured | score an individual from its selected rules only, in rule-major layout (both rule modes) | done |
 | [MINE-02](speedup_audit/deep_mine.md) | bit-identical | measured | remember the fitness of every mask already scored | done |
@@ -379,19 +379,19 @@ log), *decision* (waits for the maintainer).
 | [GA-04](speedup_audit/ga_classifier.md) | bit-identical | measured | Fit-constant work repeated per candidate in the membership step (clip, categorical terms, unread terms) | done (with GA-13) |
 | [GA-05](speedup_audit/ga_classifier.md) | bit-identical | code reading | Finalising an incumbent costs 4 to 12 candidate evaluations and is charged against the time budget | open |
 | [GA-06](speedup_audit/ga_classifier.md) | bit-identical | measured | Every incumbent keeps a private copy of the training data | open |
-| [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | open |
-| [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | open |
-| [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | open |
+| [GA-07](speedup_audit/ga_classifier.md) | bit-identical | measured | The genotype cache (B02) is bypassed by configurations where it would be exact | (a) and (b) done; (c), custom losses, for sign-off |
+| [GA-12](speedup_audit/ga_classifier.md) | bit-identical | code reading | General Type-2 fits, and fits with non-numeric labels, never consult the genotype cache that is installed | done |
+| [GA-08](speedup_audit/ga_classifier.md) | bit-identical | measured | Custom-loss route: object decoding, rule weights and firing recomputed about five times per candidate | done for the built-in objective; custom losses for sign-off (exact only while a loss does not edit what it is handed) |
 | [GA-09](speedup_audit/ga_classifier.md) | bit-identical | measured | Each decoded term is built twice as a Python object (raw, then normalised) | done |
 | [GA-13](speedup_audit/ga_classifier.md) | bit-identical | measured | Score the candidate on a rule-major table built by left-to-right products of membership rows | done |
 | [GA-14](speedup_audit/ga_classifier.md) | bit-identical | measured | The second dominance and association pass after pruning recomputes what the first pass holds (Type-1) | done |
 | [GA-15](speedup_audit/ga_classifier.md) | bit-identical | measured | `_decode_condition_rows` overhead on small data | done |
 | [GA-16](speedup_audit/ga_classifier.md) | bit-identical | measured | `_dominance` copies the firing table three times per pass; class masks are rebuilt per candidate | done (with GA-13) |
-| [GA-11](speedup_audit/ga_classifier.md) | bit-identical | measured | The Type-2 denominator's per-rule strided sums have an exact vectorised form | open |
-| [GA-18](speedup_audit/ga_classifier.md) | bit-identical | code reading | Duplicate-rule detection in `_decode_population` is quadratic in the rules | open |
+| [GA-11](speedup_audit/ga_classifier.md) | bit-identical | measured | The Type-2 denominator's per-rule strided sums have an exact vectorised form | exact, not faster: dropped |
+| [GA-18](speedup_audit/ga_classifier.md) | bit-identical | code reading | Duplicate-rule detection in `_decode_population` is quadratic in the rules | done |
 | [GA-19](speedup_audit/ga_classifier.md) | method change | measured | Between a quarter and two thirds of each generation's offspring are exact copies of scored genotypes | decision |
 | [GA-17](speedup_audit/ga_classifier.md) | method change | measured | pymoo's import and set-up are charged to the first fit's time budget (cross-reference to HARN-08) | decision |
-| [GA-10](speedup_audit/ga_classifier.md) | bit-identical | code reading | `ExploreRuleBases` rebuilds fit-constant structures and firing columns for every candidate | open |
+| [GA-10](speedup_audit/ga_classifier.md) | bit-identical | code reading | `ExploreRuleBases` rebuilds fit-constant structures and firing columns for every candidate | done |
 | [GA-20](speedup_audit/ga_classifier.md) | method change | grid record, code reading | The growing-data schedule is tied to `n_gen`, so it cannot be used by an anytime run | decision |
 | [REG-01](speedup_audit/regression.md) | bit-identical | measured | gather the firing columns with `take` on a (terms, samples) table | done |
 | [REG-02](speedup_audit/regression.md) | bit-identical | measured | keep firing columns between candidates and gather each distinct rule once per population (B04, C01) | exact, not faster: dropped |
@@ -601,6 +601,15 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | RULES-03 | 6cd3f5a | As SETS-01. | 30-rule bases: T1 dense 1.7x to 2.0x (5,000 x 20), 1.0x (500 x 1,700); T1 sparse 2.9x to 3.9x, 1.2x to 1.3x; IT2 dense 6.6x to 9.5x, 36x to 40x; IT2 sparse 2.2x to 2.9x, 1.3x to 1.4x. Imports, router off: firing 1.8x to 2.4x (20,000 rows), 1.2x to 1.3x (60); predict 1.7x to 2.3x. |
 | 2026-12-15 | RULES-06 | d02dd49 | As SETS-01. | `antecedent_text` 1.6x to 2.9x (tree of 400 leaves), 7.2x to 8.2x (forest of 1,600 rules); `print_rules` 1.4x to 2.1x and 3.2x to 3.5x. |
 | 2026-12-15 | SETS-03, RULES-07, RULES-05 | not committed | Exact (snapshots `03-SETS-03`, `06-RULES-07`, `05-RULES-05`; 565 cases each). | SETS-03 1.00x on model routes (and a global cache with an edit hook on `intervalFS`); RULES-07 at most 1.9% of a predict (`rules05`/`rules07` bounds in `verify/`); RULES-05 alone, i04 against i05 in one process: 0.82x to 0.87x on a forest of 1,600 rules at 60 rows, 1.00x elsewhere, 1.12x to 1.34x only on 1,700 features. All dropped. |
+| 2026-12-15 | GA-12 | 684cf1c | `ga3_identity.py` against 27242fd on HEAD (with the inference wave) plus the commit: 27 cases. | General Type-2 fit 2.89x; other routes 1.04x. |
+| 2026-12-15 | GA-08 | 3ac7da3 | 36 cases. Limited by me to the built-in objective: a custom loss that edits its firing scored -132.353 against -132.406 inside the scope. | General Type-2 a further 1.11x; custom loss 1.00x. |
+| 2026-12-15 | GA-07 | 07bb6a2 | 41 cases; checkpoint files compared byte for byte. | runner=2 1.72x, NSGA-II 1.53x, checkpoints 1.86x. |
+| 2026-12-15 | GA-18 | fba0d12 | 36 cases (21 sizes of decoding, forced batch fits). | Decoding 7.75x (200 rules), 2.09x (30), 1.01x to 1.06x (3 to 5); batched fit of 120 rules 1.23x. |
+| 2026-12-15 | GA-10 | c1ef5bb | 218 cases over the wave; my `ga_verify.py` all identical; 22 test files. | Per candidate 2.97x; fit 1.64x, Type-2 1.24x. |
+| 2026-12-15 | GA-11 | not committed | Bit-equal on 1,200 random tables (implementer). | Whole Type-2 fits 0.98x to 1.02x: dropped. |
+| 2026-12-15 | FERL-23 | 34db7b6 | Against a8aa72f on HEAD plus the commit: 335 of 335 partition cases, the MDLP fits. | `learn_partitions_mdlp` 0.99x to 1.08x continuous, 1.59x binary, 2.88x tied, 2.44x to 2.82x heloc and MIC. |
+| 2026-12-15 | FERL-18 | 0af354e | 125 of 125 fits, the bound compared on 1,833 calls. | With coverage_threshold=0.05: fixed CCI 1.27x to 1.30x, Gini on credit-g 15.6x; default threshold 0.99x (not computed). |
+| 2026-12-15 | FERL-16 | a5ff30f | 116 of 116 pruning cases; the FERL battery, 81 slices. | `fit_with_pruning`, 60 leaves: 19.2x learned, 6.0x fixed CCI. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
