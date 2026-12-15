@@ -122,8 +122,9 @@ def test_custom_loss_never_uses_cache(monkeypatch):
     assert calls
 
 
-@pytest.mark.parametrize('mode', ['checkpoints', 'workers'])
-def test_external_execution_paths_bypass_cache(monkeypatch, mode):
+def test_a_runner_given_by_the_caller_bypasses_cache(monkeypatch):
+    # Checkpointed fits use the cache (they write the same files: tests/test_genetic_routes_speedups.py), and so do
+    # the pools that runner=N creates; a runner the caller assigns is still handed every candidate.
     from multiprocessing.pool import ThreadPool
     X, y = load_iris(return_X_y=True)
     model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=3)
@@ -132,12 +133,6 @@ def test_external_execution_paths_bypass_cache(monkeypatch, mode):
         pytest.fail('External execution path reached memoization')
 
     monkeypatch.setattr(_fitness._FitnessCache, 'get', unexpected)
-    if mode == 'checkpoints':
-        checkpoints = []
-        model.fit(X, y, n_gen=3, pop_size=10, random_state=7, patience=None,
-                  checkpoints=1, checkpoint_callback=lambda gen, base: checkpoints.append(gen))
-        assert checkpoints == [0, 1, 2]
-    else:
-        with ThreadPool(2) as pool:
-            model.thread_runner = evf.StarmapParallelization(pool.starmap)
-            model.fit(X, y, n_gen=3, pop_size=10, random_state=7, patience=None)
+    with ThreadPool(2) as pool:
+        model.thread_runner = evf.StarmapParallelization(pool.starmap)
+        model.fit(X, y, n_gen=3, pop_size=10, random_state=7, patience=None)

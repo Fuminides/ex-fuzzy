@@ -4,6 +4,8 @@ search and the Type-2 denominator (see LLM/performance/speedup_audit/ga_classifi
 
 Each test pins the new code against a slower computation written here, so it keeps its meaning without the old code.
 """
+import contextlib
+
 import numpy as np
 import pytest
 from sklearn.datasets import load_iris
@@ -251,3 +253,174 @@ def test_the_firing_scope_of_a_candidate_is_released_after_its_evaluation():
     problem._construct_ruleBase = keep
     problem._evaluate_slow(_genes(problem, 1, 6)[0], {})
     assert holder and not hasattr(holder[0], '_scoped_firing_cache')
+
+
+# ---------------------------------------------------------------------------------------------------- GA-07
+class _RecordingRunner:
+    """An elementwise runner that records what it is handed (and whether a worker sees a genotype cache)."""
+
+    def __init__(self, problem):
+        self.problem = problem
+        self.calls = []
+        self.saw_cache = False
+
+    def __call__(self, f, X):
+        self.calls.append(np.array(X))
+        self.saw_cache = self.saw_cache or hasattr(self.problem, '_fitness_cache')
+        return [f(x) for x in X]
+
+
+def _fixed_problem(runner=None, **options):
+    X, y = load_iris(return_X_y=True)
+    partitions = utils.construct_partitions(X, fs.FUZZY_SETS.t1)
+    return evf.FitRuleBase(X, y, 8, 2, 3, linguistic_variables=partitions, thread_runner=runner, **options)
+
+
+def _elementwise(problem, X):
+    out = {}
+    problem._evaluate_elementwise(X, out)
+    return out['F']
+
+
+@pytest.mark.parametrize('pareto', [False, True], ids=['one-objective', 'pareto'])
+def test_a_runner_is_handed_only_the_unseen_genotypes_in_order(pareto):
+    recorder = _RecordingRunner(None)
+    problem = _fixed_problem(recorder, pareto=pareto)
+    recorder.problem = problem
+    genes = _genes(problem, 8, 7)
+    first = genes[[0, 1, 0, 2, 2, 3]]
+    second = genes[[3, 4, 1, 5, 4, 6, 7, 0]]
+    reference = _fixed_problem(pareto=pareto)
+    expected = [_elementwise(reference, population) for population in (first, second)]    # no scope: every row scored
+
+    with _fitness._runner_cache_scope(problem, True, 10):
+        scores = [_elementwise(problem, population) for population in (first, second)]
+    assert [np.array_equal(a, b) for a, b in zip(scores, expected)] == [True, True]
+    assert scores[0].shape == expected[0].shape
+    assert [call.tolist() for call in recorder.calls] == [genes[[0, 1, 2, 3]].tolist(),
+                                                           genes[[4, 5, 6, 7]].tolist()]
+    assert not recorder.saw_cache                            # workers never see a shared mutable cache
+    assert not hasattr(problem, '_runner_cache')             # the scope is released
+
+
+def test_a_runner_with_every_genotype_cached_is_not_called():
+    recorder = _RecordingRunner(None)
+    problem = _fixed_problem(recorder)
+    recorder.problem = problem
+    genes = _genes(problem, 4, 8)
+    with _fitness._runner_cache_scope(problem, True, 10):
+        _elementwise(problem, genes)
+        calls = len(recorder.calls)
+        again = _elementwise(problem, genes[::-1])
+        assert len(recorder.calls) == calls
+    assert np.array_equal(again, _elementwise(_fixed_problem(), genes[::-1]))
+
+
+def test_a_runner_scores_nothing_from_the_cache_while_a_growing_subset_is_active():
+    recorder = _RecordingRunner(None)
+    problem = _fixed_problem(recorder)
+    recorder.problem = problem
+    genes = _genes(problem, 3, 9)
+    rows = np.arange(0, len(problem.X), 3)
+    with _fitness._runner_cache_scope(problem, True, 10):
+        _elementwise(problem, genes)                         # on all the rows: stored
+        problem._activate_rows(rows)
+        calls = len(recorder.calls)
+        subset = _elementwise(problem, genes)
+        assert len(recorder.calls) == calls + 1 and len(recorder.calls[-1]) == 3
+        problem._restore_rows()
+    reference = _fixed_problem()
+    reference._activate_rows(rows)
+    assert np.array_equal(subset, _elementwise(reference, genes))
+
+
+@contextlib.contextmanager
+def _no_runner_cache(problem, enabled, population=None):
+    yield
+
+
+_REAL_FITNESS_CACHE_SCOPE = _fitness._fitness_cache_scope
+
+
+@contextlib.contextmanager
+def _no_cache(problem, enabled, population=None):
+    with _REAL_FITNESS_CACHE_SCOPE(problem, False, population):
+        yield
+
+
+def _iris_fit(init):
+    X, y = load_iris(return_X_y=True)
+    model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, n_linguistic_variables=3, **init)
+    model.fit(X, y, n_gen=8, pop_size=20, random_state=0, patience=None, record_incumbents=True)
+    return model, X
+
+
+@pytest.mark.parametrize('init', [dict(runner=2), dict(runner=3, algorithm='nsga2'), dict(runner=2, ds_mode=2)],
+                         ids=['two-threads', 'nsga2', 'weights'])
+def test_a_fit_with_threads_equals_the_fit_that_scores_every_candidate(monkeypatch, init):
+    cached, X = _iris_fit(init=init)
+    monkeypatch.setattr(_fitness, '_runner_cache_scope', _no_runner_cache)
+    plain, _ = _iris_fit(init=init)
+    assert np.array_equal(cached.search_log_['performance'], plain.search_log_['performance'])
+    assert cached.rule_base.print_rules(True) == plain.rule_base.print_rules(True)
+    assert np.array_equal(cached.predict_proba(X), plain.predict_proba(X))
+
+
+def test_a_fit_with_threads_scores_fewer_candidates_than_it_draws(monkeypatch):
+    counter = _Counter(monkeypatch, evf.FitRuleBase, '_array_score')
+    _iris_fit(init=dict(runner=2))
+    with_cache = counter.calls
+    counter.calls = 0
+    monkeypatch.setattr(_fitness, '_runner_cache_scope', _no_runner_cache)
+    _iris_fit(init=dict(runner=2))
+    assert with_cache < counter.calls
+
+
+def test_a_runner_given_by_the_caller_is_handed_every_candidate(monkeypatch):
+    from multiprocessing.pool import ThreadPool
+    X, y = load_iris(return_X_y=True)
+    counter = _Counter(monkeypatch, evf.FitRuleBase, '_array_score')
+    _iris_fit(init=dict(runner=2))
+    owned = counter.calls
+    counter.calls = 0
+    model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, n_linguistic_variables=3)
+    with ThreadPool(2) as pool:
+        model.thread_runner = evf.StarmapParallelization(pool.starmap)
+        model.fit(X, y, n_gen=8, pop_size=20, random_state=0, patience=None)
+    assert counter.calls > owned                                   # the caller's runner is handed every candidate
+
+
+def test_a_checkpointed_fit_writes_the_same_files_with_the_genotype_cache(monkeypatch, tmp_path):
+    def run(folder):
+        X, y = load_iris(return_X_y=True)
+        model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, n_linguistic_variables=3)
+        folder.mkdir()
+        model.fit(X, y, n_gen=8, pop_size=20, random_state=0, patience=None, checkpoints=3,
+                  checkpoint_path=str(folder), record_incumbents=True)
+        return model, {path.name: path.read_bytes() for path in sorted(folder.iterdir())}
+    counter = _Counter(monkeypatch, evf.FitRuleBase, '_array_score')
+    cached, cached_files = run(tmp_path / 'cached')
+    cached_calls = counter.calls
+    counter.calls = 0
+    monkeypatch.setattr(_fitness, '_fitness_cache_scope', _no_cache)
+    plain, plain_files = run(tmp_path / 'plain')
+    assert sorted(cached_files) == ['checkpoint_0', 'checkpoint_3', 'checkpoint_6'] and cached_files == plain_files
+    assert cached_calls < counter.calls
+    assert np.array_equal(cached.search_log_['performance'], plain.search_log_['performance'])
+    assert cached.rule_base.print_rules(True) == plain.rule_base.print_rules(True)
+
+
+def test_a_checkpointed_fit_with_a_growing_subset_keeps_no_scores_across_subsets(monkeypatch, tmp_path):
+    """The growing-data fit holds scores of earlier subsets only through the cache, which a checkpointed fit never had."""
+    def run(folder):
+        X, y = load_iris(return_X_y=True)
+        model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, n_linguistic_variables=3, initial_data_fraction=0.3)
+        folder.mkdir()
+        model.fit(X, y, n_gen=10, pop_size=20, random_state=0, patience=None, checkpoints=3,
+                  checkpoint_path=str(folder), record_incumbents=True)
+        return model, {path.name: path.read_bytes() for path in sorted(folder.iterdir())}
+    cached, cached_files = run(tmp_path / 'cached')
+    monkeypatch.setattr(_fitness, '_fitness_cache_scope', _no_cache)
+    plain, plain_files = run(tmp_path / 'plain')
+    assert cached_files == plain_files
+    assert np.array_equal(cached.search_log_['performance'], plain.search_log_['performance'])
