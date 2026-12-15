@@ -227,3 +227,264 @@ def test_compute_memberships_with_ordinal_conditions_still_sum_the_stacked_terms
     column = np.linspace(-1.0, 11.0, 30)
     terms = stacked_terms(variable, column)
     assert same_bits(variable.compute_memberships(column), variable.condition_memberships(terms))
+
+
+# --------------------------------------------------------------------------------------------------- RULES-03
+from ex_fuzzy import rules as rl  # noqa: E402
+from ex_fuzzy import utils  # noqa: E402
+
+
+def make_master(seed, kind='t1', fmt='dense', tnorm=np.prod, features=7, terms=3, per_class=(4, 3, 5), max_conditions=4,
+                empty_rules=0, ordinal=False, ds_mode=0):
+    """A rule base built by hand through the public constructors, and the data it fires on."""
+    rng = np.random.default_rng(seed)
+    train = rng.normal(size=(150, features)) * 2
+    fuzzy_type = fs.FUZZY_SETS.t1 if kind == 't1' else fs.FUZZY_SETS.t2
+    variables = utils.construct_partitions(train, fuzzy_type, n_partitions=terms, detect_categorical=False)
+    if ordinal:
+        variables = fs.enable_conditions(variables, True)
+    widths = [fs.condition_count(variable) for variable in variables]
+    base_class = rl.RuleBaseT1 if kind == 't1' else rl.RuleBaseT2
+    bases = []
+    for klass, count in enumerate(per_class):
+        made = []
+        for index in range(count):
+            codes = [-1] * features
+            conditions = 0 if index < empty_rules and klass == 0 else int(rng.integers(1, max_conditions + 1))
+            for feature in rng.choice(features, size=min(conditions, features), replace=False):
+                codes[int(feature)] = int(rng.integers(0, widths[int(feature)]))
+            rule = (rl.SparseRule({f: c for f, c in enumerate(codes) if c != -1}, klass, n_features=features) if fmt == 'sparse'
+                    else rl.RuleSimple(codes, klass))
+            rule.score, rule.weight = float(rng.uniform(0.1, 1.0)), float(rng.uniform(0.1, 1.0))
+            made.append(rule)
+        bases.append(base_class(variables, made, tnorm=tnorm))
+    master = rl.MasterRuleBase(bases, ds_mode=ds_mode)
+    master.class_priors = np.array([0.4, 0.4, 0.2][:len(per_class)])
+    return master
+
+
+def per_base_firing(master, X, truth=None):
+    """What the rule bases fire one at a time, the way ``RuleBase.compute_rule_antecedent_memberships`` does it (the rule
+    loop, or the sparse reduceat), concatenated as ``MasterRuleBase`` did before the slot kernel."""
+    parts = [base.compute_rule_antecedent_memberships(X, antecedents_memberships=truth) for base in master.rule_bases]
+    parts = [part for part in parts if part.size > 0]
+    return np.concatenate(parts, axis=1) if parts else np.zeros((X.shape[0], 0))
+
+
+def scalar_firing(master, truth, n):
+    """The firing of every rule as Python floats, one sample at a time: the conditions multiplied (or compared) in feature order."""
+    columns = []
+    for base in master.rule_bases:
+        for rule in base.rules:
+            features = [f for f, code in enumerate(rule.antecedents) if code >= 0]
+            column = []
+            for sample in range(n):
+                values = [np.asarray(truth[f][rule.antecedents[f]])[sample] for f in features]
+                if not values:
+                    column.append(0.0)
+                    continue
+                value = values[0]
+                for other in values[1:]:
+                    value = value * other if base.tnorm is np.prod else np.minimum(value, other)
+                column.append(value)
+            columns.append(column)
+    return np.array(columns).T
+
+
+@pytest.mark.parametrize('kind', ['t1', 't2'])
+@pytest.mark.parametrize('fmt', ['dense', 'sparse'])
+@pytest.mark.parametrize('tnorm', [np.prod, np.min])
+@pytest.mark.parametrize('n', [1, 2, 5, 300])
+def test_slot_firing_equals_the_per_base_firing_and_the_scalar_products(kind, fmt, tnorm, n):
+    master = make_master(31, kind=kind, fmt=fmt, tnorm=tnorm, empty_rules=1, ordinal=(fmt == 'dense'))
+    X = np.random.default_rng(n).normal(size=(n, 7)) * 3
+    expected = per_base_firing(master, X)
+    fired = master.compute_firing_strengths(X)
+    assert same_bits(fired, expected)
+    assert fired.flags.c_contiguous
+    truth = rl.compute_antecedents_memberships(master.antecedents, X)
+    assert same_bits(master.compute_firing_strengths(X, precomputed_truth=truth), expected)
+    kernel = rl._slot_firing(master.rule_bases, truth, n)
+    assert kernel is not None and same_bits(kernel, expected)
+    if kind == 't1':
+        assert same_bits(kernel, scalar_firing(master, truth, n))
+
+
+@pytest.mark.parametrize('conditions', [1, 2, 3, 4, 7, 13, 40])
+def test_the_product_runs_left_to_right_as_numpy_multiplies_the_conditions(conditions):
+    rng = np.random.default_rng(conditions)
+    features = max(conditions, 3)
+    partitions = utils.construct_partitions(rng.normal(size=(50, features)), fs.FUZZY_SETS.t1, detect_categorical=False)
+    rule = rl.RuleSimple([int(rng.integers(0, 3)) if f < conditions else -1 for f in range(features)])
+    base = rl.RuleBaseT1(partitions, [rule])
+    n = 64
+    # values that make the order of the products matter, with zeros, infinities and NaN among them
+    truth = [rng.uniform(0.01, 3.0, size=(3, n)) for _ in range(features)]
+    truth[0][:, 1] = 0.0
+    truth[1 % features][:, 2] = np.inf
+    truth[2 % features][:, 3] = np.nan
+    truth[0][:, 4] = -0.0
+    gathered = np.stack([truth[f][rule.antecedents[f]] for f in range(conditions)], axis=1)
+    fired = rl._slot_firing([base], truth, n)
+    assert same_bits(fired[:, 0], np.prod(gathered, axis=1))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        sequential = gathered[:, 0].copy()
+        for position in range(1, conditions):
+            sequential = sequential * gathered[:, position]
+    assert same_bits(fired[:, 0], sequential)
+    base.tnorm = np.min
+    assert same_bits(rl._slot_firing([base], truth, n)[:, 0], np.min(gathered, axis=1))
+
+
+def test_the_product_order_is_not_the_reverse_one():
+    partitions = utils.construct_partitions(np.random.default_rng(0).normal(size=(20, 3)), fs.FUZZY_SETS.t1, detect_categorical=False)
+    base = rl.RuleBaseT1(partitions, [rl.RuleSimple([0, 1, 2])])
+    rows = [np.array([0.1 + 1e-17, 0.7]), np.array([0.3, 0.9 / 3]), np.array([0.7 / 3, 0.1])]
+    # (a * b) * c differs from a * (b * c) in the last bit for these values
+    truth = [[rows[0], rows[0], rows[0]], [rows[1]] * 3, [rows[2]] * 3]
+    forward = (rows[0] * rows[1]) * rows[2]
+    backward = rows[0] * (rows[1] * rows[2])
+    assert not np.array_equal(forward, backward)
+    assert same_bits(rl._slot_firing([base], truth, 2)[:, 0], forward)
+
+
+@pytest.mark.parametrize('block', [1, 2, 3, 7, 64])
+def test_slot_firing_does_not_depend_on_the_blocks_of_samples(block, monkeypatch):
+    master = make_master(8, kind='t2', features=5, per_class=(3, 4))
+    X = np.random.default_rng(3).normal(size=(50, 5)) * 2
+    truth = rl.compute_antecedents_memberships(master.antecedents, X)
+    expected = per_base_firing(master, X, truth)
+    monkeypatch.setattr(rl, '_SLOT_BLOCK', block)
+    assert same_bits(rl._slot_firing(master.rule_bases, truth, 50), expected)
+
+
+def test_slot_firing_reads_the_memberships_only_and_returns_a_new_array():
+    master = make_master(5, features=6)
+    X = np.random.default_rng(1).normal(size=(40, 6))
+    truth = rl.compute_antecedents_memberships(master.antecedents, X)
+    before = [np.array(t, copy=True) for t in truth]
+    first = rl._slot_firing(master.rule_bases, truth, 40)
+    assert all(np.array_equal(a, b) for a, b in zip(before, truth))
+    assert not any(np.shares_memory(first, t) for t in truth)
+    single = rl.MasterRuleBase([rl.RuleBaseT1(master.antecedents, [rl.RuleSimple([0, -1, -1, -1, -1, -1])])])
+    one = rl._slot_firing(single.rule_bases, truth, 40)
+    assert one.shape == (40, 1) and not np.shares_memory(one, truth[0])
+    one[:] = 5.0
+    assert np.array_equal(truth[0], before[0])
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float16, np.int64, bool])
+def test_terms_of_other_dtypes_are_multiplied_as_float64(dtype):
+    master = make_master(12, features=4, max_conditions=3)
+    rng = np.random.default_rng(2)
+    n = 30
+    base = [rng.random((3, n)) for _ in range(4)]
+    truth = [(a * 3).astype(dtype) if dtype is np.int64 else (a > 0.5 if dtype is bool else a.astype(dtype)) for a in base]
+    assert same_bits(master.compute_firing_strengths(rng.normal(size=(n, 4)), precomputed_truth=truth),
+                     per_base_firing(master, np.zeros((n, 4)), truth))
+
+
+def test_slot_firing_declines_what_it_does_not_cover():
+    master = make_master(21, features=5)
+    X = np.random.default_rng(0).normal(size=(10, 5))
+    truth = rl.compute_antecedents_memberships(master.antecedents, X)
+    bases = master.rule_bases
+    assert rl._slot_firing(bases, None, 10) is None
+    assert rl._slot_firing(bases, truth, 0) is None
+    assert rl._slot_firing([], truth, 10) is None
+    assert rl._slot_firing([rl.RuleBaseT1(master.antecedents, [])], truth, 10) is None
+    assert rl._slot_firing(bases, truth[:-1], 10) is None or all(
+        max(f for f, c in enumerate(rule.antecedents) if c >= 0) < 4 for base in bases for rule in base.rules)
+    assert rl._slot_firing(bases, [t[:, :-1] for t in truth], 10) is None  # one sample too few
+    assert rl._slot_firing(bases, [[row.tolist() for row in t] for t in truth], 10) is None  # rows that are lists
+    assert rl._slot_firing(bases, [{i: row for i, row in enumerate(t)} for t in truth], 10) is None
+    assert rl._slot_firing(bases, [t[:1] for t in truth], 10) is None  # a code without a term
+    modified = make_master(21, features=5)
+    modified.rule_bases[0].rules[0].modifiers = np.array([2.0, -1, -1, -1, -1])
+    assert rl._slot_firing(modified.rule_bases, truth, 10) is None
+    custom = make_master(21, features=5)
+    custom.rule_bases[1].tnorm = lambda memberships, axis=1: np.prod(memberships, axis=axis)
+    assert rl._slot_firing(custom.rule_bases, truth, 10) is None
+    patched = make_master(21, features=5)
+    patched.rule_bases[2].compute_rule_antecedent_memberships = lambda *args, **kwargs: np.ones((10, 5))
+    assert rl._slot_firing(patched.rule_bases, truth, 10) is None
+    odd = make_master(21, features=5)
+    odd.rule_bases[0].rules[0].antecedents[[i for i, c in enumerate(odd.rule_bases[0].rules[0].antecedents) if c >= 0][0]] = 1.0
+    assert rl._slot_firing(odd.rule_bases, truth, 10) is None
+    gt2 = utils.construct_partitions(X, fs.FUZZY_SETS.gt2)
+    assert rl._slot_firing([rl.RuleBaseGT2(gt2, [rl.RuleSimple([0, -1, -1, -1, -1])])], truth, 10) is None
+
+
+def test_rules_that_the_kernel_declines_still_fire_through_the_rule_loop():
+    X = np.random.default_rng(4).normal(size=(25, 5))
+    for edit in ('modifiers', 'custom tnorm', 'string code', 'float code'):
+        master = make_master(33, features=5, max_conditions=3)
+        rule = master.rule_bases[0].rules[0]
+        position = [i for i, c in enumerate(rule.antecedents) if c >= 0][0]
+        if edit == 'modifiers':
+            rule.modifiers = np.array([2.0] * 5)
+        elif edit == 'custom tnorm':
+            master.rule_bases[1].tnorm = lambda memberships, axis=1: np.prod(memberships, axis=axis) * 0.5
+        elif edit == 'string code':
+            rule.antecedents[position] = '1'
+        else:
+            rule.antecedents[position] = 1.0
+        outcomes = []
+        for call in (lambda: master.compute_firing_strengths(X), lambda: per_base_firing(master, X)):
+            try:
+                outcomes.append(('ok', call()))
+            except Exception as error:  # the same error from both routes
+                outcomes.append((type(error).__name__, str(error)))
+        assert outcomes[0][0] == outcomes[1][0], edit
+        if outcomes[0][0] == 'ok':
+            assert same_bits(outcomes[0][1], outcomes[1][1]), edit
+        else:
+            assert outcomes[0][1] == outcomes[1][1], edit
+
+
+def test_bool_and_numpy_integer_codes_of_a_dense_type2_base_fire_as_their_integers():
+    X = np.random.default_rng(6).normal(size=(30, 5))
+    for code in (np.int64(1), True, np.int32(1), 1):
+        master = make_master(41, kind='t2', features=5, max_conditions=3)
+        rule = master.rule_bases[0].rules[0]
+        position = [i for i, c in enumerate(rule.antecedents) if c >= 0][0]
+        reference = make_master(41, kind='t2', features=5, max_conditions=3)
+        reference.rule_bases[0].rules[0].antecedents[position] = 1
+        rule.antecedents[position] = code
+        assert same_bits(master.compute_firing_strengths(X), reference.compute_firing_strengths(X)), repr(code)
+
+
+def test_gather_entry_keeps_its_guards_and_answers_with_the_kernel():
+    X = np.random.default_rng(9).normal(size=(12, 5))
+    master = make_master(51, kind='t2', features=5)
+    truth = rl.compute_antecedents_memberships(master.antecedents, X)
+    assert same_bits(rl._gather_rule_firing(master.rule_bases, X, truth), per_base_firing(master, X, truth))
+    assert rl._gather_rule_firing(make_master(51, kind='t1', features=5).rule_bases, X, truth) is None  # type 1: not its case
+    assert rl._gather_rule_firing(make_master(51, kind='t2', fmt='sparse', features=5).rule_bases, X, truth) is None
+    assert rl._gather_rule_firing(master.rule_bases, X[:0], truth) is None
+
+
+def test_firing_from_truth_calls_the_gather_once_and_then_the_kernel(monkeypatch):
+    calls = []
+    original_gather, original_slot = rl._gather_rule_firing, rl._slot_firing
+    monkeypatch.setattr(rl, '_gather_rule_firing', lambda *args: calls.append('gather') or original_gather(*args))
+    monkeypatch.setattr(rl, '_slot_firing', lambda *args, **kwargs: calls.append('slot') or original_slot(*args, **kwargs))
+    X = np.random.default_rng(1).normal(size=(10, 7))
+    make_master(3, kind='t2').compute_firing_strengths(X)
+    assert calls == ['gather', 'slot']  # the gather's own answer is the kernel's
+    del calls[:]
+    make_master(3, kind='t1').compute_firing_strengths(X)
+    assert calls == ['gather', 'slot']
+    del calls[:]
+    make_master(3, kind='t1', fmt='sparse').compute_firing_strengths(X)
+    assert calls == ['gather', 'slot']
+
+
+def test_blocked_firing_and_one_piece_agree_through_the_kernel(monkeypatch):
+    master = make_master(61, kind='t1', fmt='sparse', features=9, per_class=(6, 6, 6))
+    X = np.random.default_rng(2).normal(size=(130, 9))
+    whole = master.compute_firing_strengths(X)
+    monkeypatch.setattr(rl, 'FIRING_BLOCK_BYTES', 4096)
+    assert same_bits(master.compute_firing_strengths(X), whole)
+    assert same_bits(whole, per_base_firing(master, X))
