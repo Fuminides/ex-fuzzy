@@ -908,21 +908,141 @@ def label_null_report(fit: Callable, X, y, n_draws: int = 19, model=None, alpha:
 # Spatial comparison of rule sets
 # ----------------------------------------------------------------------------------------------------------
 
-def _regions(model: rule_import.RuleBasedClassifier, X) -> tuple:
-    """Firing matrix of the model on ``X`` and the class label of each rule."""
-    firing = _firing(model, X)
+class _Regions:
+    """Where the rules of one fit fire on the reference samples, and what the comparisons with other fits reuse: the
+    class of each rule (``labels``), the columns of each class and their sums.
+
+    The firing is either a matrix (``samples x rules``; single precision when it is 0/1, as the exact counts of
+    samples allow) or, for the exact import of a tree or trees whose rules each belong to one tree, the rule each
+    sample reaches in each tree (``trees``): every tree partitions the samples, so the samples that two rules share are
+    counted by a ``bincount`` over the pair of rules a sample reaches, one per pair of trees."""
+
+    def __init__(self, labels: list, firing: np.ndarray = None, trees: list = None, hits: list = None,
+                 n_samples: int = 0):
+        self.labels, self.trees, self.hits, self.n_samples = labels, trees, hits, n_samples
+        self._firing, self._totals = firing, None
+        self._of, self._columns = {}, {}
+
+    @property
+    def n_rules(self) -> int:
+        return len(self.labels)
+
+    @property
+    def firing(self) -> np.ndarray:
+        if self._firing is None:  # a matrix wanted of a fit held as the rules its samples reach
+            self._firing = np.zeros((self.n_samples, self.n_rules), dtype=np.float32)
+            for rules in self.hits:
+                rows = np.flatnonzero(rules >= 0)
+                self._firing[rows, rules[rows]] = 1.0
+        return self._firing
+
+    @property
+    def totals(self) -> np.ndarray:
+        """The firing of each rule summed over the samples (counts, for 0/1 firing)."""
+        if self._totals is None:
+            if self._firing is None:
+                self._totals = sum(np.bincount(rules[rules >= 0], minlength=self.n_rules)
+                                   for rules in self.hits).astype(float)
+            else:
+                self._totals = self._firing.sum(axis=0, dtype=float)
+        return self._totals
+
+    def rules_of(self, label) -> np.ndarray:
+        if label not in self._of:
+            self._of[label] = np.flatnonzero([other == label for other in self.labels])
+        return self._of[label]
+
+    def columns(self, label) -> tuple:
+        """The columns of the rules of a class, copied out of the matrix once, and their sums."""
+        if label not in self._columns:
+            block = self.firing[:, self.rules_of(label)]
+            self._columns[label] = block, block.sum(axis=0, dtype=float)
+        return self._columns[label]
+
+    def shared_with(self, other: '_Regions') -> np.ndarray:
+        """``rules x rules`` counts of the samples that a rule of this fit and one of ``other`` both fire on."""
+        shared = np.zeros((self.n_rules, other.n_rules))
+        for rules_a, local_a in self.trees:
+            for rules_b, local_b in other.trees:
+                width = len(rules_b) + 1  # the last position of each tree stands for no rule
+                counts = np.bincount(local_a * width + local_b, minlength=(len(rules_a) + 1) * width)
+                shared[np.ix_(rules_a, rules_b)] = counts.reshape(len(rules_a) + 1, width)[:-1, :-1]
+        return shared
+
+
+#: Cost of the samples shared by a pair of trees, counted by ``bincount``, in units of one pair of rules in a matrix
+#: product: ``_TREE_PAIR_COST + _TREE_PAIR_FIXED / samples`` (a fixed time per pair of trees, and a time per sample).
+#: Measured; either route gives the same integers.
+_TREE_PAIR_COST = 110
+_TREE_PAIR_FIXED = 270000
+
+
+def _routed_trees(model: rule_import.RuleBasedClassifier, hits: list) -> Optional[list]:
+    """Per source tree ``(its rules, the position among them of the rule each sample reaches, or past the last)``, for
+    an import whose every rule belongs to one tree; None where a rule is shared by two trees (it fires on the samples
+    that reach it in either, which the counts per pair of trees would add twice)."""
+    n_rules = len(model.rule_base.get_rules())
+    owned = []
+    for _, _, leaf_rules in model._leaf_router.parts:
+        leaf_rules = np.asarray(leaf_rules, dtype=np.int64)
+        owned.append(np.unique(leaf_rules[leaf_rules >= 0]))
+    everyone = np.concatenate(owned)
+    if len(np.unique(everyone)) != len(everyone):
+        return None
+    trees = []
+    for rules, reached in zip(owned, hits):
+        position = np.full(n_rules + 1, len(rules), dtype=np.int64)  # reached = -1 reads the last entry
+        position[rules] = np.arange(len(rules))
+        trees.append((rules, position[reached]))
+    return trees
+
+
+def _fit_regions(model: rule_import.RuleBasedClassifier, X, predict: bool) -> tuple:
+    """``(regions of the model on X, its predictions or None)``: the rules fire once for both."""
+    prepared = model._inputs(X)
+    n_samples = prepared.shape[0]
+    n_rules = len(model.rule_base.get_rules())
+    labels = [_plain(label) for label in model.classes_[_rule_class_indexes(model)]] if n_rules else []
+    # A crisp matrix is held in single precision where its counts are exact (below 2**24 samples).
+    hits = model._leaf_hits(prepared) if n_rules and n_samples < 2 ** 24 else None
+    trees = _routed_trees(model, hits) if hits is not None else None
+    if trees is not None:
+        if not predict:
+            predicted = None
+        elif model._routes_winners():
+            predicted = model.classes_[model.rule_base._winning_consequents(hits[0], False)]
+        else:
+            predicted = model._predict_of(model._firing_of(prepared))
+        return _Regions(labels, trees=trees, hits=hits, n_samples=n_samples), predicted
+    if predict:
+        fired = model._firing_of(prepared)
+        firing, predicted = fired.matrix, np.asarray(model._predict_of(fired))
+    else:
+        firing, predicted = model._firing_matrix(prepared), None
     if firing.size and firing.shape[0] < 2 ** 24 and np.all((firing == 0) | (firing == 1)):
-        # Crisp regions: single precision holds them, and the sample counts, exactly.
         firing = firing.astype(np.float32)
-    labels = [_plain(label) for label in model.classes_[_rule_class_indexes(model)]] if firing.shape[1] else []
-    return firing, labels
+    return _Regions(labels, firing=firing, n_samples=n_samples), predicted
 
 
-def _fuzzy_jaccard(A: np.ndarray, B: np.ndarray) -> np.ndarray:
-    """Fuzzy Jaccard index of every column of ``A`` with every column of ``B`` (samples x rules each)."""
+def _regions(model: rule_import.RuleBasedClassifier, X) -> _Regions:
+    """The regions the rules of the model cover on ``X``."""
+    return _fit_regions(model, X, False)[0]
+
+
+def _jaccard(intersection: np.ndarray, totals_a: np.ndarray, totals_b: np.ndarray) -> np.ndarray:
+    """Fuzzy Jaccard index of every pair of rules from the sum of their minima and the sum of each one's firing."""
+    union = totals_a[:, None] + totals_b[None, :] - intersection
+    similarity = np.divide(intersection, union, out=np.ones_like(intersection), where=union > 0)
+    return np.clip(similarity, 0.0, 1.0)
+
+
+def _fuzzy_jaccard(A: np.ndarray, B: np.ndarray, totals_a: np.ndarray = None, totals_b: np.ndarray = None) -> np.ndarray:
+    """Fuzzy Jaccard index of every column of ``A`` with every column of ``B`` (samples x rules each); the sums of the
+    columns, if the caller has them."""
     n_samples, n_a = A.shape
     n_b = B.shape[1]
-    totals_a, totals_b = A.sum(axis=0, dtype=float), B.sum(axis=0, dtype=float)
+    totals_a = A.sum(axis=0, dtype=float) if totals_a is None else totals_a
+    totals_b = B.sum(axis=0, dtype=float) if totals_b is None else totals_b
     if A.dtype == np.float32 and B.dtype == np.float32:
         # Crisp columns: min(a, b) = a * b, so one matrix product counts the shared samples.
         intersection = (A.T @ B).astype(float)
@@ -933,32 +1053,38 @@ def _fuzzy_jaccard(A: np.ndarray, B: np.ndarray) -> np.ndarray:
         for start in range(0, n_a, step):
             block = A[:, start:start + step, None]
             intersection[start:start + step] = np.minimum(block, B[:, None, :]).sum(axis=0)
-    union = totals_a[:, None] + totals_b[None, :] - intersection
-    similarity = np.divide(intersection, union, out=np.ones_like(intersection), where=union > 0)
-    return np.clip(similarity, 0.0, 1.0)
+    return _jaccard(intersection, totals_a, totals_b)
 
 
-def _match(regions_a: tuple, regions_b: tuple) -> tuple:
+def _match(regions_a: _Regions, regions_b: _Regions) -> tuple:
     """Optimal one-to-one matching of two rule sets: ``(similarity, coverage-weighted similarity,
     [(rule of a, rule of b, similarity)])``."""
     from scipy.optimize import linear_sum_assignment
 
-    (firing_a, labels_a), (firing_b, labels_b) = regions_a, regions_b
-    n_a, n_b = len(labels_a), len(labels_b)
+    n_a, n_b = regions_a.n_rules, regions_b.n_rules
     if max(n_a, n_b) == 0:
         return 1.0, 1.0, []
+    # Two trees' worth of rules whose samples are counted by pairs of trees, if that is cheaper than the product.
+    counted = (regions_a.trees is not None and regions_b.trees is not None
+               and n_a * n_b <= _CHUNK_ELEMENTS
+               and (_TREE_PAIR_COST + _TREE_PAIR_FIXED / regions_a.n_samples) * len(regions_a.trees)
+               * len(regions_b.trees) <= n_a * n_b)
+    shared = regions_a.shared_with(regions_b) if counted else None
     pairs = []
     # Rules of different classes have similarity 0, so the matching splits into one problem per class.
-    for label in set(labels_a) & set(labels_b):
-        of_a = np.flatnonzero([other == label for other in labels_a])
-        of_b = np.flatnonzero([other == label for other in labels_b])
-        similarity = _fuzzy_jaccard(firing_a[:, of_a], firing_b[:, of_b])
+    for label in set(regions_a.labels) & set(regions_b.labels):
+        of_a, of_b = regions_a.rules_of(label), regions_b.rules_of(label)
+        if counted:
+            similarity = _jaccard(shared[np.ix_(of_a, of_b)], regions_a.totals[of_a], regions_b.totals[of_b])
+        else:
+            (columns_a, totals_a), (columns_b, totals_b) = regions_a.columns(label), regions_b.columns(label)
+            similarity = _fuzzy_jaccard(columns_a, columns_b, totals_a, totals_b)
         rows, columns = linear_sum_assignment(similarity, maximize=True)
         pairs += [(int(of_a[row]), int(of_b[column]), float(similarity[row, column]))
                   for row, column in zip(rows, columns) if similarity[row, column] > 0]
     pairs.sort()
     similarity = float(sum(value for _, _, value in pairs) / max(n_a, n_b))
-    coverage_a, coverage_b = firing_a.sum(axis=0, dtype=float), firing_b.sum(axis=0, dtype=float)
+    coverage_a, coverage_b = regions_a.totals, regions_b.totals
     total = float(coverage_a.sum() + coverage_b.sum())
     if total == 0:
         return similarity, similarity, pairs
@@ -1100,15 +1226,15 @@ def model_set_stability(models: list, reference_X, max_reference_samples: int = 
     models = [rule_import.as_rule_classifier(model) for model in models]
     X = _reference(reference_X, max_reference_samples, random_state)
 
-    predictions = [np.asarray(model.predict(X)) for model in models]
-    regions = [_regions(model, X) for model in models]
+    fits = [_fit_regions(model, X, True) for model in models]
+    regions, predictions = [fit[0] for fit in fits], [fit[1] for fit in fits]
     pairs = [(i, j) for i in range(len(models)) for j in range(i + 1, len(models))]
     agreement = [float(np.mean(predictions[i] == predictions[j])) for i, j in pairs]
     matched = [_match(regions[i], regions[j]) for i, j in pairs]
     spatial, spatial_weighted = [values[0] for values in matched], [values[1] for values in matched]
     symbolic, reason = _symbolic(models, pi)
     return dict(n_fits=len(models), n_reference=int(X.shape[0]), pairs=[list(pair) for pair in pairs],
-                n_rules=[len(labels) for _, labels in regions],
+                n_rules=[fit.n_rules for fit in regions],
                 inference=[_inference_kind(model) for model in models],
                 prediction=_summary(agreement), spatial=_summary(spatial),
                 spatial_weighted=_summary(spatial_weighted),
