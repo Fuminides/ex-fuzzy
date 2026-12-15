@@ -756,6 +756,28 @@ def test_scoring_from_the_pool_leaves_on_its_rules_what_scoring_their_rule_base_
     assert any(entry[1][2] is not None for entry in _left_on_rules(fast))       # rules were scored
 
 
+def test_the_rules_the_pool_scorer_keeps_get_the_scores_of_its_second_pass(monkeypatch):
+    # With interval Type-2 sets the kept rules are scored again on their own columns; the rules must end with those
+    # scores. The second pass is halved here so that it differs from the first.
+    problem = _pool_problem('t2', seed=3, tolerance=0.03)
+    original, passes = es.arrfit._dominance, []
+
+    def halved_second_pass(*arguments, **keywords):
+        scores = original(*arguments, **keywords)
+        passes.append(scores if not passes else scores * 0.5)
+        return passes[-1]
+    monkeypatch.setattr(es.arrfit, '_dominance', halved_second_pass)
+    checked = 0
+    for gene in _selections(problem, 25, seed=7):
+        passes.clear()
+        _scored(problem, gene)
+        if len(passes) == 2 and len(passes[1]):
+            left = {float(rule.score) for rule in problem.candidate_rules.get_rules() if hasattr(rule, 'score')}
+            assert set(passes[1].tolist()) <= left
+            checked += 1
+    assert checked
+
+
 @pytest.mark.parametrize('fuzzy', ['t1', 't2'])
 def test_the_scorer_is_given_the_rules_of_the_rule_base_in_its_order(fuzzy, monkeypatch):
     problem = _pool_problem(fuzzy, seed=4)
