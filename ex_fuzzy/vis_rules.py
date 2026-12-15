@@ -6,11 +6,15 @@ The plotting helper supports Type-1, interval Type-2, general Type-2, Gaussian,
 and categorical fuzzy variables. Rule bases can also be converted to tabular or
 LaTeX representations.
 """
+from typing import TYPE_CHECKING
+
 import numpy as np
-import pandas as pd
 
 from . import rules
 from . import fuzzy_sets as fs
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def plot_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> None:
@@ -80,6 +84,7 @@ def plot_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> None:
                 x_values = list(x_lower) + list(x_upper)
                 lmembership_values = list(x_lower_lmemberships) + list(x_upper_lmemberships)
                 umembership_values = list(x_lower_umemberships) + list(x_upper_umemberships)
+                import pandas as pd
                 aux_df = pd.DataFrame(zip(x_values, lmembership_values, umembership_values),  columns=['x', 'l', 'u'])
 
                 if len(aux_df['x']) != len(set(aux_df['x'])): # There are repeated elements, so we use an order that should work in this case
@@ -142,7 +147,7 @@ def plot_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> None:
         plt.show()
 
 
-def matrix_rule_base_form(rule_base: rules.Rule) -> pd.DataFrame:
+def matrix_rule_base_form(rule_base: rules.Rule) -> 'pd.DataFrame':
     """
     Returns a matrix with the rule base in the form of a matrix to visualize.
 
@@ -154,6 +159,8 @@ def matrix_rule_base_form(rule_base: rules.Rule) -> pd.DataFrame:
         index, -1 for a don't care, and, for a variable with ordinal conditions, a code past its terms for
         ``at least`` / ``at most`` (``fuzzyVariable.condition`` reads it).
     """
+
+    import pandas as pd
 
     n_rules = len(rule_base.rules)
     antecedents = len(rule_base.antecedents)
@@ -195,7 +202,7 @@ def _rule_codes(rule_base, names: list, n_rules: int, n_variables: int):
     return codes[:, source]
 
 
-def filter_useless_columns(df: pd.DataFrame) -> pd.DataFrame:
+def filter_useless_columns(df: 'pd.DataFrame') -> 'pd.DataFrame':
     """
     Filter the columns where every rule has a don't care (-1) value.
 
@@ -205,6 +212,8 @@ def filter_useless_columns(df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         Filtered dataframe.
     """
+    import pandas as pd
+
     if df.columns.has_duplicates or isinstance(df.columns, pd.MultiIndex):
         # A repeated label selects several columns at once: the column-by-column loop (and what it does with that).
         for column in df.columns:
@@ -268,6 +277,8 @@ def rules_to_latex(rule_base:rules.MasterRuleBase) -> str:
     accs = np.expand_dims(accs, axis=1)
     cons_rules_matrix = np.append(np.append(np.array(cons_rules_matrix), dominance_scores, axis=1), accs, axis=1)
     column_order = ['Consequent'] + [a.name for a in rule_base.antecedents] + ['DS', 'Acc']
+    import pandas as pd
+
     df = pd.DataFrame(cons_rules_matrix, columns=column_order)
     cell_colors = proxy_dict()
 
