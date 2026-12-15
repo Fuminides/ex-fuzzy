@@ -2157,9 +2157,13 @@ def _watch_the_coverage_bound(monkeypatch):
         if sample_weight is None:
             threshold = self.coverage_threshold
             reference = _reference_coverage(self, X)
+            # The first coverage the search meets, and a threshold just above it: a bound that stopped at a coverage
+            # short of the threshold would return that coverage, below the threshold and below the maximum.
+            first = self._best_coverage_while_growing(X, -np.inf)
             probes = {}
             try:
-                for probe in (0.05, 0.5, 0.9, reference, float(np.nextafter(reference, 2.0)), np.inf):
+                for probe in (0.05, 0.5, 0.9, reference, float(np.nextafter(reference, 2.0)), first * (1 + 2.0 ** -11),
+                              np.inf):
                     self.coverage_threshold = probe
                     probes[probe] = original(self, X, y)
             finally:
