@@ -69,6 +69,19 @@ def _fills_in_place(x, a, b, c, d) -> bool:
     return type(a) in types and type(b) in types and type(c) in types and type(d) in types
 
 
+def _shifted_feet(a, b, c, d, epsilon):
+    """The feet ``a`` and ``d`` of a trapezoid after the shift of its vertical edges (see ``trapezoidal_membership``)."""
+    if b == a:
+        a -= epsilon
+        if a == b:  # The shift is below the float spacing at this magnitude (|a| above about 1e12).
+            a = np.nextafter(b, -np.inf)
+    if c == d:
+        d += epsilon
+        if d == c:
+            d = np.nextafter(c, np.inf)
+    return a, d
+
+
 def _trapezoid_fill(x: np.ndarray, a, b, c, d, out: np.ndarray = None, scratch: np.ndarray = None) -> np.ndarray:
     """``np.clip(np.minimum((x - a) / (b - a), (d - x) / (d - c)), 0.0, 1.0)`` with the same ufuncs on the same
     operands in the same order, the later steps written over the first two results. ``a`` and ``d`` are the
@@ -159,14 +172,7 @@ def trapezoidal_membership(x: np.array, params: list[float], epsilon=10E-5) -> n
             return torch.eq(x, a).float()
             
 
-    if b == a:
-        a -= epsilon
-        if a == b:  # The shift is below the float spacing at this magnitude (|a| above about 1e12).
-            a = np.nextafter(b, -np.inf)
-    if c == d:
-        d += epsilon
-        if d == c:
-            d = np.nextafter(c, np.inf)
+    a, d = _shifted_feet(a, b, c, d, epsilon)
 
     if _fills_in_place(x, a, b, c, d):
         return _trapezoid_fill(x, a, b, c, d)
@@ -1716,10 +1722,43 @@ class fuzzyVariable():
         if domain is not None:
             x = np.clip(x, domain[0], domain[1])
 
+        table = self._trapezoid_table(x)
+        if table is not None:
+            return table
+
         for fuzzy_set in self.linguistic_variables:
             res.append(fuzzy_set.membership(x))
 
         return np.array(res)
+
+
+    def _trapezoid_table(self, x) -> np.ndarray:
+        """``np.array`` of the memberships of the terms when every term is a plain trapezoid and ``x`` a float64
+        array, each written into its row of one ``(terms, ...)`` table; None for anything else (the caller then
+        stacks the terms' own memberships). The rows are what ``FS.membership`` returns, so the table has the
+        dtype and values of the stack (float64) and, like it, is C-contiguous."""
+        if type(x) is not np.ndarray or x.dtype is not _FLOAT64 or not x.ndim:
+            return None
+        terms = []
+        for fuzzy_set in self.linguistic_variables:
+            if type(fuzzy_set).membership is not FS.membership or 'membership' in fuzzy_set.__dict__:
+                return None
+            a, b, c, d = fuzzy_set.membership_parameters
+            if a == d:
+                terms.append((a, None, None, None))
+                continue
+            a, d = _shifted_feet(a, b, c, d, 10E-5)
+            if not _fills_in_place(x, a, b, c, d):
+                return None
+            terms.append((a, b, c, d))
+        table = np.empty((len(terms),) + x.shape)
+        scratch = np.empty(x.shape)
+        for row, (a, b, c, d) in zip(table, terms):
+            if b is None:  # a singleton trapezoid: 1 at its point, 0 elsewhere
+                row[...] = np.equal(x, a)
+            else:
+                _trapezoid_fill(x, a, b, c, d, row, scratch)
+        return table
 
 
     def domain(self) -> list[float]:

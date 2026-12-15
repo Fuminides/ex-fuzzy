@@ -131,3 +131,99 @@ def test_ivfs_and_the_other_sets_still_give_what_their_formulas_give():
     assert same_bits(interval.membership(x), np.stack([expression_trapezoid(x, inner) * 0.8, expression_trapezoid(x, outer)], axis=-1))
     triangle = fs.triangularFS('t', [1.0, 3.0, 3.0, 5.0], [0.0, 10.0])
     assert same_bits(triangle.membership(x), expression_trapezoid(x, [1.0, 3.0, 3.0, 5.0]))
+
+
+# --------------------------------------------------------------------------------------------------- SETS-02
+def stacked_terms(variable, x):
+    """``_term_memberships`` as it was written: the clip, each term's own ``membership``, one stack."""
+    sets = variable.linguistic_variables
+    domain = getattr(sets[0], 'domain', None)
+    if domain is not None:
+        x = np.clip(x, domain[0], domain[1])
+    return np.array([fuzzy_set.membership(x) for fuzzy_set in sets])
+
+
+def plain_variable(shapes=((0.0, 0.0, 2.0, 3.0), (2.0, 4.0, 5.0, 7.0), (6.0, 8.0, 10.0, 10.0)), name='v'):
+    return fs.fuzzyVariable(name, [fs.FS(f't{i}', list(vertices), [0.0, 10.0]) for i, vertices in enumerate(shapes)])
+
+
+def term_inputs():
+    rng = np.random.default_rng(11)
+    base = np.concatenate([rng.uniform(-6.0, 16.0, size=25), [np.nan, np.inf, -np.inf, 0.0, 10.0, -0.0]])
+    matrix = np.column_stack([base, base[::-1]])
+    return {
+        'column': base.copy(), 'strided': matrix[:, 1], 'reversed': base[::-1], 'matrix C': matrix.copy(),
+        'matrix F': np.asfortranarray(matrix), 'float32': base.astype(np.float32), 'int': np.arange(-3, 14),
+        'empty': np.empty(0), 'list': base[:8].tolist(), 'scalar': 4.5, 'one': base[:1].copy(),
+    }
+
+
+@pytest.mark.parametrize('variable', [
+    plain_variable(), plain_variable(((1.0, 1.0, 1.0, 1.0), (0.0, 5.0, 5.0, 5.0), (2.0, 3.0, 4.0, 4.0))),
+    plain_variable(((0.0, 1.0, 2.0, 3.0),)), plain_variable(((0, 1, 2, 3), (2, 3, 3, 4))),
+    plain_variable(tuple(tuple(np.array([0.0, 1.0, 2.0, 3.0]) + k) for k in range(5))),
+    plain_variable(tuple(tuple(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32) + k) for k in range(3))),
+    fs.fuzzyVariable('t2', [fs.IVFS('a', [1.5, 2.5, 3.5, 5.0], [1.0, 2.0, 4.0, 6.0], [0.0, 10.0], 0.8),
+                            fs.IVFS('b', [5.0, 6.0, 7.0, 8.0], [4.0, 5.0, 8.0, 9.0], [0.0, 10.0])]),
+    fs.fuzzyVariable('categorical', [fs.categoricalFS('a', 1.0), fs.categoricalFS('b', 2.0)]),
+    fs.fuzzyVariable('mixed', [fs.FS('a', [0.0, 1.0, 2.0, 3.0], [0.0, 10.0]), fs.rampFS('r', 4.0, 1.0, 'above')]),
+    fs.fuzzyVariable('no domain', [fs.FS('a', [0.0, 1.0, 2.0, 3.0]), fs.FS('b', [2.0, 3.0, 4.0, 5.0])]),
+], ids=['3 terms', 'singleton and shoulders', 'one term', 'integer vertices', 'numpy vertices', 'float32 vertices', 'type 2',
+        'categorical', 'mixed kinds', 'no domain'])
+def test_term_memberships_equal_the_stacked_terms(variable):
+    for label, x in term_inputs().items():
+        expected, expected_warnings = recorded(stacked_terms, variable, x.copy() if hasattr(x, 'copy') else x)
+        got, got_warnings = recorded(variable._term_memberships, x.copy() if hasattr(x, 'copy') else x)
+        assert same_bits(got, expected), label
+        assert got.strides == expected.strides, label
+        assert got_warnings == expected_warnings, label
+        if isinstance(x, np.ndarray):
+            assert not np.shares_memory(got, x), label
+
+
+def test_term_memberships_outside_the_domain_are_clipped_like_the_domain_edge():
+    variable = plain_variable()
+    outside = np.array([-100.0, -1.0, 0.0, 10.0, 11.0, 1e9])
+    inside = np.array([0.0, 0.0, 0.0, 10.0, 10.0, 10.0])
+    assert same_bits(variable._term_memberships(outside), variable._term_memberships(inside))
+    assert same_bits(variable._term_memberships(outside), stacked_terms(variable, outside))
+
+
+def test_term_memberships_use_the_table_route_only_for_plain_trapezoids_of_float64():
+    variable = plain_variable()
+    column = np.linspace(0.0, 10.0, 12)
+    assert variable._trapezoid_table(column) is not None
+    assert variable._trapezoid_table(np.zeros((4, 2))) is not None
+    assert variable._trapezoid_table(column.astype(np.float32)) is None
+    assert variable._trapezoid_table(np.arange(5)) is None
+    assert variable._trapezoid_table(column.tolist()) is None
+    assert variable._trapezoid_table(np.array(1.0)) is None
+    assert fs.fuzzyVariable('c', [fs.categoricalFS('a', 1.0)])._trapezoid_table(column) is None
+    assert fs.fuzzyVariable('i', [fs.intervalFS('a', 0.0, 1.0)])._trapezoid_table(column) is None
+    float32_vertices = plain_variable(tuple(tuple(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32) + k) for k in range(2)))
+    assert float32_vertices._trapezoid_table(column) is not None
+    float16_vertices = plain_variable(tuple(tuple(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float16) + k) for k in range(2)))
+    assert float16_vertices._trapezoid_table(column) is None
+
+
+def test_term_memberships_respect_a_membership_that_a_subclass_or_an_instance_replaces():
+    column = np.linspace(0.0, 10.0, 12)
+
+    class Doubled(fs.FS):
+        def membership(self, x):
+            return np.clip(2.0 * super().membership(x), 0.0, 1.0)
+
+    variable = fs.fuzzyVariable('v', [fs.FS('a', [0.0, 1.0, 2.0, 3.0], [0.0, 10.0]), Doubled('b', [2.0, 4.0, 6.0, 8.0], [0.0, 10.0])])
+    assert same_bits(variable._term_memberships(column), stacked_terms(variable, column))
+    patched = plain_variable()
+    patched.linguistic_variables[1].membership = lambda x: np.full(np.shape(x), 0.25)
+    assert same_bits(patched._term_memberships(column), stacked_terms(patched, column))
+    assert np.all(patched._term_memberships(column)[1] == 0.25)
+
+
+def test_compute_memberships_with_ordinal_conditions_still_sum_the_stacked_terms():
+    base = plain_variable(((0.0, 0.0, 2.0, 3.0), (2.0, 4.0, 5.0, 7.0), (4.0, 6.0, 7.0, 9.0), (6.0, 8.0, 10.0, 10.0)))
+    variable = fs.enable_conditions([base], True)[0]
+    column = np.linspace(-1.0, 11.0, 30)
+    terms = stacked_terms(variable, column)
+    assert same_bits(variable.compute_memberships(column), variable.condition_memberships(terms))
