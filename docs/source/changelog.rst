@@ -224,6 +224,23 @@ Performance
     its former time for a tree of 30 to 400 leaves, 0.20 to 0.55 for an ensemble of trees, and 0.33 to 0.90
     for the other models (FERL, DeepFERL, Mine+Search, genetic, imodels, one-vs-rest); the evidence takes
     0.22 to 0.63, 0.53 to 0.81 and 0.71 to 0.97. Timings on idle cores are pending.
+- **Rule protocol**, second round. Reports, evidence, null calibrations and stability results are identical
+  to the bit:
+
+  - Labels become class indexes by binary search over the sorted classes, not a dict lookup per sample: 0.26
+    of the time on 20,000 rows. The dict stays for repeated classes and for dtypes on which NumPy's comparison
+    could disagree with Python's.
+  - ``rule_report`` counts the support and confidence of crisp rules with one matrix product, and reads the
+    firing of fuzzy rules row by row, instead of a Python pass per rule. A report on 20,000 rows takes 0.37
+    of its time for a 209-rule tree, 0.38 for a forest and 0.52 for gradient boosting.
+  - ``rule_evidence`` reads each block of firing once and keeps crisp blocks as counts: 0.68 of the time for
+    a tree and 0.78 for gradient boosting.
+  - ``null_calibration`` fires each refit once for its evidence and its prediction: 0.82 of the time for
+    DeepFERL.
+  - ``model_set_stability`` fires each fit once, and compares two imports of scikit-learn trees by counting
+    the samples their rules share when that is cheaper than the product of their firing. On 20,000 rows it
+    takes 0.06 of its time for a 209-rule tree and 0.6 for gradient boosting and a forest.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **Rule import** (``as_rule_classifier``, the importers, saving and loading). Imported models, their
   firing, predictions, printed rules and the models loaded back are identical to the bit, and so is the
   saved text in its new version 2 form:
