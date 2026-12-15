@@ -33,6 +33,10 @@ Changed
   ``rule_import.AUTO_SPARSE_FEATURES`` (500) features or more stores its rules sparse
   (``rule_import.resolve_import_rule_format``). Firing, predictions and printed rules are unchanged. A
   version 1 file still loads dense at any width.
+- **Fewer module attributes**: ``eval_rules`` no longer exposes ``accuracy_score``, ``f1_score``,
+  ``precision_score``, ``recall_score``, ``confusion_matrix`` and ``pt``, and ``eval_tools`` no longer exposes
+  ``pd`` and ``metrics``: they were the imported scikit-learn, SciPy and pandas objects, now imported where they
+  are used. Import them from those libraries.
 
 Performance
 -----------
@@ -293,6 +297,31 @@ Performance
   - A one-vs-rest model of crisp members copies its union's firing from its members' columns instead of
     firing the union again: ``rule_report`` takes 0.76 to 0.88 of its time on models of trees and RuleFit,
     ``rule_evidence`` 0.87 to 0.93.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
+- **Evaluation**, second round, the **rule-mixture search** and **imports**. Every result is identical to
+  the bit:
+
+  - Rule support and confidence are computed a consequent at a time from 8 rules on: 0.65 to 0.77 of their
+    time with 8 to 30 rules, Type-1 and interval Type-2; ``add_rule_weights`` 0.71, the bootstraps of support
+    and confidence 0.66.
+  - A mixture search (``mixture_search=True``) does not decode again a chromosome whose rule base the
+    objective's memo holds: a fit takes 0.87 to 0.94 of its time with 30 generations, 0.95 with 12.
+  - ``eval_rules``, ``utils`` and ``bootstrapping_test`` no longer load scikit-learn or SciPy when imported
+    (0.28 to 0.30 of the import time); ``fuzzy_sets``, and with it ``rules``, ``persistence`` and ``vis_rules``,
+    no longer loads pandas (0.20 to 0.23 of the import time); ``evolutionary_fit_regression`` no longer loads
+    ``sklearn.metrics`` (0.93).
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
+- **Rule bases, partitions and general Type-2 sets**. Every result is identical to the bit:
+
+  - A deep copy of a model keeps its rule bases sharing one list of antecedents, so its predictions fuzzify the
+    data once, as the original's do: ``predict`` on a copy is 2.2 to 2.5 times quicker with 20 features, 1.17
+    with 170.
+  - ``detect_categorical_mask`` reads a numeric array with NumPy and reads a column in full only if its first
+    64 rows could be categorical: 8 to 600 times quicker; ``construct_partitions`` as a whole 2.4 to 2.9.
+  - Quantile partitions call ``np.percentile`` when nothing is NaN or infinite: 1.8 to 4.5 times quicker
+    (within noise on 80,000 x 10).
+  - General Type-2 sets evaluate each secondary set once and index their alpha cuts as one table: construction
+    4.4 to 11 times quicker, ``membership`` 2.6 to 3.8, the firing of general Type-2 rule bases 1.2.
   - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **Rule mining and evidence combination**: mined rule bases, candidate pools and combined evidence are
   identical to the bit:
