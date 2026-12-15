@@ -1481,6 +1481,57 @@ def enable_ordinal_conditions(variables: list) -> list:
     return enable_conditions(variables, True)
 
 
+def _product_term_memberships(sets: list, x: np.ndarray):
+    """
+    The ``(terms, ...)`` table of memberships of ``sets`` on the array ``x`` (what ``np.array`` of each set's own
+    membership gives), for a variable some of whose terms are :class:`productFS`; None when a membership has not the
+    shape of ``x`` or when no factor object is shared (the caller then evaluates the terms one by one).
+
+    A product's factors are shared between the terms of a fuzzy tree (a node's ramp is a factor of every rule below
+    it, and a child's condition on a feature is its parent's times one factor). Each distinct factor object is
+    evaluated once per call, and each distinct prefix of factors once; every product is still taken left to right
+    from the same factor values, as ``productFS.membership`` does, so the table is the same to the bit. Nothing
+    outlives the call.
+    """
+    nodes, paths, factor_uses, node_uses = {}, [], {}, {}
+    for term in sets:
+        # A term that is no product is its own only factor (it may also be a factor of the products).
+        path, node = [], 0
+        for factor in (term.factors if type(term) is productFS else (term,)):
+            # The prefixes of the factors form a trie; a node is the number of the prefix that ends there.
+            node = nodes.setdefault((node, id(factor)), len(nodes) + 1)
+            path.append((id(factor), node, factor))
+            factor_uses[id(factor)] = factor_uses.get(id(factor), 0) + 1
+            node_uses[node] = node_uses.get(node, 0) + 1
+        paths.append(path)
+    if max(factor_uses.values()) == 1:  # no factor object is shared: nothing to save
+        return None
+
+    values, prefixes = {}, {}  # only what is asked for more than once is kept, and only until the call ends
+    table = np.empty((len(sets),) + x.shape)
+    for row, path in zip(table, paths):
+        result = None
+        for position, (factor_id, node, factor) in enumerate(path):
+            if position and node in prefixes:
+                result = prefixes[node]
+                continue
+            value = values.get(factor_id)
+            if value is None:
+                value = factor.membership(x)
+                if _is_torch_tensor(value):
+                    return None
+                value = np.asarray(value, dtype=float)
+                if value.shape != x.shape:
+                    return None
+                if factor_uses[factor_id] > 1:
+                    values[factor_id] = value
+            result = value if result is None else np.multiply(result, value)
+            if position and node_uses[node] > 1:
+                prefixes[node] = result
+        row[...] = result
+    return table
+
+
 class fuzzyVariable():
     """
     Fuzzy Variable Container and Management Class.
@@ -1754,6 +1805,11 @@ class fuzzyVariable():
         domain = getattr(self.linguistic_variables[0], 'domain', None)
         if domain is not None:
             x = np.clip(x, domain[0], domain[1])
+
+        if type(x) is np.ndarray and x.ndim and any(type(fuzzy_set) is productFS for fuzzy_set in sets):
+            table = _product_term_memberships(sets, x)
+            if table is not None:
+                return table
 
         table = self._trapezoid_table(x)
         if table is not None:
