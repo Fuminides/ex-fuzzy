@@ -781,6 +781,25 @@ def permuted_labels(y, random_state):
     return shuffled
 
 
+def _refit_evidence_and_prediction(null_model: rule_import.RuleBasedClassifier, X, labels, prepared: dict,
+                                   **evidence_arguments) -> tuple:
+    """``(rule_evidence(null_model, X, labels), null_model.predict(X))``, firing the rules once and preparing ``X`` once
+    for all the refits that read their inputs at the same precision (``prepared`` holds the arrays by dtype).
+
+    The firing is shared when it is one block of samples (as a model's own firing is then); a larger one is computed
+    in blocks by each of the two calls, as it always was, and so is anything that ``rule_evidence`` would reject."""
+    n_samples = _array(X).shape[0]
+    rows = max(1, rl.FIRING_BLOCK_BYTES // (8 * max(len(null_model.rule_base.get_rules()), 1)))
+    if n_samples == 0 or len(np.asarray(getattr(labels, 'values', labels)).ravel()) != n_samples or rows < n_samples:
+        return rule_evidence(null_model, X, labels, **evidence_arguments), null_model.predict(X)
+    dtype = None if null_model.input_dtype is None else np.dtype(null_model.input_dtype)
+    if dtype not in prepared:
+        prepared[dtype] = null_model._inputs(X)
+    firing = null_model._firing_matrix(prepared[dtype])
+    fired = null_model._firing_of(prepared[dtype], firing)
+    return rule_evidence(null_model, X, labels, firing=firing, **evidence_arguments), null_model._predict_of(fired)
+
+
 def null_calibration(model, X, y, null_models: list, null_labels: list, alpha: float = 0.05,
                      n_permutations: int = EVIDENCE_PERMUTATIONS, random_state=None) -> dict:
     """
@@ -830,13 +849,15 @@ def null_calibration(model, X, y, null_models: list, null_labels: list, alpha: f
     rng = np.random.default_rng(random_state)
     naive = rule_evidence(model, X, y, alpha=alpha, n_permutations=n_permutations, random_state=rng)
     null_max, null_found, null_accuracy = [], [], []
+    prepared = {}
     for null_model, labels in zip(null_models, null_labels):
         null_model = rule_import.as_rule_classifier(null_model)
-        evidence = rule_evidence(null_model, X, labels, alpha=alpha, n_permutations=n_permutations, random_state=rng)
+        evidence, predicted = _refit_evidence_and_prediction(null_model, X, labels, prepared, alpha=alpha,
+                                                             n_permutations=n_permutations, random_state=rng)
         null_max.append(evidence['max_z'])
         null_found.append(evidence['n_significant'])
         null_accuracy.append(float(balanced_accuracy_score(np.asarray(getattr(labels, 'values', labels)).ravel(),
-                                                           null_model.predict(X))))
+                                                           predicted)))
     calibrated = calibrated_p_values([row['z'] for row in naive['rules']], null_max)
     for row, value in zip(naive['rules'], calibrated):
         row['calibrated_p_value'] = value
