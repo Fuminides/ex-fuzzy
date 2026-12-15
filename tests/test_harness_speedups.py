@@ -57,7 +57,8 @@ class Grid:
         monkeypatch.setattr(bench, 'load_task', _tiny_task)
         monkeypatch.setattr(bench, 'environment', lambda: {})
         monkeypatch.setattr(bench, 'run_equal_time_unit', self.run_unit)
-        monkeypatch.setattr(bench, '_alive', lambda pid: False)  # every fake process is gone once it has ended
+        self.alive, self.commands, self.hook = set(), [], None  # a fake process is alive while its call runs
+        monkeypatch.setattr(bench, '_alive', lambda pid: pid in self.alive)
         self.monkeypatch = monkeypatch
 
     def argv(self, extra=()):
@@ -74,6 +75,8 @@ class Grid:
         claim = unit.claim_path(self.output_dir)
         self.claims_seen.append(json.loads(claim.read_text()).get('attempts', 0) if claim.exists() else None)
         self.runs.append((unit.task, unit.method))
+        if self.hook:
+            self.hook(unit)
         if action in ('kill', 'partial-kill'):
             if action == 'partial-kill':  # two entries of the search written, the process dies in the third
                 path = unit.trajectory_path(self.output_dir)
@@ -96,6 +99,8 @@ class Grid:
         self.next_pid += 1
         pid = self.next_pid
         self.last_action = None
+        self.commands.append(command)
+        self.alive.add(pid)
         self.monkeypatch.setattr(os, 'getpid', lambda: pid)
         try:
             code = bench.main(command[3:])
@@ -107,6 +112,7 @@ class Grid:
         except BaseException:  # an exception that escapes main: Python exits with 1
             return 1
         finally:
+            self.alive.discard(pid)
             self.monkeypatch.setattr(os, 'getpid', _REAL_GETPID)
 
     def results(self):
@@ -449,3 +455,95 @@ def test_prepare_split_encodes_the_training_fold_once(monkeypatch):
     train, test = data.split(0, 0)
     assert encoded == [len(train), len(test)]
     assert prepared['X_train'].shape[0] == len(train) and prepared['X_test'].shape[0] == len(test)
+
+
+# ------------------------------------------------------------------------------------ where a child looks for a unit
+
+def _finish(grid, unit_key, status='ok'):
+    unit = bench.Unit(*unit_key, 0, 0)
+    unit.path(grid.output_dir).parent.mkdir(parents=True, exist_ok=True)
+    unit.path(grid.output_dir).write_text(json.dumps(dict(status=status)))
+
+
+def _watching_has_result(monkeypatch):
+    """The units a child looks at, in order (a unit it claims is looked at again once claimed: not counted twice)."""
+    looked = []
+    real = bench.has_result
+
+    def has_result(unit, output_dir, retry_failed=False):
+        if not looked or looked[-1] != (unit.task, unit.method):
+            looked.append((unit.task, unit.method))
+        return real(unit, output_dir, retry_failed)
+
+    monkeypatch.setattr(bench, 'has_result', has_result)
+    return looked
+
+
+def test_the_order_of_the_listed_units_does_not_depend_on_where_a_child_starts(capsys):
+    grid = ['--tasks', 'diabetes', 'credit-g', '--methods', 'sklearn-tree', 'sklearn-logreg', '--equal-time', '1',
+            '--list-units']
+    assert bench.main(grid) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert listed == [f'{task} {method} r0f0' for task, method in UNITS]
+    assert bench.main(grid + ['--start-at', '3']) == 0
+    assert capsys.readouterr().out.splitlines() == listed
+    with pytest.raises(SystemExit):
+        bench.main(grid + ['--start-at', '-1'])
+
+
+def test_a_child_looks_from_where_it_is_told_and_names_the_units_by_their_place_in_the_grid(monkeypatch, tmp_path,
+                                                                                            capsys):
+    grid = Grid(monkeypatch, tmp_path)
+    looked = _watching_has_result(monkeypatch)
+    for key in UNITS[:2]:
+        _finish(grid, key)
+    assert bench.main(grid.argv(['--max-units', '1', '--start-at', '2'])) == 0
+    assert looked == [UNITS[2]] and grid.runs == [UNITS[2]]  # not a look at the units before it
+    assert capsys.readouterr().out.startswith('[3/4] credit-g sklearn-tree')
+    looked.clear()
+    assert bench.main(grid.argv(['--max-units', '1'])) == 0
+    assert looked == [UNITS[0], UNITS[1], UNITS[2], UNITS[3]] and grid.runs[-1] == UNITS[3]
+
+
+def test_a_child_that_finds_nothing_from_its_place_looks_from_the_first_unit_for_what_a_dead_worker_left(
+        monkeypatch, tmp_path):
+    grid = Grid(monkeypatch, tmp_path)
+    looked = _watching_has_result(monkeypatch)
+    for key in (UNITS[0], UNITS[2], UNITS[3]):
+        _finish(grid, key)
+    left = bench.Unit(*UNITS[1], 0, 0).claim_path(tmp_path)  # a worker died holding the second unit
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text(json.dumps(dict(host=platform.node(), pid=1, utc='x')))
+    assert bench.main(grid.argv(['--max-units', '1', '--start-at', '2'])) == 0
+    assert looked == [UNITS[2], UNITS[3], UNITS[0], UNITS[1]] and grid.runs == [UNITS[1]]
+    assert grid.leftovers() == []
+    looked.clear()  # and nothing is left: exit with NOTHING_LEFT only after both looks
+    assert bench.main(grid.argv(['--max-units', '1', '--start-at', '3'])) == bench.NOTHING_LEFT
+    assert looked == [UNITS[3], UNITS[0], UNITS[1], UNITS[2], UNITS[3]]
+
+
+def test_the_parent_passes_on_the_place_where_its_last_unit_was_found(monkeypatch, tmp_path):
+    grid = Grid(monkeypatch, tmp_path, {UNITS[1]: ['kill', 'ok']})
+    assert _isolated(grid) == 0
+    places = [command[command.index('--start-at') + 1] if '--start-at' in command else None
+              for command in grid.commands]
+    # nothing before the first unit; then each child starts at the unit its parent's last one took,
+    # the killed unit's retry included (it is found again, from the place it was left at)
+    assert grid.runs == [UNITS[0], UNITS[1], UNITS[1], UNITS[2], UNITS[3]]
+    assert places == [None, '0', '1', '1', '2', '3']
+
+
+def test_two_workers_sharing_a_grid_run_every_unit_exactly_once(monkeypatch, tmp_path):
+    grid = Grid(monkeypatch, tmp_path)
+    second = []
+
+    def other_worker(unit):  # while this worker's child holds the second unit, another worker takes the grid
+        if unit == bench.Unit(*UNITS[1], 0, 0) and not second:
+            second.append(_isolated(grid))
+
+    grid.hook = other_worker
+    assert _isolated(grid) == 0
+    assert second == [0] and sorted(grid.runs) == sorted(UNITS) and len(grid.runs) == len(UNITS)
+    assert grid.runs == [UNITS[0], UNITS[1], UNITS[2], UNITS[3]]  # the second worker ran the units after the second
+    assert all(result['status'] == 'ok' for result in grid.results().values()) and len(grid.results()) == 4
+    assert grid.leftovers() == []

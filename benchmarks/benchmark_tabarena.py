@@ -1468,16 +1468,19 @@ def write_result(record: dict, path: Path) -> None:
     staging.replace(path)
 
 
-def announce_unit(path: Path, unit: Unit, output_dir: Path, claimed: bool, header: dict | None = None) -> None:
-    """Tell the parent of an isolated worker (``--unit-file``) which unit this process took: where its result,
-    claim and trajectory are, and what the result was before (to tell a result written since from an old one).
+def announce_unit(path: Path, unit: Unit, index: int, output_dir: Path, claimed: bool,
+                  header: dict | None = None) -> None:
+    """Tell the parent of an isolated worker (``--unit-file``) which unit this process took: its place in the grid
+    (``index``, where the parent's next process starts looking, ``--start-at``), where its result, claim and
+    trajectory are, and what the result was before (to tell a result written since from an old one).
     ``header`` is the record's fields as far as they are known, for a result the parent has to write."""
     result = unit.path(output_dir)
     try:
         before = result.stat().st_mtime_ns
     except FileNotFoundError:
         before = None
-    info = dict(pid=os.getpid(), host=platform.node(), task=unit.task, method=unit.method, split=unit.split_name,
+    info = dict(pid=os.getpid(), host=platform.node(), index=index, task=unit.task, method=unit.method,
+                split=unit.split_name,
                 draw=unit.draw, result=str(result), result_mtime_ns=before,
                 trajectory=str(unit.trajectory_path(output_dir)),
                 claim=str(unit.claim_path(output_dir)) if claimed else None, header=header)
@@ -2084,6 +2087,10 @@ def main(argv=None) -> int:
                         help='Stop after running N units, with no line for the units skipped; exit with 3 when no '
                              'unit was left to run.')
     parser.add_argument('--retry-failed', action='store_true', help='Recompute units whose result is a failure.')
+    parser.add_argument('--start-at', type=int, default=0, metavar='K',
+                        help='Look for a unit to run from the K-th of the selected grid on (0-based), and from the first '
+                             'one when there is none from there: --isolate gives each process the place where the '
+                             'last one found its unit, so that the finished units before it are not looked at again.')
     parser.add_argument('--unit-file', type=Path, default=None, help=argparse.SUPPRESS)  # --isolate's channel
     parser.add_argument('--list-tasks', action='store_true', help='Print the task table and exit.')
     parser.add_argument('--list-methods', action='store_true', help='Print the methods and exit.')
@@ -2154,6 +2161,8 @@ def main(argv=None) -> int:
                                                 name))
     if options.max_splits is not None and options.max_splits < 1:
         parser.error('--max-splits must be at least 1')
+    if options.start_at < 0:
+        parser.error('--start-at takes a place in the grid, 0 or more.')
     if options.max_units is not None and (options.max_units < 1 or options.isolate):
         parser.error('--max-units takes at least 1, and --isolate sets it for the processes it starts.')
     units = enumerate_units(tasks, methods, options.protocol, options.benchmark, draws=draws,
@@ -2184,7 +2193,14 @@ def main(argv=None) -> int:
         if options.max_units is None:
             print(line, flush=True)
 
-    for position, unit in enumerate(units, start=1):
+    def scanned():  # (position, unit) from --start-at on and, when none of those was run, once all of them
+        for first in dict.fromkeys((options.start_at, 0)):
+            for index in range(first, total):
+                yield index + 1, units[index]
+            if ran:
+                return
+
+    for position, unit in scanned():
         if options.max_units is not None and ran >= options.max_units:
             break
         head = f'[{position}/{total}] {unit.task} {unit.method} {unit.split_name}' + (
@@ -2201,7 +2217,7 @@ def main(argv=None) -> int:
                 skipped(f'{head} skipped: result exists')
                 continue
         if options.unit_file:
-            announce_unit(options.unit_file, unit, options.output_dir, options.claim)
+            announce_unit(options.unit_file, unit, position - 1, options.output_dir, options.claim)
         task = table.get_task(unit.task)
         try:  # Data that cannot be had stops the run: it is not a result of any method.
             if data is None or data.task.name != unit.task:
@@ -2235,7 +2251,7 @@ def main(argv=None) -> int:
                       n_test=prepared['n_test'], created_utc=datetime.now(timezone.utc).isoformat(),
                       environment=system, units_before_in_process=ran)
         if options.unit_file:
-            announce_unit(options.unit_file, unit, options.output_dir, options.claim, header=record)
+            announce_unit(options.unit_file, unit, position - 1, options.output_dir, options.claim, header=record)
         started = time.perf_counter()
         try:
             if equal_time:
@@ -2300,7 +2316,9 @@ def run_isolated(argv: list, call: Callable | None = None) -> int:
     ends without a result (killed, out of memory, a fault in a native library, an exception outside the unit)
     tells this one which unit it took (``--unit-file``): the unit is run again once, and then recorded as failed
     (:func:`settle_unit`). The worker stops after :data:`DEAD_PROCESSES_IN_A_ROW` such processes in a row, or at
-    once when the data cannot be had (exit 2).
+    once when the data cannot be had (exit 2). Each process looks for its unit from the place of the last one's
+    (``--start-at``): the units before it were finished or held, and a process that finds none from there looks
+    from the first unit on, so that a unit a dead worker left is still run.
     """
     import subprocess
     import tempfile
@@ -2308,25 +2326,28 @@ def run_isolated(argv: list, call: Callable | None = None) -> int:
     call = call or subprocess.call
     child = [sys.executable, '-u', str(Path(__file__).resolve()), *[arg for arg in argv if arg != '--isolate'],
              '--max-units', '1']
-    failed, dead_in_a_row, attempts = False, 0, {}
+    failed, dead_in_a_row, attempts, start_at = False, 0, {}, None
     with tempfile.TemporaryDirectory(prefix='isolated-') as folder:
         unit_file = Path(folder) / 'unit.json'
         while True:
             unit_file.unlink(missing_ok=True)
             started = time.perf_counter()
-            code = call([*child, '--unit-file', str(unit_file)])
+            place = [] if start_at is None else ['--start-at', str(start_at)]
+            code = call([*child, '--unit-file', str(unit_file), *place])
             if code == NOTHING_LEFT:
                 return 1 if failed else 0
+            try:
+                info = json.loads(unit_file.read_text())
+            except (OSError, json.JSONDecodeError):  # the process ended before it took a unit
+                info = None
+            if info:
+                start_at = info['index']  # the units before it were finished or held when it looked
             if code == 0:
                 dead_in_a_row = 0
                 continue
             if code == 2:
                 print(f'A unit process ended with exit code {code}: this worker stops.', file=sys.stderr, flush=True)
                 return code
-            try:
-                info = json.loads(unit_file.read_text())
-            except (OSError, json.JSONDecodeError):  # the process ended before it took a unit
-                info = None
             outcome = settle_unit(info, code, time.perf_counter() - started, attempts) if info else None
             if outcome == 'done':
                 failed = failed or code == 1  # a unit that failed wrote its failure; one that died after it, not
