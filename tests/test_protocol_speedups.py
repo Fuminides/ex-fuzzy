@@ -476,6 +476,20 @@ def test_stability_is_the_same_by_pairs_of_trees_by_matrix_products_and_with_the
     assert reports['counted']['prediction']['pairs'] == expected
 
 
+@pytest.mark.parametrize('kind', ['tree', 'forest'])  # imports routed through their trees
+def test_the_predictions_of_a_routed_fit_are_its_own_against_a_fit_whose_rules_are_evaluated(task, kind):
+    # Between routed fits only, predictions relabelled the same way would agree as much: a fit whose rules are
+    # evaluated (the same model loaded back) must agree with the routed one on every sample.
+    X, y = task
+    model = _stability_models(kind, X, y, count=1)[0]
+    regions, predicted = rp._fit_regions(model, X, True)
+    assert regions.trees is not None  # the routed path
+    np.testing.assert_array_equal(predicted, model.predict(X))
+    evaluated = ri.load_rule_classifier(ri.save_rule_classifier(model))
+    assert evaluated._leaf_router is None
+    assert rp.model_set_stability([model, evaluated], X)['prediction']['pairs'] == [1.0]
+
+
 def test_the_pairs_of_trees_are_counted_where_that_is_cheaper_and_only_for_imports_of_trees(task, monkeypatch):
     X, y = task
     first, second, third = _stability_models('tree', X, y)
