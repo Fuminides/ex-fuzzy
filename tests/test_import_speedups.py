@@ -299,3 +299,109 @@ def test_a_fuzzy_import_equals_the_one_keyed_by_the_saved_text(monkeypatch):
         monkeypatch.undo()
         assert got == want
     assert len(ri.import_deep_ferl(model).rule_base.get_rules()) > 8
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-05: 'auto' stores the rules of a wide import sparse
+# ------------------------------------------------------------------------------------------------------------
+
+def _wide_rules(d, n_rules=30, seed=0):
+    rng = np.random.default_rng(seed)
+    rules = []
+    for index in range(n_rules):
+        features = rng.choice(d, size=3, replace=False)
+        low = rng.normal(size=3)
+        rules.append(({int(f): (float(a), float(a + 1.5)) for f, a in zip(features, low)}, index % 3))
+    return rules
+
+
+def _definition_of_the_firing(rules, X):
+    """A rule fires 1 where every one of its conditions ``low < x <= high`` holds, 0 elsewhere."""
+    firing = np.zeros((len(X), len(rules)))
+    for column, (conditions, _) in enumerate(rules):
+        firing[:, column] = [all(low < row[feature] <= high for feature, (low, high) in conditions.items())
+                             for row in X]
+    return firing
+
+
+def test_the_auto_rule_format_of_an_import_depends_on_the_number_of_features():
+    assert ri.AUTO_SPARSE_FEATURES == 500
+    for n_features, want in ((20, 'dense'), (170, 'dense'), (499, 'dense'), (500, 'sparse'), (1700, 'sparse')):
+        assert ri.resolve_import_rule_format('auto', 30, n_features) == want
+        assert ri.resolve_import_rule_format('dense', 30, n_features) == 'dense'
+        assert ri.resolve_import_rule_format('sparse', 30, n_features) == 'sparse'
+    with pytest.raises(ValueError, match='Unknown rule_format'):
+        ri.resolve_import_rule_format('compact', 30, 20)
+
+
+def test_the_memory_rule_of_auto_still_applies_to_a_narrow_import(monkeypatch):
+    from ex_fuzzy import rules as rl
+    assert ri.resolve_import_rule_format('auto', 30, 20) == 'dense'
+    monkeypatch.setattr(rl, 'DENSE_RULES_MAX_BYTES', 1000)
+    assert ri.resolve_import_rule_format('auto', 30, 20) == 'sparse'
+    assert ri.resolve_import_rule_format('dense', 30, 20) == 'dense'
+
+
+@pytest.mark.parametrize('d, want', [(499, 'dense'), (500, 'sparse'), (700, 'sparse')])
+def test_a_wide_import_is_sparse_and_fires_as_the_definition_says(d, want):
+    rules = _wide_rules(d)
+    X = np.random.default_rng(1).normal(size=(80, d))
+    X[::2] = np.where(np.random.default_rng(2).random(X[::2].shape) < 0.7, 1.0, X[::2])  # some rules fire often
+    firing = _definition_of_the_firing(rules, X)
+    assert firing.any() and not firing.all()
+    for fmt, expected in (('auto', want), ('dense', 'dense'), ('sparse', 'sparse')):
+        master, order = ri.rule_base_from_intervals(rules, d, 3, rule_format=fmt)  # the rules are grouped by class
+        model = ri.RuleBasedClassifier(master)
+        assert master.rule_format == expected
+        assert np.array_equal(model.firing(X), firing[:, order])
+        assert model.complexity()['n_conditions'] == 3 * len(rules)
+
+
+def test_additive_imports_of_wide_models_are_sparse_too():
+    d = 600
+    weighted = [(conditions, np.eye(3)[consequent]) for conditions, consequent in _wide_rules(d)]
+    model = ri.additive_rule_classifier(weighted, np.zeros(3), d)
+    assert model.rule_base.rule_format == 'sparse'
+    assert ri.additive_rule_classifier(weighted, np.zeros(3), d, rule_format='dense').rule_base.rule_format == 'dense'
+    narrow = [(conditions, np.eye(3)[consequent]) for conditions, consequent in _wide_rules(499)]
+    assert ri.additive_rule_classifier(narrow, np.zeros(3), 499).rule_base.rule_format == 'dense'
+
+
+def test_the_saved_text_of_a_wide_import_is_version_two_and_loads_back_as_it_was_written():
+    import json
+    for d, version in ((499, 1), (500, 2)):
+        rules = _wide_rules(d)
+        master, _ = ri.rule_base_from_intervals(rules, d, 3)
+        model = ri.RuleBasedClassifier(master)
+        text = ri.save_rule_classifier(model)
+        assert json.loads(text)['version'] == version
+        loaded = ri.load_rule_classifier(text)
+        assert loaded.rule_base.rule_format == ('sparse' if version == 2 else 'dense')
+        X = np.random.default_rng(3).normal(size=(40, d))
+        assert np.array_equal(loaded.firing(X), model.firing(X))
+        assert ri.load_rule_classifier(text, rule_format='dense').rule_base.rule_format == 'dense'
+        assert ri.save_rule_classifier(loaded) == text
+
+
+def test_a_wide_file_of_version_1_loads_dense():
+    """A version 1 document has no rule_format: its rules were dense, and they load dense whatever the width."""
+    import json
+    d = 600
+    master, _ = ri.rule_base_from_intervals(_wide_rules(d), d, 3, rule_format='dense')
+    model = ri.RuleBasedClassifier(master)
+    document = json.loads(ri.save_rule_classifier(model))
+    document.pop('rule_format', None)
+    for base in document['rule_bases']:
+        for rule in base:
+            if 'conditions' in rule:
+                codes = [-1] * d
+                for feature, code in rule.pop('conditions'):
+                    codes[feature] = code
+                rule['antecedents'] = codes
+    document['version'] = 1
+    text = json.dumps(document)
+    loaded = ri.load_rule_classifier(text)
+    assert loaded.rule_base.rule_format == 'dense'
+    X = np.random.default_rng(4).normal(size=(40, d))
+    assert np.array_equal(loaded.firing(X), model.firing(X))
+    assert ri.load_rule_classifier(text, rule_format='auto').rule_base.rule_format == 'sparse'

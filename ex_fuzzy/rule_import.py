@@ -89,6 +89,28 @@ def _plain_labels(classes) -> list:
     return [value.item() if hasattr(value, 'item') else value for value in np.asarray(classes)]
 
 
+#: With ``rule_format='auto'`` an import stores its rules sparse from this many features on, whatever their number
+#: (below it, only when the dense rules would not fit in memory, see :func:`ex_fuzzy.rules.resolve_rule_format`). A
+#: dense rule keeps a code for every feature and each build, size count, firing and save walks all of them, though a
+#: rule has a handful of conditions. Measured on 150 to 380 rules with 4 to 8 conditions each (CPU time, dense to
+#: sparse): from 500 features building them takes 0.2 to 0.5 of the time, counting their conditions 0.01 to 0.06, saving
+#: and loading 0.16 to 0.45, and firing them 0.5 to 1.05 (0.9 with 20,000 rows); at 300 features firing is 1.08 and
+#: at 170 and fewer it is not reliably better (0.75 to 1.3), so the memory rule alone applies there.
+AUTO_SPARSE_FEATURES = 500
+
+
+def resolve_import_rule_format(rule_format: str, n_rules: int, n_features: int) -> str:
+    """
+    The rule format of an import, ``'dense'`` or ``'sparse'``: :func:`ex_fuzzy.rules.resolve_rule_format`, except that
+    ``'auto'`` also gives ``'sparse'`` from :data:`AUTO_SPARSE_FEATURES` features on. Both formats fire, predict and
+    print the same; they differ in memory, time and in the version of the saved text (see :func:`save_rule_classifier`).
+    """
+    chosen = rl.resolve_rule_format(rule_format, n_rules, n_features)
+    if rule_format == 'auto' and n_features >= AUTO_SPARSE_FEATURES:
+        return 'sparse'
+    return chosen
+
+
 def _make_rule(codes, consequent: int, n_features: int, rule_format: str) -> rl.RuleSimple:
     """A rule in ``rule_format`` ('dense' or 'sparse') from a dense list of codes or a ``{feature: code}`` dict."""
     if rule_format == 'sparse':
@@ -113,7 +135,7 @@ def _master_rule_base(antecedents: list, coded_rules: list, n_classes: int, clas
     duplicates), the position of the rule it came from in ``coded_rules``.
     """
     n_features = len(antecedents)
-    rule_format = rl.resolve_rule_format(rule_format, len(coded_rules), n_features)
+    rule_format = resolve_import_rule_format(rule_format, len(coded_rules), n_features)
     per_class = [[] for _ in range(n_classes)]
     origin = [[] for _ in range(n_classes)]
     seen = set()
@@ -175,8 +197,9 @@ def rule_base_from_intervals(interval_rules: list, n_features: int, n_classes: i
             class is predicted).
         rule_format: how the rules store their antecedents: ``'dense'`` (a code per feature), ``'sparse'``
             (only the conditions; :class:`ex_fuzzy.rules.SparseRule`) or ``'auto'``, sparse when the dense
-            rules would exceed ``ex_fuzzy.rules.DENSE_RULES_MAX_BYTES``. Both predict the same; a model with
-            many rules over many features needs far less memory sparse.
+            rules would exceed ``ex_fuzzy.rules.DENSE_RULES_MAX_BYTES`` or the model has at least
+            :data:`AUTO_SPARSE_FEATURES` features (:func:`resolve_import_rule_format`). Both predict the same; a model
+            with many rules over many features needs far less memory and time sparse.
 
     Returns:
         ``(master_rule_base, order)``. ``order[i]`` is the position in ``interval_rules`` of rule ``i`` of
@@ -213,7 +236,7 @@ def rule_base_from_intervals(interval_rules: list, n_features: int, n_classes: i
             raise ValueError('The default rule predicts a class that is not the most frequent one of '
                              'class_priors, which is what native inference falls back to.')
 
-    rule_format = rl.resolve_rule_format(rule_format, len(parsed), n_features)
+    rule_format = resolve_import_rule_format(rule_format, len(parsed), n_features)
     # One pass over the conditions, not one per feature.
     distinct = [set() for _ in range(n_features)]
     for conditions, _, _ in parsed:
@@ -1872,7 +1895,7 @@ def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassif
     n_features = len(variables)
     if rule_format is None:
         rule_format = document.get('rule_format', 'dense')
-    rule_format = rl.resolve_rule_format(rule_format, sum(len(saved) for saved in document['rule_bases']), n_features)
+    rule_format = resolve_import_rule_format(rule_format, sum(len(saved) for saved in document['rule_bases']), n_features)
     bases = []
     for consequent, saved_rules in enumerate(document['rule_bases']):
         rules_list = []
