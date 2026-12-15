@@ -714,3 +714,131 @@ def test_products_that_share_no_factor_have_the_memberships_of_each_term():
     sets = [_CountingGaussian(f'g{i}', [float(rng.normal()), 1.0], [-9.0, 9.0]) for i in range(5)]
     variable = fs.fuzzyVariable('v', [fs.productFS('p1', sets[:2]), fs.productFS('p2', sets[2:])])
     assert np.array_equal(variable.compute_memberships(x), _slow_memberships(variable, x), equal_nan=True)
+
+
+# ------------------------------------------------------------------------------------------------------------
+# IMP-04: a one-vs-rest model's union rule base is fired from its members' columns where they are its rules
+# ------------------------------------------------------------------------------------------------------------
+
+def _hand_members(spec):
+    members = []
+    for rules in spec:
+        master, _ = ri.rule_base_from_intervals(rules, 3, 2)
+        members.append(ri.RuleBasedClassifier(master, classes=np.array([0, 1]), input_dtype=np.float32))
+    return ri.one_vs_rest_classifier(members, np.array(['a', 'b', 'c']))
+
+
+_HAND_SPEC = [[({0: (-np.inf, 0.0)}, 1), ({0: (-np.inf, 0.0)}, 0), ({1: (0.0, np.inf)}, 1)],  # the first two are one rule
+              [({1: (-np.inf, 0.5)}, 1), ({2: (0.0, np.inf)}, 1)],
+              [({0: (0.0, np.inf), 1: (-1.0, 1.0)}, 1), ({2: (-np.inf, -0.5)}, 1), ({0: (0.0, np.inf)}, 0)]]
+
+
+def _ovr_trees():
+    from sklearn.multiclass import OneVsRestClassifier
+    from sklearn.tree import DecisionTreeClassifier
+    X, _, labels, _ = _models()
+    return X, labels, ri.as_rule_classifier(OneVsRestClassifier(DecisionTreeClassifier(max_leaf_nodes=7, random_state=1)).fit(X, labels))
+
+
+def _union_firing_by_definition(model, prepared):
+    """The union rule base's own firing: every rule of the union evaluated on its conditions."""
+    return np.asarray(model.rule_base.compute_firing_strengths(prepared), dtype=float)
+
+
+def _count_firings(monkeypatch, model):
+    from ex_fuzzy import rules as rl
+    counts = {'union': 0, 'members': 0}
+    original = rl.MasterRuleBase.compute_firing_strengths
+    member_bases = {id(member.rule_base) for member in model.members}
+
+    def counting(self, *args, **kwargs):
+        counts['union' if self is model.rule_base else 'members' if id(self) in member_bases else 'other'] += 1
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(rl.MasterRuleBase, 'compute_firing_strengths', counting)
+    return counts
+
+
+def test_the_union_of_hand_made_members_fires_as_its_own_rules_do():
+    model = _hand_members(_HAND_SPEC)
+    assert len(model.member_rule_) < sum(len(member.rule_base.get_rules()) for member in model.members)  # a rule dropped
+    assert model._members_hold()
+    X = np.random.default_rng(0).normal(size=(200, 3))
+    X[:3, 0] = [0.0, -0.0, np.inf]
+    X[3, :] = -np.inf
+    prepared = model._inputs(X)
+    want = _union_firing_by_definition(model, prepared)
+    for got in (model._firing_of(prepared).matrix, model._firing_of(prepared).raw):
+        assert got.dtype == want.dtype and got.shape == want.shape and np.array_equal(got, want)
+        assert got.flags.c_contiguous and got.strides == want.strides and got.flags.writeable
+
+
+def test_a_report_fires_each_member_once_and_the_union_not_at_all(monkeypatch):
+    from ex_fuzzy import rule_protocol
+    model = _hand_members(_HAND_SPEC)
+    X = np.random.default_rng(1).normal(size=(120, 3))
+    y = np.array(list('abc'))[np.random.default_rng(2).integers(0, 3, 120)]
+    counts = _count_firings(monkeypatch, model)
+    report = rule_protocol.rule_report(model, X, y)
+    assert counts == {'union': 0, 'members': 3}
+    monkeypatch.undo()
+    # the same report as with the union fired for itself
+    with monkeypatch.context() as patch:
+        patch.setattr(ri.OneVsRestRuleClassifier, '_members_hold', lambda self: False)
+        assert rule_protocol.rule_report(model, X, y) == report
+
+
+def test_the_routed_trees_of_a_model_fire_its_union_without_evaluating_the_union(monkeypatch):
+    from ex_fuzzy import rule_protocol
+    X, labels, model = _ovr_trees()
+    prepared = model._inputs(X)
+    want = _union_firing_by_definition(model, prepared)
+    counts = _count_firings(monkeypatch, model)
+    firing = model.firing(X)
+    assert counts == {'union': 0, 'members': 0}  # members fired by their trees' walk
+    assert firing.dtype == want.dtype and np.array_equal(firing, want) and firing.strides == want.strides
+    rule_protocol.rule_evidence(model, X, labels, random_state=0)
+    assert counts['union'] == 0
+    # an infinite input switches the walk off (an interval does not contain -inf, a tree sends it left)
+    Z = X.copy()
+    Z[0, 0] = -np.inf
+    fired = model.firing(Z)
+    assert counts['union'] == 1
+    assert np.array_equal(fired, _union_firing_by_definition(model, model._inputs(Z)))
+
+
+def test_a_union_with_a_replaced_rule_is_fired_for_itself(monkeypatch):
+    import copy
+    model = _hand_members(_HAND_SPEC)
+    X = np.random.default_rng(3).normal(size=(80, 3))
+    base = model.rule_base.get_rulebases()[0]
+    base.get_rules()[0] = copy.copy(base.get_rules()[0])
+    assert not model._members_hold()
+    counts = _count_firings(monkeypatch, model)
+    fired = model._firing_of(model._inputs(X))
+    assert counts['union'] == 1
+    assert np.array_equal(fired.matrix, _union_firing_by_definition(model, model._inputs(X)))
+    # and so is one whose member's rule was replaced
+    model = _hand_members(_HAND_SPEC)
+    member_base = next(b for b in model.members[1].rule_base.get_rulebases() if b.get_rules())
+    member_base.get_rules()[0] = copy.copy(member_base.get_rules()[0])
+    assert not model._members_hold()
+
+
+def test_the_union_of_members_with_linguistic_terms_is_fired_for_itself(monkeypatch):
+    rc, X = _deep_rule_form(3, True)
+    model = ri.OneVsRestRuleClassifier([rc, rc, rc], classes=np.array(['a', 'b', 'c'])) if rc.nclasses_ == 2 else None
+    assert model is not None and model._union_basis is None
+    counts = _count_firings(monkeypatch, model)
+    model._firing_of(model._inputs(X))
+    assert counts['union'] == 1
+
+
+def test_can_route_is_the_condition_of_the_leaf_hits():
+    X, _, model = _ovr_trees()
+    member = model.members[0]
+    prepared = member._inputs(X)
+    assert member._can_route(prepared) and member._leaf_hits(prepared) is not None
+    Z = prepared.copy()
+    Z[0, 0] = -np.inf
+    assert not member._can_route(Z) and member._leaf_hits(Z) is None
+    assert not member._can_route(prepared[:0]) and member._leaf_hits(prepared[:0]) is None

@@ -653,7 +653,9 @@ def test_report_fires_the_rules_once_and_its_rows_are_those_of_eval_rules(wine, 
     calls = _count_firings(monkeypatch)
     report = rp.rule_report(model, X, y)
     members = len(model.members) if kind == 'one_vs_rest' else 0
-    assert len(calls) == 1 + members  # the model's own rule base, and each member of a one-vs-rest model
+    # Each member of a one-vs-rest model, and the model's own rule base, except a one-vs-rest model's: the union of crisp
+    # members takes its columns from the members' firing.
+    assert len(calls) == members + (kind != 'one_vs_rest')
     del calls[:]
     given = rp.rule_report(model, X, y, firing=model.firing(X))
     # The firing the test computes for the argument, the members' (a one-vs-rest model fires them itself), and an
