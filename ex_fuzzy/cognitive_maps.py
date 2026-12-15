@@ -87,10 +87,23 @@ def look_pattern_states(fcm: FuzzyCognitiveMap, sim_steps: int, pattern_len: int
     Returns:
         list of np.array. The states of the fixed point or limit cycle. None if none was found.
     """
-    for _ in range(sim_steps):
-        fcm.step()
+    if _advances_plainly(fcm):
+        # Same arithmetic as step(), on the connections converted once and without labelling any state: the
+        # recorded states are the arrays the steps produce (each step makes a new one), as np.asarray(step())
+        # gave for a map without names and the values of the labelled state for one with them.
+        matrix = np.asarray(fcm.connections)
+        for _ in range(sim_steps):
+            fcm._advance(matrix)
 
-    steps = [np.asarray(fcm.step()) for _ in range(pattern_len)]
+        steps = []
+        for _ in range(pattern_len):
+            fcm._advance(matrix)
+            steps.append(fcm.state)
+    else:
+        for _ in range(sim_steps):
+            fcm.step()
+
+        steps = [np.asarray(fcm.step()) for _ in range(pattern_len)]
 
     satisfactory, period = _look_attractors(steps)
     if not satisfactory:
@@ -118,6 +131,11 @@ def study_attractors_FCM(fcm: FuzzyCognitiveMap, max_steps: int, random_inits: i
         attractors[tuple(init_state)] = look_pattern_states(fcm, max_steps)
 
     return attractors
+
+
+def _advances_plainly(fcm: FuzzyCognitiveMap) -> bool:
+    """Whether ``fcm.step()`` is :meth:`FuzzyCognitiveMap.step` (not overridden), so ``_advance`` stands in for it."""
+    return type(fcm).step is FuzzyCognitiveMap.step and 'step' not in vars(fcm)
 
 
 def attractors_report(attractors: dict[tuple, list[np.array]]) -> tuple[dict, dict]:
@@ -186,9 +204,20 @@ class FuzzyCognitiveMap:
         return pd.Series(self.state, index=names)
 
 
+    def _advance(self, matrix: np.array = None) -> None:
+        """
+        Performs a step and stores the new state, without labelling it. ``matrix`` is ``np.asarray(self.connections)``
+        when the caller has converted them for a run of steps. Each step stores a new array, never changing the
+        previous state in place (the states a simulation recorded are kept by the callers).
+        """
+        if matrix is None:
+            matrix = np.asarray(self.connections)
+        self.state = np.asarray(_threshold_modules(self.state @ matrix, self.threshold))
+
+
     def step(self) -> Union[np.array, pd.Series]:
         """Performs a step in the FCM given the actual state."""
-        self.state = np.asarray(_threshold_modules(self.state @ np.asarray(self.connections), self.threshold))
+        self._advance()
 
         return self._format_state()
 
@@ -200,8 +229,14 @@ class FuzzyCognitiveMap:
         Args:
             steps: int. The number of steps to simulate.
         """
-        for _ in range(steps):
-            self.step()
+        iterations = range(steps)
+        if _advances_plainly(self):
+            matrix = np.asarray(self.connections)   # once per call: the connections may change between calls
+            for _ in iterations:
+                self._advance(matrix)
+        else:
+            for _ in iterations:
+                self.step()
 
         return self._format_state()
 
