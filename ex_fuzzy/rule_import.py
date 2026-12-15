@@ -1818,40 +1818,40 @@ def save_rule_classifier(model) -> str:
     distributions, and the weights of an additive model. Floats are written exactly, so the loaded model predicts the same.
     Bootstrap and permutation statistics of the rules are not kept.
 
-    A model with dense rules is written as version 1, with the codes of every feature (``antecedents``). One
-    with sparse rules (see ``ex_fuzzy.rules.RULE_FORMATS``) is written as version 2, with the
-    ``[feature, code]`` pairs of each rule's conditions (``conditions``), so the text grows with the
-    conditions, not with rules x features; versions of the library before 2 reject it with a clear error. A
-    :class:`OneVsRestRuleClassifier` is written as version 3, its members as documents of their own.
+    Every rule is written as version 2, with the ``[feature, code]`` pairs of its conditions (``conditions``), so
+    the text grows with the conditions, not with rules x features, whatever the format of the rules in memory; the
+    format (``rule_format``, ``'dense'`` or ``'sparse'``, see ``ex_fuzzy.rules.RULE_FORMATS``) is written with them
+    and :func:`load_rule_classifier` gives it back. Versions of the library before 2 reject the text with a clear
+    error. A :class:`OneVsRestRuleClassifier` is written as version 3, its members as documents of their own
+    (each as a version 2 document, written and read as a dict, not as text).
 
     Raises:
         ValueError: for general Type-2 variables, which the text format does not hold.
     """
-    model = as_rule_classifier(model)
+    return json.dumps(_classifier_document(as_rule_classifier(model)))
+
+
+def _classifier_document(model) -> dict:
+    """The document of :func:`save_rule_classifier` for a classifier, as a dict."""
     if isinstance(model, OneVsRestRuleClassifier):
         # Version 3: the members, each a document of its own; the shared rule base is rebuilt from them.
-        return json.dumps(dict(format='ex_fuzzy.rule_classifier', version=3, kind='one_vs_rest',
-                               classes=_plain(model.classes_),
-                               members=[json.loads(save_rule_classifier(member)) for member in model.members]))
+        return dict(format='ex_fuzzy.rule_classifier', version=3, kind='one_vs_rest', classes=_plain(model.classes_),
+                    members=[_classifier_document(as_rule_classifier(member)) for member in model.members])
     master = model.rule_base
     if master.fuzzy_type() == fs.FUZZY_SETS.gt2:
         raise ValueError('General Type-2 rule bases cannot be saved.')
-    sparse = master.rule_format != 'dense'
-
-    def antecedents_of(rule) -> dict:
-        if sparse:
-            return dict(conditions=[[int(feature), int(code)] for feature, code in zip(*rule.used_antecedents())])
-        return dict(antecedents=list(rule.antecedents))
+    rule_format = 'dense' if master.rule_format == 'dense' else 'sparse'  # rules of both formats are saved as sparse
 
     rule_bases = []
     for base in master.get_rulebases():
-        rule_bases.append([dict(**antecedents_of(rule), modifiers=_plain(rule.modifiers),
+        rule_bases.append([dict(conditions=[[int(feature), int(code)] for feature, code in zip(*rule.used_antecedents())],
+                                modifiers=_plain(rule.modifiers),
                                 **{name: _plain(getattr(rule, name)) for name in ('score', 'weight', 'accuracy')
                                    if hasattr(rule, name)})
                            for rule in base.get_rules()])
     mixture = model.mixture
     document = dict(
-        format='ex_fuzzy.rule_classifier', version=2 if sparse else 1, fuzzy_type=master.fuzzy_type().name,
+        format='ex_fuzzy.rule_classifier', version=2, fuzzy_type=master.fuzzy_type().name,
         variables=persistence.save_fuzzy_variables(master.antecedents), rule_bases=rule_bases,
         consequent_names=[_plain(name) for name in master.get_consequents_names()], ds_mode=int(master.ds_mode),
         allow_unknown=bool(master.allow_unknown), class_priors=_plain(master.class_priors),
@@ -1860,9 +1860,8 @@ def save_rule_classifier(model) -> str:
         input_dtype=None if model.input_dtype is None else np.dtype(model.input_dtype).name, link=model.link,
         mixture=None if mixture is None else dict(coef=_plain(mixture.coef_), intercept=_plain(mixture.intercept_),
                                                   C=float(mixture.C), non_negative=bool(mixture.non_negative)))
-    if sparse:
-        document['rule_format'] = 'sparse'
-    return json.dumps(document)
+    document['rule_format'] = rule_format
+    return document
 
 
 def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassifier:
@@ -1871,15 +1870,19 @@ def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassif
 
     Args:
         text: the JSON text.
-        rule_format: format of the loaded rules: None (default) keeps the saved one (dense for version 1,
-            sparse for version 2), or ``'auto'``, ``'dense'``, ``'sparse'`` (see
-            :func:`ex_fuzzy.rules.resolve_rule_format`). Sparse rules are built from the saved conditions
-            without a dense list.
+        rule_format: format of the loaded rules: None (default) keeps the saved one (the ``rule_format`` of a
+            version 2 or 3 document; dense for a version 1 one, which has none), or ``'auto'``, ``'dense'``,
+            ``'sparse'`` (see :func:`resolve_import_rule_format`). Sparse rules are built from the saved
+            conditions without a dense list.
 
     Raises:
         ValueError: if the text is not such a document, or for an unknown ``rule_format``.
     """
-    document = json.loads(text)
+    return _classifier_of(json.loads(text), rule_format)
+
+
+def _classifier_of(document, rule_format: str = None) -> RuleBasedClassifier:
+    """The classifier that a document written by :func:`save_rule_classifier` (read as a dict) holds."""
     if not isinstance(document, dict) or document.get('format') != 'ex_fuzzy.rule_classifier':
         raise ValueError('Not a rule classifier written by save_rule_classifier.')
     if document.get('version') not in (1, 2, 3):
@@ -1887,8 +1890,7 @@ def load_rule_classifier(text: str, rule_format: str = None) -> RuleBasedClassif
     if document['version'] == 3:
         if document.get('kind') != 'one_vs_rest':
             raise ValueError(f"Unknown rule classifier kind {document.get('kind')!r}.")
-        members = [load_rule_classifier(json.dumps(member), rule_format=rule_format)
-                   for member in document['members']]
+        members = [_classifier_of(member, rule_format) for member in document['members']]
         return OneVsRestRuleClassifier(members, classes=np.array(document['classes']))
     variables = persistence.load_fuzzy_variables(document['variables'])
     fuzzy_type = fs.FUZZY_SETS[document['fuzzy_type']]
