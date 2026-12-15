@@ -2932,8 +2932,30 @@ class FitRuleBase(Problem):
             out['F'] = self._objectives(score)
             if cache is not None:
                 cache.put(key, out['F'])
+        elif standard_loss:
+            self._evaluate_objects_cached(x, out, *args, **kwargs)
         else:
             self._evaluate_slow(x, out, *args, **kwargs)
+
+
+    def _evaluate_objects_cached(self, x: np.array, out: dict, *args, **kwargs):
+        """
+        The built-in objective on the object route (general Type-2, non-numeric labels), through the genotype cache.
+
+        The objective is a pure function of the chromosome and the rows, so a chromosome scored before gets the same
+        value. While a growing-data schedule holds a subset of the rows, scores are neither read nor stored: the
+        numeric route keeps the scores of earlier subsets, and this route never did.
+        """
+        cache = getattr(self, '_fitness_cache', None)
+        if cache is None or '_full_rows' in self.__dict__:
+            return self._evaluate_slow(x, out, *args, **kwargs)
+        key = cache.key(x)
+        cached = cache.get(key)
+        if cached is not None:
+            out['F'] = cached
+            return
+        self._evaluate_slow(x, out, *args, **kwargs)
+        cache.put(key, out['F'])
 
 
     def fitness_func(self, ruleBase: rules.RuleBase, X:np.array, y:np.array, tolerance:float, alpha:float=0.0, beta:float=0.0, precomputed_truth:np.array=None) -> float:
