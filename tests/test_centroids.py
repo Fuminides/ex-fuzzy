@@ -314,3 +314,102 @@ def test_iv_centroid_matches_the_corners_with_zero_lower_memberships_and_unsorte
         expected = _corner_bounds(z, lower, upper)
         assert left == pytest.approx(expected[0], rel=1e-10, abs=1e-12)
         assert right == pytest.approx(expected[1], rel=1e-10, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# REG-25: the two end points of an IV centroid share their sort and products; the numbers are the same.
+# ---------------------------------------------------------------------------------------------------------------
+
+def _exact_end_points(z, lower, upper):
+    '''The end points as the textbook sums, one switch point at a time: the weights of the first k sorted points
+    added from the left, the others from the right (the order of a cumulative sum), each as plain Python floats.'''
+    order = sorted(range(len(z)), key=lambda i: (z[i], i))
+    zs, lo, up = [float(z[i]) for i in order], [float(lower[i]) for i in order], [float(upper[i]) for i in order]
+    n = len(zs)
+    ends = []
+    for head, tail in ((up, lo), (lo, up)):          # left end point, then right end point
+        head_z, head_w, tail_z, tail_w = [0.0], [0.0], [0.0], [0.0]
+        for i in range(n):
+            head_z.append(head_z[-1] + head[i] * zs[i])
+            head_w.append(head_w[-1] + head[i])
+        tail_z, tail_w = [0.0] * (n + 1), [0.0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            tail_z[i] = tail_z[i + 1] + tail[i] * zs[i]
+            tail_w[i] = tail_w[i + 1] + tail[i]
+        values = [(head_z[k] + tail_z[k]) / (head_w[k] + tail_w[k]) for k in range(n + 1) if head_w[k] + tail_w[k] > 0]
+        ends.append(min(values) if len(ends) == 0 else max(values))
+    return np.array(ends)
+
+
+def _grid_case(rng, n, kind):
+    z = np.sort(rng.uniform(-3, 5, n))
+    upper = rng.uniform(0.05, 1, n)
+    lower = upper * rng.uniform(0, 1, n)
+    if kind == 'ties':
+        z = np.sort(np.round(z * 2) / 2)
+    elif kind == 'flat':
+        upper, lower = np.full(n, 0.6), np.full(n, 0.3)
+    elif kind == 'zero-lower':
+        lower = np.zeros(n)
+        upper = upper * (rng.uniform(size=n) < 0.6)
+        upper[n // 2] = 0.4
+    elif kind == 'unsorted':
+        z = rng.permutation(z)
+    return z, np.stack([lower, upper], axis=1)
+
+
+@pytest.mark.parametrize('kind', ['smooth', 'ties', 'flat', 'zero-lower', 'unsorted'])
+@pytest.mark.parametrize('n', [2, 20, 150, 700])
+def test_iv_centroid_is_the_exact_switch_point_sum_bit_for_bit(n, kind):
+    z, memberships = _grid_case(np.random.default_rng(n), n, kind)
+    expected = _exact_end_points(z, memberships[:, 0], memberships[:, 1])
+    assert centroid.compute_centroid_iv(z, memberships).tobytes() == expected.tobytes()
+    assert centroid.compute_centroid_t2_l(z, memberships) == expected[0]
+    assert centroid.compute_centroid_t2_r(z, memberships) == expected[1]
+
+
+@pytest.mark.parametrize('kind', ['smooth', 'ties', 'flat', 'zero-lower', 'unsorted'])
+def test_iv_centroid_is_its_two_end_points_computed_alone(kind):
+    z, memberships = _grid_case(np.random.default_rng(3), 60, kind)
+    both = centroid.compute_centroid_iv(z, memberships)
+    alone = np.array([centroid.compute_centroid_t2_l(z, memberships), centroid.compute_centroid_t2_r(z, memberships)])
+    assert both.tobytes() == alone.tobytes()
+
+
+def test_iv_centroid_of_an_empty_set_or_without_upper_weights_keeps_its_conventions():
+    z = np.linspace(0, 1, 6)
+    assert np.isnan(centroid.compute_centroid_iv(z, np.zeros((6, 2)))).all()
+    # No upper weight but a non-zero mean (negative lower weights): not an empty set, and nothing fires.
+    np.testing.assert_array_equal(centroid.compute_centroid_iv(z, np.array([[-0.2, 0.0]] * 6)), [0.0, 0.0])
+    assert centroid.compute_centroid_iv(z, np.stack([np.zeros(6), np.eye(6)[2] * 0.3], axis=1)).tolist() == [z[2], z[2]]
+
+
+def test_a_grid_that_is_increasing_keeps_its_arrays_and_any_other_is_sorted_stably():
+    rng = np.random.default_rng(0)
+    z = np.array([0.0, 1.0, 1.0, 2.0, 5.0])
+    lower, upper = rng.uniform(size=5), rng.uniform(size=5)
+    sorted_z, sorted_lower, sorted_upper = centroid._sorted_by_centroid(z, lower, upper, True)
+    assert sorted_z is z and sorted_lower is lower and sorted_upper is upper
+    shuffled = np.array([2.0, 1.0, 0.0, 1.0, 5.0])
+    got = centroid._sorted_by_centroid(shuffled, lower, upper, True)
+    order = np.argsort(shuffled, kind='stable')
+    for found, expected in zip(got, (shuffled[order], lower[order], upper[order])):
+        assert found.tobytes() == expected.tobytes()
+    unchecked = centroid._sorted_by_centroid(z, lower, upper, False)
+    assert unchecked[0] is not z and unchecked[0].tobytes() == z.tobytes()
+    # NaN is not >= anything: it takes the sort, which puts it last.
+    with_nan = np.array([0.0, np.nan, 1.0, 2.0, 3.0])
+    assert centroid._sorted_by_centroid(with_nan, lower, upper, True)[0].tobytes() == with_nan[
+        np.argsort(with_nan, kind='stable')].tobytes()
+    # Vectors of different lengths are cut by the permutation, as they always were.
+    short = centroid._sorted_by_centroid(z[:3], lower, upper, True)
+    assert short[1].shape == (3,) and short[1].tobytes() == lower[:3].tobytes()
+
+
+def test_iv_centroid_does_not_modify_its_inputs():
+    z, memberships = _grid_case(np.random.default_rng(8), 40, 'smooth')
+    z_before, memberships_before = z.copy(), memberships.copy()
+    centroid.compute_centroid_iv(z, memberships)
+    centroid.compute_centroid_t2_l(z, memberships)
+    centroid.compute_centroid_t2_r(z, memberships)
+    assert z.tobytes() == z_before.tobytes() and memberships.tobytes() == memberships_before.tobytes()
