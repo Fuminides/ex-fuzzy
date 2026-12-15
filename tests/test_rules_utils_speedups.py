@@ -495,3 +495,94 @@ def test_the_domain_of_a_variable_still_comes_from_nanmin_and_nanmax_because_the
     assert np.signbit(np.nanmin(X, axis=0)).all() and not np.signbit(np.percentile(X, [0], axis=0)).any()
     variables = utils.t1_fuzzy_partitions_dataset(X)
     assert np.signbit(variables[0].linguistic_variables[0].domain[0])
+
+
+# --------------------------------------------------------------------------------------------------- SETS-04 / EVAL-25
+import os
+import subprocess
+import sys
+
+REPOSITORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def run_fresh(code):
+    """Stdout of ``code`` in a fresh interpreter that imports ``ex_fuzzy`` from this repository."""
+    out = subprocess.run([sys.executable, '-c', code], cwd=REPOSITORY, capture_output=True, text=True,
+                         env=dict(os.environ, PYTHONPATH=REPOSITORY, PYTHONDONTWRITEBYTECODE='1'))
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+@pytest.mark.parametrize('module', ['fuzzy_sets', 'vis_rules', 'persistence'])
+def test_importing_the_set_visual_and_persistence_modules_does_not_load_pandas(module):
+    assert run_fresh(f'import sys, ex_fuzzy.{module}; print("pandas" in sys.modules)') == 'False'
+
+
+def test_a_series_is_recognized_when_pandas_is_loaded_after_fuzzy_sets_and_a_list_is_not_a_series():
+    code = ('import sys, numpy as np\n'
+            'from ex_fuzzy import fuzzy_sets as fs\n'
+            'x = np.array([0.0, 0.5, 1.5, 2.5, 3.5])\n'
+            'category, interval = fs.categoricalFS("c", 2), fs.categoricalIVFS("c", 2)\n'
+            'listed = category.membership([1, 2])\n'
+            'import pandas as pd\n'
+            'series = category.membership(pd.Series([1, 2, 2]))\n'
+            'print(isinstance(listed, list), type(series).__name__, series.tolist(), type(interval.membership(pd.Series([1, 2]))).__name__)')
+    assert run_fresh(code) == "True Series [0.0, 1.0, 1.0] ndarray"
+
+
+def series_sets():
+    return {'trapezoid': fs.FS('t', [0.0, 1.0, 2.0, 3.0], [0.0, 3.0]), 'gaussian': fs.gaussianFS('g', [1.0, 0.5], [0.0, 3.0]),
+            'interval': fs.intervalFS('i', 0.5, 2.5), 'ramp': fs.rampFS('r', 1.0, 0.5, 'below'), 'support': fs.supportFS('s', 0.5, 2.0, 0.5),
+            'ivfs': fs.IVFS('v', [0.5, 1.0, 1.5, 2.5], [0.0, 1.0, 2.0, 3.0], [0.0, 3.0], 0.6),
+            'gaussianIVFS': fs.gaussianIVFS('v', [1.0, 0.4], [1.0, 0.7], [0.0, 3.0], 0.6)}
+
+
+def test_the_memberships_of_a_series_are_those_of_its_array_and_keep_the_series_type_and_index():
+    import pandas as pd
+    values = np.random.default_rng(0).uniform(-0.5, 3.5, size=30)
+    values[::6] = np.nan
+    series = pd.Series(values, index=[f'r{i}' for i in range(30)])
+    for name, fuzzy_set in series_sets().items():
+        from_series, from_array = fuzzy_set.membership(series), fuzzy_set.membership(values)
+        assert same_bits(np.asarray(from_series), np.asarray(from_array)), name
+    for fuzzy_set in (fs.categoricalFS('c', 'b'), fs.categoricalIVFS('c', 'b')):
+        words = pd.Series(['a', 'b', 'c', 'b'], index=list('wxyz'))
+        got = fuzzy_set.membership(words)
+        expected = [0.0, 1.0, 0.0, 1.0]
+        if isinstance(fuzzy_set, fs.categoricalIVFS):
+            assert isinstance(got, np.ndarray) and same_bits(got, np.stack([expected, expected], axis=-1))
+        else:
+            assert isinstance(got, pd.Series) and got.index.tolist() == list('wxyz') and got.tolist() == expected
+
+
+def test_a_subclass_of_series_and_a_column_of_a_frame_take_the_series_branch():
+    import pandas as pd
+
+    class Mine(pd.Series):
+        @property
+        def _constructor(self):
+            return Mine
+    category = fs.categoricalFS('c', 2)
+    assert isinstance(category.membership(Mine([1, 2, 2])), pd.Series)
+    frame = pd.DataFrame({'a': [1, 2, 2], 'b': [0, 0, 0]})
+    assert category.membership(frame['a']).tolist() == [0.0, 1.0, 1.0]
+    assert category.membership(frame.iloc[:, 0]).tolist() == [0.0, 1.0, 1.0]
+    assert fs._is_pandas_series(frame['a']) and not fs._is_pandas_series(frame) and not fs._is_pandas_series([1, 2])
+    assert not fs._is_pandas_series(np.array([1.0])) and not fs._is_pandas_series(None) and not fs._is_pandas_series('a')
+
+
+def test_vis_rules_and_persistence_still_work_with_pandas_loaded_lazily():
+    code = ('import sys, numpy as np\n'
+            'from ex_fuzzy import utils, rules, vis_rules, persistence, fuzzy_sets as fs\n'
+            'X = np.random.default_rng(0).normal(size=(60, 3))\n'
+            'variables = utils.construct_partitions(X, fs.FUZZY_SETS.t1, n_partitions=3, detect_categorical=False)\n'
+            'saved = persistence.save_fuzzy_variables(variables)\n'
+            'again = persistence.save_fuzzy_variables(persistence.load_fuzzy_variables(saved))\n'
+            'base = rules.RuleBaseT1(variables, [rules.RuleSimple([0, -1, 1], 0), rules.RuleSimple([-1, -1, 2], 1)])\n'
+            'for rule in base.rules:\n'
+            '    rule.score = 0.5\n'
+            '    rule.accuracy = 0.5\n'
+            'master = rules.MasterRuleBase([base])\n'
+            'frame = vis_rules.matrix_rule_base_form(base)\n'
+            'print(saved == again, type(frame).__name__, frame.shape, "pandas" in sys.modules, type(vis_rules.filter_useless_columns(frame)).__name__)\n')
+    assert run_fresh(code) == 'True DataFrame (2, 3) True DataFrame'

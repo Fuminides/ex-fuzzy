@@ -17,11 +17,11 @@ PyTorch tensors when available, making it suitable for both traditional fuzzy
 logic applications and modern machine learning workflows.
 """
 import enum
+import sys
 import warnings
 from typing import Generator
 
 import numpy as np
-import pandas as pd
 
 # You dont require torch to use this module, however, we need to import it to give support in case you feed these methods with torch tensors.
 # Torch is imported lazily only when needed to avoid expensive imports
@@ -33,6 +33,12 @@ def _get_torch():
         return torch
     except ImportError:
         return None
+
+def _is_pandas_series(x):
+    """``isinstance(x, pandas.Series)`` without importing pandas: a Series can only exist once pandas is loaded."""
+    pandas = sys.modules.get('pandas')
+    return pandas is not None and isinstance(x, pandas.Series)
+
 
 def _is_torch_tensor(x):
     """Check if x is a torch tensor without importing torch unless necessary."""
@@ -186,7 +192,7 @@ def trapezoidal_membership(x: np.array, params: list[float], epsilon=10E-5) -> n
 
     if isinstance(x, np.ndarray):
         return np.clip(np.minimum(aux1, aux2), 0.0, 1.0)
-    elif isinstance(x, pd.Series):
+    elif _is_pandas_series(x):
         return np.clip(np.minimum(aux1, aux2), 0.0, 1.0)
     else: # Single value
         return np.clip(min(aux1, aux2), 0.0, 1.0)
@@ -360,7 +366,7 @@ class categoricalFS(FS):
             res = torch.eq(x, self.category).float()
         elif isinstance(x, list):
             res = [1.0 if elem == self.category else 0.0 for elem in x]
-        elif isinstance(x, pd.Series):
+        elif _is_pandas_series(x):
             res = x.apply(lambda elem: 1.0 if elem == self.category else 0.0)
         else:  # Single value
             res = 1.0 if x == self.category else 0.0
@@ -790,7 +796,7 @@ class categoricalIVFS(IVFS):
         elif isinstance(x, list):
             res = [1.0 if elem == self.category else 0.0 for elem in x]
             res = np.stack([res, res], axis=-1)
-        elif isinstance(x, pd.Series):
+        elif _is_pandas_series(x):
             res = x.apply(lambda elem: 1.0 if elem == self.category else 0.0)
             res = np.stack([res, res], axis=-1)
         else:  # Single value
