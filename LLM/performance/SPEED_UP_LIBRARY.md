@@ -228,6 +228,7 @@ defect changes results; they are handled as defects (section above), not as open
 | [REG-24](speedup_audit/regression.md) | rounding-only | one Python call of `consequent_centroid` per sample |
 | [REG-26](speedup_audit/regression.md) | method change | the centroid grid length depends on the unit of the consequent (complexity trap) |
 | [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | `study_attractors_FCM` simulates the initial states one at a time |
+| [RULES-09](speedup_audit/rules_sets.md) | bit-identical, sparse against dense | hash sparse rules from their conditions: building a rule base of sparse rules 1.8x to 19.5x faster, of dense rules 3x to 11x slower (implemented, held back) |
 | [SETS-07](speedup_audit/rules_sets.md) | rounding-only / method change | float32 memberships and firing strengths (changes results; listed, not proposed) |
 | [UTILS-05](speedup_audit/rules_sets.md) | method change | Quantiles from a subsample of long data (changes results; listed, not proposed) |
 | [PROT-03](speedup_audit/protocol.md) | method change | 71% of the Monte Carlo test is `Generator.permuted` shuffling every label 1999 times; only other draws make that cheaper |
@@ -410,12 +411,12 @@ log), *decision* (waits for the maintainer).
 | [REG-14](speedup_audit/regression.md) | bit-identical | code reading | candidates without an active rule (A09) | exact, not faster: dropped |
 | [REG-15](speedup_audit/regression.md) | bit-identical / rounding-only | code reading | memory per candidate and a streamed objective (C03) | open; part needs a decision |
 | [REG-16](speedup_audit/regression.md) | rounding-only / method change | code reading | numerics-changing options (listed, not recommended as exact) | decision |
-| [REG-17](speedup_audit/regression.md) | bit-identical | measured | `sklearn.metrics` is imported for one call in `score`, and again through `utils` | open |
+| [REG-17](speedup_audit/regression.md) | bit-identical | measured | `sklearn.metrics` is imported for one call in `score`, and again through `utils` | done |
 | [REG-18](speedup_audit/regression.md) | method change | measured | the memo of `mixture_search` ignores the fuzzy partitions (wrong scores; bug, recorded not fixed) | fixed |
 | [REG-19](speedup_audit/regression.md) | method change | measured | the L-BFGS-B fit itself (numerics-changing options only) | decision |
-| [REG-20](speedup_audit/regression.md) | bit-identical | measured | look the candidate up by genotype before decoding it | open |
+| [REG-20](speedup_audit/regression.md) | bit-identical | measured | look the candidate up by genotype before decoding it | done |
 | [REG-21](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `np.unique(firing, axis=0)` when no firing row repeats | open; part needs a decision |
-| [REG-22](speedup_audit/regression.md) | bit-identical | measured | winning-rule pruning computes the firing twice and scores a model nobody reads | open |
+| [REG-22](speedup_audit/regression.md) | bit-identical | measured | winning-rule pruning computes the firing twice and scores a model nobody reads | open (exact and 1.03x to 1.05x faster, but it copied the pruning of score_rulebase; to be redone sharing it) |
 | [REG-23](speedup_audit/regression.md) | bit-identical / method change | measured | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) | fixed |
 | [REG-24](speedup_audit/regression.md) | rounding-only | measured | one Python call of `consequent_centroid` per sample | decision |
 | [REG-25](speedup_audit/regression.md) | bit-identical | measured | the switch point of `compute_centroid_t2_l` / `_r` by comparison of the whole grid | done (the closed form had replaced the search; the shared work is done once) |
@@ -430,20 +431,20 @@ log), *decision* (waits for the maintainer).
 | [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | exact, not faster: dropped |
 | [RULES-06](speedup_audit/rules_sets.md) | bit-identical | measured | Rule text rebuilds the list of all term names for every condition | done |
 | [RULES-07](speedup_audit/rules_sets.md) | bit-identical | measured | `_winning_rules` reads the association matrix twice | exact, not faster: dropped (at most 1.9% of a predict) |
-| [RULES-08](speedup_audit/rules_sets.md) | bit-identical | measured | A deep copy of a `MasterRuleBase` stops sharing memberships between its rule bases | open |
-| [RULES-09](speedup_audit/rules_sets.md) | bit-identical | measured | Rule identity and duplicate removal cost `O(R x d)` for sparse rules | open |
-| [RULES-10](speedup_audit/rules_sets.md) | bit-identical | code reading | Crisp rule bases multiply 0.0/1.0 floats (unmeasured) | open |
+| [RULES-08](speedup_audit/rules_sets.md) | bit-identical | measured | A deep copy of a `MasterRuleBase` stops sharing memberships between its rule bases | done |
+| [RULES-09](speedup_audit/rules_sets.md) | bit-identical | measured | Rule identity and duplicate removal cost `O(R x d)` for sparse rules | decision (exact; faster for sparse rules, 3x to 11x slower to hash dense ones) |
+| [RULES-10](speedup_audit/rules_sets.md) | bit-identical | code reading | Crisp rule bases multiply 0.0/1.0 floats (unmeasured) | not faster: dropped |
 | [RULES-11](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps and small wastes on cold paths | open (no change proposed) |
 | [SETS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `trapezoidal_membership` allocates six arrays per call | done |
 | [SETS-02](speedup_audit/rules_sets.md) | bit-identical | measured | `_term_memberships` clips to the domain and stacks on every call | done |
 | [SETS-03](speedup_audit/rules_sets.md) | bit-identical | measured | Interval variables rebuild their bound arrays and compare every term on every call | exact, not faster on model routes: dropped |
-| [SETS-04](speedup_audit/rules_sets.md) | bit-identical | measured | `pandas` is imported for three `isinstance` checks | open |
+| [SETS-04](speedup_audit/rules_sets.md) | bit-identical | measured | `pandas` is imported for three `isinstance` checks | done |
 | [SETS-05](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Per-call overheads of interval Type-2, categorical-on-Series and product sets | open (no change proposed) |
-| [SETS-06](speedup_audit/rules_sets.md) | bit-identical | code reading | General Type-2 sets: per-alpha loops and repeated secondary memberships | open |
+| [SETS-06](speedup_audit/rules_sets.md) | bit-identical | code reading | General Type-2 sets: per-alpha loops and repeated secondary memberships | done |
 | [SETS-07](speedup_audit/rules_sets.md) | rounding-only / method change | code reading | float32 memberships and firing strengths (changes results; listed, not proposed) | decision |
-| [UTILS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `detect_categorical_mask` loops over the columns in pandas | open |
-| [UTILS-02](speedup_audit/rules_sets.md) | bit-identical | measured | Quantiles through `np.nanpercentile(axis=0)` | open |
-| [UTILS-03](speedup_audit/rules_sets.md) | bit-identical | measured | `import ex_fuzzy.utils` imports scikit-learn's metrics for one helper | open |
+| [UTILS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `detect_categorical_mask` loops over the columns in pandas | done |
+| [UTILS-02](speedup_audit/rules_sets.md) | bit-identical | measured | Quantiles through `np.nanpercentile(axis=0)` | done |
+| [UTILS-03](speedup_audit/rules_sets.md) | bit-identical | measured | `import ex_fuzzy.utils` imports scikit-learn's metrics for one helper | not needed: dropped (eval_rules no longer loads scikit-learn) |
 | [UTILS-04](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps (cold) | open (no change proposed) |
 | [UTILS-05](speedup_audit/rules_sets.md) | method change | code reading | Quantiles from a subsample of long data (changes results; listed, not proposed) | decision |
 | [PROT-01](speedup_audit/protocol.md) | bit-identical | measured | one model on one fold has its firing matrix computed 5-6 times by `rule_report` and twice by `rule_evidence` | done |
@@ -472,11 +473,11 @@ log), *decision* (waits for the maintainer).
 | [EVAL-02](speedup_audit/evaluation.md) | bit-identical | measured | per-rule accuracy calls sklearn once per rule and computes the winners twice | done |
 | [EVAL-03](speedup_audit/evaluation.md) | bit-identical | measured | finalization fires the rule base 3 times and copies X; 1 firing is enough | the copy of X and one firing done (GA-06); handing the survivors' firing to the scope exact, 1.01x to 1.02x: dropped |
 | [EVAL-26](speedup_audit/evaluation.md) | bit-identical | measured | on wide data, finalization fuzzifies every feature for rules that use a few (call site, cross-reference) | done |
-| [EVAL-27](speedup_audit/evaluation.md) | bit-identical | measured | Type-2 rule bases fire through a kernel that costs rules x features, not conditions (cross-reference) | open |
+| [EVAL-27](speedup_audit/evaluation.md) | bit-identical | measured | Type-2 rule bases fire through a kernel that costs rules x features, not conditions (cross-reference) | not faster: dropped |
 | [EVAL-04](speedup_audit/evaluation.md) | bit-identical | measured | the object fallback evaluates every candidate three times over | the built-in objective runs in a scope since GA-08; `mcc_loss` and `score_rulebase_objects` not done (other files); the rest exact, not faster on a fit: dropped |
 | [EVAL-05](speedup_audit/evaluation.md) | bit-identical | measured | bootstrap intervals fire the model once per draw and hold every resampled copy of X | done |
-| [EVAL-06](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence loops rebuild the class mask per rule; the grouped kernel exists | open |
-| [EVAL-07](speedup_audit/evaluation.md) | bit-identical | grid record, code reading | `rule_report` asks the evaluator for firing it already has (cross-reference) | open |
+| [EVAL-06](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence loops rebuild the class mask per rule; the grouped kernel exists | done |
+| [EVAL-07](speedup_audit/evaluation.md) | bit-identical | grid record, code reading | `rule_report` asks the evaluator for firing it already has (cross-reference) | done (already one firing since PROT-01 and IMP-04; tests added) |
 | [EVAL-08](speedup_audit/evaluation.md) | bit-identical | code reading | small per-call waste | exact, not faster on a fit: dropped |
 | [EVAL-09](speedup_audit/evaluation.md) | bit-identical | measured | the original prediction is recomputed r + 1 times per test and per rule | done |
 | [EVAL-10](speedup_audit/evaluation.md) | bit-identical | measured | column tests copy X, permute unused columns and re-fuzzify on every draw | done |
@@ -493,8 +494,8 @@ log), *decision* (waits for the maintainer).
 | [EVAL-21](speedup_audit/evaluation.md) | bit-identical | measured | the rule matrix is filled one pandas cell at a time | done |
 | [EVAL-22](speedup_audit/evaluation.md) | bit-identical | measured | useless columns are dropped one at a time (quadratic in features) | done |
 | [EVAL-23](speedup_audit/evaluation.md) | bit-identical | code reading | the report predicts each split twice | done |
-| [EVAL-24](speedup_audit/evaluation.md) | bit-identical | measured | modules that need no estimator import scikit-learn (and unused pandas) at top level | open |
-| [EVAL-25](speedup_audit/evaluation.md) | bit-identical | measured | pandas is most of the import of the inference-only modules (cross-reference) | open |
+| [EVAL-24](speedup_audit/evaluation.md) | bit-identical | measured | modules that need no estimator import scikit-learn (and unused pandas) at top level | done |
+| [EVAL-25](speedup_audit/evaluation.md) | bit-identical | measured | pandas is most of the import of the inference-only modules (cross-reference) | done |
 | [HARN-01](speedup_audit/harness_build.md) | bit-identical | measured | the benchmark builds FERL with its Python backend although the compiled kernel is built | open |
 | [HARN-02](speedup_audit/harness_build.md) | method change | measured | the one-thread rule is enforced for OpenMP only, by the order of two imports, and not recorded | decision |
 | [HARN-03](speedup_audit/harness_build.md) | bit-identical | code reading | a unit that ends its process without a result costs a worker, or is rerun without end | open |
@@ -642,10 +643,29 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | REG-28 | not committed | The draws of all initial states at once equal the per-state draws (4,800 settings). | 1.00x to 1.02x: dropped. |
 | 2026-12-15 | IMP-03 | d03e272 | `imp2_identity.py fuzzy`: 235 cases. | Rule form of a DeepFERL of depth 12, 10,000 rows: firing 1.81x, `predict_proba` 1.73x; FERL rule forms 0.97x to 1.07x (A/A 0.98x to 1.02x). |
 | 2026-12-15 | IMP-04 | ba1cb29 | `imp2_identity.py fuzzy ovr` 812 cases, `imp_identity.py exact` 276, `prot2_identity.py` 3,615 of 3,630 (the 15 differences of HEAD); 10 mutations: 8 caught, 2 cannot change a result. | `rule_report` 1.17x (trees, 3 classes), 1.31x (5 classes), 1.13x (RuleFit), boosted rules 0.90x median and 1.04x minimum (noise); `rule_evidence` 1.07x to 1.15x. |
+| 2026-12-15 | EVAL-06 | 255d89e | `eval5_identity.py ev06` against d0b099f: 1,458 cases (Type-1, interval and general Type-2, float64 and float32, ties, NaN rows, rules that fire on nothing, classes without rules, fitted models, bootstraps, reports). | Support and confidence 40,000 x 30 rules 1.52x, interval Type-2 20,000 x 30 1.35x, 5,000 x 8 1.39x, 4 rules 0.98x (per-rule route); `add_rule_weights` 1.41x; bootstraps 1.52x; A/A 0.98x to 1.02x. |
+| 2026-12-15 | EVAL-07 | a26793e | Tests only: `rule_report` already fired a model once. `eval5_identity.py ev07`: 610 cases. | None (no code change). |
+| 2026-12-15 | EVAL-24 | 755fa21 | Evaluation identity on the wave's last snapshot (`eval_verify_c.py`): 1,121 cases; protocol report 594 of 594. | Import of `eval_rules` 2.79 s to 0.79 s, `utils` 2.75 s to 0.79 s, `bootstrapping_test` 2.63 s to 0.79 s (CPU, minimum of 11 fresh interpreters); `eval_tools`, `persistence` unchanged. |
+| 2026-12-15 | REG-17 | 3df8c85 | `eval5_identity.py` on HEAD plus the commit; 24 cases of fit, predict and score. | Import of `evolutionary_fit_regression` 2.82 s to 2.62 s (0.93). |
+| 2026-12-15 | REG-22 | not committed | `eval5_identity.py reg22`: 24 cases equal. | Whole mixture fits 1.03x to 1.05x, one candidate 1.05x (A/A 0.99x to 1.00x); held back because it copied the pruning of `score_rulebase`. |
+| 2026-12-15 | REG-20 | 0a3b421 | `eval5_identity.py reg20` 32 cases; the wave's groups on its last snapshot 2,100 cases; whole suite 4,166 passed (the 3 timing tests of `test_equal_time_benchmark` and the wall-clock test of `test_anytime_search` failing under load, as on HEAD); 12 mutations of the wave, all caught. | Mixture fits, 600 rows: 30 generations 1.14x, 12 generations 1.05x, mixture pruning 1.06x. |
+| 2026-12-15 | RULES-08 | ea0b774 | `rules5_identity.py rules08` against d0b099f: 672 checks. | `predict` on a copy: 20 features 2.5x (5,000 rows), 2.2x (500 rows), interval Type-2 2.5x, 170 features 1.17x; A/A 0.94x to 0.99x. |
+| 2026-12-15 | RULES-09 | not committed | 174 checks equal (implementer-reported). | Building a rule base of sparse rules 1.8x to 19.5x, of dense rules 0.09x to 0.30x (implementer-reported): needs a decision. |
+| 2026-12-15 | RULES-10 | not committed | 2,269 checks equal (implementer-reported). | Firing of imported models 0.6x to 1.0x: dropped. |
+| 2026-12-15 | EVAL-27 | not committed | 687 checks equal (implementer-reported). | 1.0x to 1.4x at the minimum, unstable medians: dropped. |
+| 2026-12-15 | UTILS-01 | 798bb4e | `rules5_identity.py utils01`: 3,050 checks (2,580 on the new route). | `detect_categorical_mask` 8.5x to 600x; `construct_partitions` 2.4x to 2.9x. |
+| 2026-12-15 | UTILS-02 | 5dd036a | `rules5_identity.py utils02`: 4,920 checks (3,433 on `np.percentile`), dtype, shape, strides and bytes. | 2,000 x 1,700 1.8x to 2.6x, 500 x 30 3.6x to 4.5x, 60 x 8 4.5x; 80,000 x 10 within noise; A/A 0.98x to 1.03x. |
+| 2026-12-15 | UTILS-03 | not committed | None. | Import of `utils` 0.93x to 1.07x once `eval_rules` stopped loading scikit-learn: dropped. |
+| 2026-12-15 | SETS-04, EVAL-25 | 017ba7a | `rules5_identity.py sets04`: 706 checks (Series memberships, saved and loaded models, `vis_rules` outputs). | Import of `fuzzy_sets` 5.1x, `persistence` 4.3x, `vis_rules` 4.6x, `rules` 4.4x (CPU, minimum of 21 fresh interpreters; A/A 1.02x). |
+| 2026-12-15 | SETS-06 | 2ccd01f | `rules5_identity.py sets06` 2,181 checks; the wave's groups 11,529; inference identity equal but for the saved text of imported trees and forests (version 2 files, as on HEAD); whole suite 4,279 passed (the 3 timing tests failing as on HEAD); 13 mutations of the wave, all caught. | `construct_partitions` gt2 4.9x, the constructor 4.4x to 11x, `membership` 2.6x to 3.8x, gt2 firing 1.2x. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
 
+- EVAL-07: within a protocol call the report already fired a model once (PROT-01) and a one-vs-rest model's union
+  took its firing from its members (IMP-04); the commit adds the tests only.
+- UTILS-02: the minimum and maximum still come from `nanmin` and `nanmax`: `np.percentile` returns +0.0 where
+  `nanmin` returns -0.0.
 - REG-25: the iterative switch-point search the finding describes had already been replaced by a closed form
   (`_switch_point_bound`, with the REG-23 repair); what remained was to do the work both end points share once.
 - IMP-04: within a protocol call the members were already fired once (PROT-01); what remained was the union's own
