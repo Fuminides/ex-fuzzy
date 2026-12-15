@@ -586,3 +586,173 @@ def test_vis_rules_and_persistence_still_work_with_pandas_loaded_lazily():
             'frame = vis_rules.matrix_rule_base_form(base)\n'
             'print(saved == again, type(frame).__name__, frame.shape, "pandas" in sys.modules, type(vis_rules.filter_useless_columns(frame)).__name__)\n')
     assert run_fresh(code) == 'True DataFrame (2, 3) True DataFrame'
+
+
+# --------------------------------------------------------------------------------------------------- SETS-06
+GT2_CUTS = [0.2, 0.4, 0.5, 0.7, 0.9, 1.0]
+
+
+def gt2_secondaries(keys, seed=3):
+    rng = np.random.default_rng(seed)
+    out = {}
+    for ix, key in enumerate(keys):
+        if ix % 3 == 0:
+            a = float(rng.uniform(0.0, 0.3))
+            out[key] = fs.FS('s', [a, a + 0.2, a + 0.4, min(1.0, a + 0.7)], [0.0, 1.0])
+        elif ix % 3 == 1:
+            out[key] = fs.gaussianFS('s', [float(rng.uniform(0.2, 0.8)), float(rng.uniform(0.05, 0.3))], [0.0, 1.0])
+        else:
+            out[key] = fs.triangularFS('s', [0.0, 0.5, 0.5, 1.0], [0.0, 1.0])
+    return out
+
+
+def reference_intervals(gt2):
+    """The first and last primary membership whose secondary membership reaches each alpha cut, found the long way:
+    every secondary set evaluated again for every cut."""
+    out = {}
+    unit = gt2.sample_unit_domain
+    for alpha in gt2.alpha_cuts:
+        array = np.zeros((len(gt2.secondary_memberships), 2))
+        for jx, secondary in enumerate(gt2.secondary_memberships.values()):
+            reached = np.argwhere(secondary.membership(unit) >= alpha)
+            array[jx, :] = [unit[reached[0]][0], unit[reached[-1]][0]] if len(reached) else [0, 0]
+        out[alpha] = array
+    return out
+
+
+def reference_membership(gt2, x):
+    """What ``GT2.membership`` returned before the cuts were stacked: one fancy index and reshape per cut."""
+    x = np.array(x)
+    located = (x * 10 ** gt2.significant_decimals).astype(int) - gt2.domain_init
+    cuts = [np.asarray(gt2.iv_secondary_memberships[alpha][located]).reshape(np.shape(located) + (2,)) for alpha in gt2.alpha_cuts]
+    return np.swapaxes(np.array(cuts), 0, 1)
+
+
+def make_gt2(n_keys=31, decimals=2, resolution=0.01, cuts=None, seed=3):
+    keys = [round(i * 10.0 ** -decimals, decimals) for i in range(n_keys)]
+    return fs.GT2('g', gt2_secondaries(keys, seed), [0.0, keys[-1]], decimals, **({'alpha_cuts': cuts} if cuts else {}), unit_resolution=resolution), keys
+
+
+@pytest.mark.parametrize('resolution', [0.2, 0.1, 0.01, 0.37, 1.0, 2.5, 0.001])
+@pytest.mark.parametrize('cuts', [None, [0.5], [0.9, 0.2, 0.9], [0, 0.0, 1, 1.5, 2], [np.float64(0.3), np.float32(0.5)]])
+def test_gt2_intervals_are_the_first_and_last_point_above_each_cut_for_every_resolution_and_cut_list(resolution, cuts):
+    gt2, _ = make_gt2(n_keys=25, decimals=2, resolution=resolution, cuts=cuts)
+    expected = reference_intervals(gt2)
+    assert list(gt2.iv_secondary_memberships) == list(expected)
+    for alpha, array in expected.items():
+        got = gt2.iv_secondary_memberships[alpha]
+        assert got.dtype == array.dtype and got.shape == array.shape and got.tobytes() == array.tobytes(), (resolution, cuts, alpha)
+
+
+def test_gt2_with_no_point_above_a_cut_has_zero_intervals_and_without_points_at_all_too():
+    gt2, _ = make_gt2(n_keys=11, decimals=1, resolution=0.2, cuts=[0.5, 1.5])
+    assert not gt2.iv_secondary_memberships[1.5].any() and not np.signbit(gt2.iv_secondary_memberships[1.5]).any()
+    empty, _ = make_gt2(n_keys=11, decimals=1, resolution=-0.1)
+    assert all(not array.any() for array in empty.iv_secondary_memberships.values())
+    assert all(array.shape == (11, 2) for array in empty.iv_secondary_memberships.values())
+
+
+def test_every_secondary_set_is_evaluated_once_for_all_the_cuts():
+    calls = []
+
+    class Counting(fs.FS):
+        def membership(self, x):
+            calls.append(1)
+            return super().membership(x)
+    keys = [round(0.1 * i, 1) for i in range(11)]
+    fs.GT2('g', {key: Counting('s', [0.0, 0.3, 0.6, 1.0], [0.0, 1.0]) for key in keys}, [0.0, 1.0], 1)
+    assert len(calls) == len(keys)
+
+
+@pytest.mark.parametrize('make_x', [lambda: np.array([0.0, 0.3, 0.3, 0.17]), lambda: 0.3, lambda: np.float64(0.07), lambda: np.array(0.3), lambda: [0.1, 0.2], lambda: np.array([0.25]),
+                                    lambda: np.array([[0.1, 0.2], [0.3, 0.25]]), lambda: np.full((2, 1, 3), 0.2), lambda: np.array([]), lambda: np.array([0, 0]),
+                                    lambda: np.array([0.1, 0.2], dtype=np.float32), lambda: np.linspace(0.0, 0.3, 3000), lambda: np.linspace(0.0, 0.3, 40).reshape(8, 5)])
+def test_gt2_membership_has_the_value_type_shape_dtype_and_strides_of_the_cut_by_cut_route(make_x):
+    gt2, _ = make_gt2(n_keys=31, decimals=2, resolution=0.01)
+    x = make_x()
+    expected, got = reference_membership(gt2, x), gt2.membership(x)
+    assert type(got) is type(expected) and got.dtype == expected.dtype and got.shape == expected.shape and got.strides == expected.strides
+    assert got.tobytes() == expected.tobytes()
+    assert got.flags.owndata == expected.flags.owndata and got.flags.c_contiguous == expected.flags.c_contiguous
+
+
+def test_gt2_membership_results_do_not_share_memory_with_the_set_or_each_other():
+    gt2, _ = make_gt2(n_keys=31, decimals=2, resolution=0.01)
+    before = {alpha: array.copy() for alpha, array in gt2.iv_secondary_memberships.items()}
+    for x in (0.3, np.array(0.3), np.array([0.1, 0.2]), np.array([0.2])):
+        first = gt2.membership(x)
+        second = gt2.membership(x)
+        assert not np.shares_memory(first, second)
+        assert not any(np.shares_memory(first, array) for array in gt2.iv_secondary_memberships.values())
+        snapshot = second.copy()
+        first[...] = -7.0
+        assert same_bits(gt2.membership(x), snapshot)
+    assert all(same_bits(gt2.iv_secondary_memberships[alpha], before[alpha]) for alpha in before)
+
+
+@pytest.mark.parametrize('x', [np.array([0.0, 5.0]), np.array([-3.0]), np.array([np.nan]), np.array([np.inf]), 7.0, np.array([1e9])])
+def test_gt2_membership_out_of_the_keys_raises_the_error_of_the_cut_by_cut_route(x):
+    gt2, _ = make_gt2(n_keys=31, decimals=2, resolution=0.01)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            expected = reference_membership(gt2, x)
+        except Exception as error:                                      # noqa: BLE001
+            with pytest.raises(type(error)) as caught:
+                gt2.membership(x)
+            assert str(caught.value) == str(error)
+        else:
+            assert same_bits(gt2.membership(x), expected)
+
+
+def test_gt2_without_cuts_keeps_its_error():
+    gt2, _ = make_gt2(n_keys=11, decimals=1, resolution=0.2, cuts=[0.5])
+    gt2.alpha_cuts = []
+    with pytest.raises(Exception) as caught:
+        reference_membership(gt2, np.array([0.1]))
+    with pytest.raises(type(caught.value)) as got:
+        gt2.membership(np.array([0.1]))
+    assert str(got.value) == str(caught.value)
+
+
+def test_gt2_membership_follows_changes_made_to_the_set_after_it_was_built():
+    gt2, _ = make_gt2(n_keys=11, decimals=1, resolution=0.2, cuts=[0.2, 0.5, 0.9])
+    x = np.array([0.0, 0.5, 1.0])
+    assert same_bits(gt2.membership(x), reference_membership(gt2, x))
+    gt2.iv_secondary_memberships[0.5][1, 0] = 0.123              # an array edited in place
+    assert same_bits(gt2.membership(x), reference_membership(gt2, x))
+    gt2.iv_secondary_memberships[0.9] = np.full((11, 2), 0.7)    # an array replaced
+    assert same_bits(gt2.membership(x), reference_membership(gt2, x))
+    gt2.alpha_cuts = [0.2, 0.9]                                  # fewer cuts
+    assert same_bits(gt2.membership(x), reference_membership(gt2, x))
+    clone = copy.deepcopy(gt2)
+    clone.iv_secondary_memberships[0.2][5, 1] = 0.01
+    assert same_bits(clone.membership(x), reference_membership(clone, x)) and not same_bits(clone.membership(x), gt2.membership(x))
+    gt2.alpha_cuts = [0.2, 0.31]                                 # a cut that has no array
+    with pytest.raises(KeyError) as caught:
+        gt2.membership(x)
+    assert str(caught.value) == '0.31'
+
+
+def test_general_type2_firing_strengths_and_predictions_equal_those_of_the_cut_by_cut_membership(monkeypatch):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 4)) * 2
+    variables = utils.construct_partitions(X, fs.FUZZY_SETS.gt2, n_partitions=3, detect_categorical=False)
+    rules_ = []
+    for klass in (0, 1):
+        for _ in range(5):
+            codes = [-1] * 4
+            for feature in rng.choice(4, size=int(rng.integers(1, 4)), replace=False):
+                codes[int(feature)] = int(rng.integers(0, 3))
+            rule = rl.RuleSimple(codes, klass)
+            rule.score, rule.weight = float(rng.uniform(0.1, 1.0)), float(rng.uniform(0.1, 1.0))
+            rules_.append(rule)
+    master = rl.MasterRuleBase([rl.RuleBaseGT2(variables, rules_)])
+    Xt = rng.normal(size=(40, 4)) * 2
+    got = (master.compute_firing_strengths(Xt), master.compute_association_degrees(Xt), master.winning_rule_predict(Xt))
+    monkeypatch.setattr(fs.GT2, 'membership', lambda self, x: reference_membership(self, x))
+    expected = (master.compute_firing_strengths(Xt), master.compute_association_degrees(Xt), master.winning_rule_predict(Xt))
+    for a, b in zip(got, expected):
+        assert same_bits(a, b)
+        assert np.asarray(a).strides == np.asarray(b).strides

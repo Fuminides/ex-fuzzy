@@ -875,32 +875,71 @@ class GT2(FS):
         self.sample_unit_domain = np.arange(
             0, 1 + self.unit_resolution, self.unit_resolution)
 
+        self._build_alpha_table()
+
+    def _build_alpha_table(self) -> None:
+        """
+        Fills ``iv_secondary_memberships`` (alpha cut -> array keys x 2 with the first and last primary membership whose
+        secondary membership reaches the cut, 0 if none does) and the table of all the cuts that ``membership`` indexes.
+
+        Every secondary set is evaluated once, for all the cuts, and the first and last index above each cut are taken
+        for all the keys together. The arrays of ``iv_secondary_memberships`` are the slices of the table.
+        """
+        secondary_memberships = self.secondary_memberships
+        alpha_cuts = list(self.alpha_cuts)
+        unit = self.sample_unit_domain
+        n_keys, n_unit = len(secondary_memberships), len(unit)
+        table = np.zeros((len(alpha_cuts), n_keys, 2))
+
+        evaluated = [secondary.membership(unit) for secondary in secondary_memberships.values()]
+        plain = (n_unit > 0 and all(type(m) is np.ndarray and m.dtype == np.float64 and m.shape == (n_unit,) for m in evaluated)
+                 and all(type(alpha) in (float, int) for alpha in alpha_cuts))
+        if plain:
+            alphas = np.array(alpha_cuts, dtype=np.float64)[:, np.newaxis, np.newaxis]
+            block = max(1, (1 << 22) // (max(1, len(alpha_cuts)) * n_unit))
+            for first in range(0, n_keys, block):
+                memberships = np.array(evaluated[first:first + block])
+                above = memberships[np.newaxis, :, :] >= alphas                       # cuts x keys x unit points
+                lowest = np.argmax(above, axis=2)
+                highest = n_unit - 1 - np.argmax(above[:, :, ::-1], axis=2)
+                reached = above.any(axis=2)                                          # no point reaches the cut (rounding near 0): 0, 0
+                table[:, first:first + block, 0] = np.where(reached, unit[lowest], 0.0)
+                table[:, first:first + block, 1] = np.where(reached, unit[highest], 0.0)
+        else:
+            for ix, alpha_cut in enumerate(alpha_cuts):
+                for jx, memberships in enumerate(evaluated):
+                    alpha_membership = memberships >= alpha_cut
+                    try:
+                        b = unit[np.argwhere(alpha_membership)[0]][0]
+                        c = unit[np.argwhere(alpha_membership)[-1]][0]
+                    except IndexError:  # If no numbers are bigger than alpha, then it is because of rounding errors near 0. So, we fix this manually.
+                        b = 0
+                        c = 0
+                    table[ix, jx, :] = np.array([b, c])
+
+        self.iv_secondary_memberships = {}
         for ix, alpha_cut in enumerate(alpha_cuts):
-            level_memberships = {}
-            array_level_memberships = np.zeros(
-                (len(secondary_memberships.items()), 2))
+            self.iv_secondary_memberships[alpha_cut] = table[ix]
+        # (cuts x keys x 2), and what it was built from: ``membership`` rebuilds it if any of that was changed since
+        self._alpha_table = table
+        self._alpha_table_cuts = tuple(alpha_cuts)
+        self._alpha_table_views = [self.iv_secondary_memberships[alpha_cut] for alpha_cut in alpha_cuts]
 
-            for jx, (x, fs) in enumerate(secondary_memberships.items()):
-                alpha_primary_memberships = fs.membership(
-                    self.sample_unit_domain)
-                alpha_membership = alpha_primary_memberships >= alpha_cut
-
-                try:
-                    b = self.sample_unit_domain[np.argwhere(
-                        alpha_membership)[0]][0]
-                    c = self.sample_unit_domain[np.argwhere(
-                        alpha_membership)[-1]][0]
-                except IndexError:  # If no numbers are bigger than alpha, then it is because of rounding errors near 0. So, we fix this manually.
-                    b = 0
-                    c = 0
-
-                alpha_cut_interval = [b, c]
-
-                level_memberships[x] = alpha_cut_interval
-                array_level_memberships[jx, :] = np.array(alpha_cut_interval)
-
-            self.iv_secondary_memberships[alpha_cut] = array_level_memberships
-
+    def _alpha_table_current(self) -> np.ndarray:
+        """The table of all the alpha cuts, read again from ``iv_secondary_memberships`` if the cuts or its arrays were replaced."""
+        table = getattr(self, '_alpha_table', None)
+        cuts = tuple(self.alpha_cuts)
+        intact = (table is not None and cuts == self._alpha_table_cuts
+                  and all(self.iv_secondary_memberships.get(alpha) is view and view.base is table      # a copy or an unpickled set holds separate arrays
+                          for alpha, view in zip(cuts, self._alpha_table_views)))
+        if not intact:
+            arrays = [np.asarray(self.iv_secondary_memberships[alpha]) for alpha in cuts]      # a missing cut is a KeyError, as it always was
+            table = np.stack(arrays) if arrays else np.zeros((0, 0, 2))
+            for alpha, view in zip(cuts, table):
+                self.iv_secondary_memberships[alpha] = view
+            self._alpha_table, self._alpha_table_cuts = table, cuts
+            self._alpha_table_views = [self.iv_secondary_memberships[alpha] for alpha in cuts]
+        return table
 
     def membership(self, x: np.array) -> np.array:
         """
@@ -917,7 +956,19 @@ class GT2(FS):
         formatted_x = (
             x * 10**self.significant_decimals).astype(int) - self.domain_init
 
-        # Once the x is located we compute the function for each alpha cut
+        if len(self.alpha_cuts) == 0:
+            return self._membership_per_cut(formatted_x)          # nothing to stack: the cut by cut route's own error
+        table = self._alpha_table_current()
+        try:
+            # One (lower, upper) pair per sample and cut (a single sample keeps its axis too): a new cuts x samples x 2 array.
+            picked = np.take(table, formatted_x, axis=1)
+        except IndexError:
+            return self._membership_per_cut(formatted_x)         # the error of the cut by cut route, word for word
+        # So that the result is samples x alpha_cuts x 2
+        return np.swapaxes(picked, 0, 1)
+
+    def _membership_per_cut(self, formatted_x: np.array) -> np.array:
+        """The alpha cut memberships of the located samples, one cut at a time."""
         alpha_cut_memberships = []
         for ix, alpha in enumerate(self.alpha_cuts):
             # One (lower, upper) pair per sample. Squeezing would also drop the axis of a single sample.
