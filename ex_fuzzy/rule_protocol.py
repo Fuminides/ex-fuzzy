@@ -127,6 +127,37 @@ def _terms_kind(model: rule_import.RuleBasedClassifier) -> str:
     return 'crisp' if sets and all(isinstance(fuzzy_set, fs.intervalFS) for fuzzy_set in sets) else 'fuzzy'
 
 
+def _equal_like_python(a: np.dtype, b: np.dtype) -> bool:
+    """Whether NumPy's ``==`` and sort order on items of these two dtypes agree with Python's on their values: both
+    strings, both integers or booleans (not a signed with an unsigned 64-bit one, which NumPy compares as floats),
+    both floats, or a float and an integer that a float holds exactly."""
+    if a.kind == b.kind == 'U':
+        return True
+    if a.kind not in 'biuf' or b.kind not in 'biuf':
+        return False
+    if a.kind == 'f' and b.kind == 'f':
+        return True
+    if a.kind != 'f' and b.kind != 'f':
+        return np.result_type(a, b).kind != 'f'
+    integer = b if a.kind == 'f' else a
+    return integer.kind == 'b' or integer.itemsize <= 4
+
+
+def _class_index_of(classes: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Position in ``classes`` of each label of ``y``, -1 for a label that is not one: what a dict of
+    ``classes.tolist()`` gives label by label (the last position of a repeated class). Found by binary search when
+    NumPy compares the labels as Python does (no NaN matches, as in a dict of fresh floats), else by the dict."""
+    classes = np.asarray(classes)
+    if len(classes) and _equal_like_python(classes.dtype, y.dtype):
+        order = np.argsort(classes, kind='stable')
+        ordered = classes[order]
+        if not (ordered[1:] == ordered[:-1]).any():
+            position = np.minimum(np.searchsorted(ordered, y), len(ordered) - 1)
+            return np.where(ordered[position] == y, order[position], -1).astype(int)
+    lookup = {label: index for index, label in enumerate(classes.tolist())}
+    return np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
+
+
 def _summary(values: list) -> dict:
     values = np.asarray(values, dtype=float)
     return dict(mean=float(values.mean()), sd=float(values.std()), min=float(values.min()),
@@ -334,8 +365,7 @@ def rule_report(model, X, y, per_rule: bool = True, firing=None) -> dict:
     n_samples = _array(X).shape[0]
     if n_samples == 0 or len(y) != n_samples:
         raise ValueError(f'X has {n_samples} samples and y {len(y)}; both must be the same, and not empty.')
-    lookup = {label: index for index, label in enumerate(model.classes_.tolist())}
-    y_index = np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
+    y_index = _class_index_of(model.classes_, y)
 
     # The rules fire once, and the predictions, probabilities, coverage, support, confidence and importance of the
     # rules are derived from that one firing.
@@ -359,9 +389,7 @@ def rule_report(model, X, y, per_rule: bool = True, firing=None) -> dict:
 # ----------------------------------------------------------------------------------------------------------
 
 def _labels_index(model: rule_import.RuleBasedClassifier, y) -> np.ndarray:
-    y = np.asarray(getattr(y, 'values', y)).ravel()
-    lookup = {label: index for index, label in enumerate(model.classes_.tolist())}
-    return np.array([lookup.get(label, -1) for label in y.tolist()], dtype=int)
+    return _class_index_of(model.classes_, np.asarray(getattr(y, 'values', y)).ravel())
 
 
 def _checked_firing(model: rule_import.RuleBasedClassifier, firing, n_samples: int):
