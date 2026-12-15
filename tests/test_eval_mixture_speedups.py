@@ -1,9 +1,14 @@
-"""Faster support and confidence of rules (EVAL-06) and the report's single firing (EVAL-07) give the same numbers as
-before.
+"""Faster support and confidence of rules (EVAL-06), the report's single firing (EVAL-07) and the imports of the
+evaluation modules (EVAL-24) give the same numbers as before.
 
 Each test compares with a reference written here from NumPy calls on one rule at a time (the way the evaluator used to
 compute), not with the code under test.
 """
+import os
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 
@@ -233,3 +238,58 @@ def test_rule_report_fires_the_rules_once_and_its_rows_are_the_evaluators(monkey
     evaluator = eval_rules.evalRuleBase(model.rule_base, X, y)
     assert [row['support'] for row in report['rules']] == evaluator.compute_pattern_support().tolist()
     assert [row['confidence'] for row in report['rules']] == evaluator.compute_pattern_confidence().tolist()
+
+
+# ------------------------------------------------------------- EVAL-24: what the evaluation modules import
+PACKAGE_PARENT = os.path.join(os.path.dirname(__file__), '..')
+
+
+def _run_isolated(code: str) -> subprocess.CompletedProcess:
+    script = f"import sys\nsys.path.insert(0, {PACKAGE_PARENT!r})\n" + textwrap.dedent(code)
+    return subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+
+
+@pytest.mark.parametrize('module', ['eval_rules', 'bootstrapping_test', 'utils', 'persistence'])
+def test_the_modules_that_need_no_estimator_load_neither_scikit_learn_nor_scipy(module):
+    result = _run_isolated(f"""
+        import ex_fuzzy.{module}
+        loaded = sorted({{name.split('.')[0] for name in sys.modules}} & {{'sklearn', 'scipy'}})
+        assert not loaded, loaded
+    """)
+    assert result.returncode == 0, result.stderr
+
+
+def test_what_needs_scikit_learn_imports_it_where_it_runs():
+    """Each of the evaluation's scikit-learn users still works from an interpreter that imported nothing else."""
+    result = _run_isolated("""
+        import numpy as np
+        import ex_fuzzy.eval_rules as er, ex_fuzzy.eval_tools, ex_fuzzy.bootstrapping_test as bt
+        from ex_fuzzy import evolutionary_fit as evf, fuzzy_sets as fs
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(80, 3)); y = (X[:, 0] > 0).astype(int)
+        model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2).fit(X, y, n_gen=2, pop_size=8, random_state=0)
+        evaluation = er.evalRuleBase(model.rule_base, X, y)
+        evaluation.add_full_evaluation()
+        assert evaluation.acc == (model.predict(X) == y).mean()
+        evaluation.p_permutation_classifier_validation(n=3, r=2, random_state=0)
+        assert len(bt.compute_rule_p_value(model, X, y, 3, 2)) == len(model.rule_base.get_rules())
+        assert 0 <= ex_fuzzy.eval_tools.FuzzyEvaluator(model).get_metric('accuracy_score', X, y) <= 1
+    """)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_classifier_is_told_from_a_rule_base_without_importing_the_mixin():
+    from ex_fuzzy import bootstrapping_test as bt
+    from ex_fuzzy import evolutionary_fit as evf
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(60, 3))
+    model = evf.BaseFuzzyRulesClassifier(nRules=4, nAnts=2).fit(X, (X[:, 0] > 0).astype(int), n_gen=2, pop_size=8,
+                                                               random_state=0)
+    assert bt._is_sklearn_classifier(model)
+    assert not bt._is_sklearn_classifier(model.rule_base)
+    result = _run_isolated("""
+        import ex_fuzzy.bootstrapping_test as bt
+        assert 'sklearn.base' not in sys.modules and not bt._is_sklearn_classifier(object())
+        assert 'sklearn.base' not in sys.modules      # asking did not import it
+    """)
+    assert result.returncode == 0, result.stderr

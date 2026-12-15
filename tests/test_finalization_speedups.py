@@ -380,8 +380,9 @@ def test_a_full_evaluation_finds_the_winners_once(monkeypatch, kind):
     evaluation = eval_rules.evalRuleBase(rule_base, X, y, precomputed_truth=truth)
     winners = _count_calls(monkeypatch, rules.MasterRuleBase, '_winning_rules')
     accuracy = []
-    original = eval_rules.accuracy_score
-    monkeypatch.setattr(eval_rules, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
+    import sklearn.metrics as sk_metrics  # the evaluator imports it where it scores
+    original = sk_metrics.accuracy_score
+    monkeypatch.setattr(sk_metrics, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
     evaluation.add_full_evaluation()
     assert len(winners) == 1
     assert len(accuracy) == 1                       # the global one: none per rule
@@ -396,8 +397,9 @@ def test_a_finalization_finds_the_winners_twice_and_asks_scikit_learn_for_one_ac
     problem, gene, X_, y_ = calls[0]
     winners = _count_calls(monkeypatch, rules.MasterRuleBase, '_winning_rules')
     accuracy = []
-    original = eval_rules.accuracy_score
-    monkeypatch.setattr(eval_rules, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
+    import sklearn.metrics as sk_metrics  # the evaluator imports it where it scores
+    original = sk_metrics.accuracy_score
+    monkeypatch.setattr(sk_metrics, 'accuracy_score', lambda *a, **k: accuracy.append(1) or original(*a, **k))
     model._finalized_rule_base(problem, gene, X_, y_)
     assert len(winners) == 2 and len(accuracy) == 1
 

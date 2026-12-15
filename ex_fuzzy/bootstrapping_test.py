@@ -25,13 +25,19 @@ ensuring that performance claims are statistically sound and that model comparis
 are meaningful in research and practical applications.
 """
 
-import numpy as np
-import pandas as pd
+import sys
 
-from sklearn.base import ClassifierMixin
+import numpy as np
 
 from . import rules
 from . import fuzzy_sets as fs
+
+
+def _is_sklearn_classifier(classifier) -> bool:
+    """Whether ``classifier`` is a scikit-learn classifier (a ``ClassifierMixin``): none can exist before the module that
+    defines the mixin has been imported, so it is not imported here."""
+    base = sys.modules.get('sklearn.base')
+    return base is not None and isinstance(classifier, base.ClassifierMixin)
 
 
 def generate_bootstrap_samples(X: np.array, y: np.array, n_samples: int):
@@ -311,7 +317,7 @@ def generate_null_distribution(classifier, X: np.array, y: np.array, n_samples:i
     null_distribution = []
     nAnts = X.shape[1]
     class_names = np.unique(y)
-    lvs = [fv for fv in classifier.lvs] if isinstance(classifier, ClassifierMixin) else [fv for fv in classifier[0].antecedents]
+    lvs = [fv for fv in classifier.lvs] if _is_sklearn_classifier(classifier) else [fv for fv in classifier[0].antecedents]
     
     n_linguistic_variables = [len(fv) for fv in lvs]
     
@@ -364,7 +370,7 @@ def compute_rule_p_value(classifier, X: np.array, y: np.array, nSamples: int=100
     null_distribution = generate_null_distribution(classifier, X, y, nSamples, nRules)
     p_values = []
 
-    if isinstance(classifier, ClassifierMixin):
+    if _is_sklearn_classifier(classifier):
         crules = classifier.rule_base.get_rules()
         lvs = classifier.lvs
         rconsequents = classifier.rule_base.get_consequents()
