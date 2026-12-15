@@ -24,10 +24,118 @@ from typing import Optional, Any
 
 # Import necessary modules
 from ._problem import Integer, Problem
-from ._fitness import (DEFAULT_COMPACTNESS_WEIGHT, DEFAULT_COVERAGE_WEIGHT, _class_priors, score_rulebase,
-                       score_rulebase_objects)
+from . import _array_fitness as arrfit
+from ._fitness import (DEFAULT_COMPACTNESS_WEIGHT, DEFAULT_COVERAGE_WEIGHT, _class_priors, _ClassRows,
+                       _LabelDomain, score_rulebase, score_rulebase_objects)
 from . import fuzzy_sets as fs
 from . import rules
+
+
+#: Bytes of the firing table of the whole candidate pool above which ``ExploreRuleBases`` scores each candidate by
+#: building its rule base (the table is ``samples x pool x 8`` bytes, twice that for interval Type-2).
+POOL_TABLE_BYTES = 128 * 2 ** 20
+
+
+class _PoolScorer:
+    """
+    The firing strengths of every rule of a candidate pool, computed once, and the objective of any selection of
+    its rules from them.
+
+    A rule's firing strength depends only on the rule and on the memberships of the samples, so the columns of a
+    selection are those the candidate's own rule base fires, bit for bit; they are copied contiguous, in the
+    candidate's rule order (class-major, in the order of the gene), and scored by the array scorers, which mirror
+    ``_fitness.score_rulebase`` step by step. The table and the constants are read-only after construction,
+    so threads may share the scorer; scoring writes the scores on the rules of the pool, as the rule base route does
+    (see :meth:`_leave_scores`).
+    """
+
+    def __init__(self, problem: 'ExploreRuleBases', pool: rules.MasterRuleBase, firing: np.ndarray,
+                 pool_rules: list) -> None:
+        self.X, self.y, self.truth = problem.X, problem.y, problem._precomputed_truth
+        self.rules = pool_rules
+        self.n_classes = len(pool)
+        self.interval = firing.ndim == 3
+        # Type-1 candidates run on a rule-major table; the interval Type-2 scorer reads samples x rules x 2.
+        self.table = firing if self.interval else np.ascontiguousarray(firing.T)
+        self.consequents = np.fromiter((index for index, rule_base in enumerate(pool) for _ in range(len(rule_base))),
+                                       dtype=int, count=len(pool_rules))
+        self.conditions = np.fromiter((rules.rule_length(rule) for rule in pool_rules), dtype=int,
+                                      count=len(pool_rules))
+        y = np.asarray(problem.y)
+        self.labels = _LabelDomain.build(y, self.n_classes)
+        self.class_rows = _ClassRows(y)
+        for consequent in range(self.n_classes):
+            self.class_rows.mask(consequent)
+            self.class_rows.index(consequent)
+
+    @classmethod
+    def build(cls, problem: 'ExploreRuleBases') -> Optional['_PoolScorer']:
+        """The scorer of the problem's pool, or None where the candidates are scored through their rule bases."""
+        if (problem.fuzzy_type not in (fs.FUZZY_SETS.t1, fs.FUZZY_SETS.t2)
+                or np.asarray(problem.y).dtype.kind not in 'biuf'):
+            return None
+        pool_rules = problem.candidate_rules.get_rules()
+        n_samples, n_pool = len(problem.X), len(pool_rules)
+        tail = 2 if problem.fuzzy_type == fs.FUZZY_SETS.t2 else 1
+        if not n_pool or not n_samples or n_samples * n_pool * 8 * tail > POOL_TABLE_BYTES:
+            return None
+        # Rules with modifiers, or of another format than the plain ones, are fired in ways their rule bases choose
+        # among, and rules that a candidate's own rule base would merge are not columns of a table.
+        if any(type(rule) is not rules.RuleSimple or rule.modifiers is not None for rule in pool_rules):
+            return None
+        pool = problem._construct_ruleBase(np.arange(n_pool), problem.fuzzy_type)
+        if [id(rule) for rule in pool.get_rules()] != [id(rule) for rule in pool_rules]:
+            return None
+        firing = pool.compute_firing_strengths(problem.X, precomputed_truth=problem._precomputed_truth)
+        if firing.shape[:2] != (n_samples, n_pool):
+            return None
+        return cls(problem, pool, firing, pool_rules)
+
+    def score(self, problem: 'ExploreRuleBases', x: np.ndarray) -> Optional[Any]:
+        """The objective of the selection ``x`` (rule indexes), or None when it is not one the table covers."""
+        x = x.astype(int)
+        n_pool = len(self.consequents)
+        if x.size and (x.min() < 0 or x.max() >= n_pool):
+            return None
+        # The rules of the candidate: each once, at its first place in the gene, grouped by consequent.
+        chosen = np.fromiter(dict.fromkeys(x.tolist()), dtype=int)
+        if not len(chosen):
+            return None
+        chosen = chosen[np.argsort(self.consequents[chosen], kind='stable')]
+        decoded = arrfit._DecodedCandidate(arrfit._ConditionCounts(self.conditions[chosen]),
+                                           self.consequents[chosen], np.ones(len(chosen)))
+        record = {}
+        arguments = (self.y, self.n_classes, 0, False, problem.tolerance, problem.alpha_, problem.beta_)
+        if self.interval:
+            firing = np.ascontiguousarray(self.table[:, chosen])
+            score = arrfit.score_firing(decoded, firing, *arguments, True, self.labels,
+                                        max_conditions=problem._max_conditions, pareto=problem.pareto,
+                                        record=record)
+        else:
+            score = arrfit.score_candidate_rule_major(
+                decoded, self.table[chosen], self.y, self.class_rows, self.n_classes, 0, False, problem.tolerance,
+                problem.alpha_, problem.beta_, self.labels, max_conditions=problem._max_conditions,
+                pareto=problem.pareto, record=record)
+        self._leave_scores(chosen, record)
+        return score
+
+    def _leave_scores(self, chosen: np.ndarray, record: dict) -> None:
+        """
+        Leave on the rules of the pool what scoring the rule base of the candidate leaves on them: every rule its
+        dominance score and its accuracy as winner, and then the rules that were kept the score of the second pass.
+        The rules are the pool's own objects, which the rule bases of other candidates share, so the values are
+        those of the last rule base scored, as they have always been, and the attributes are created in the same order.
+        """
+        scores, accuracy, wins = record['scores'], record['accuracy'], record['wins']
+        selected = [self.rules[index] for index in chosen.tolist()]
+        for position, rule in enumerate(selected):
+            rule.score = scores[position]
+            rule.accuracy = accuracy[position] if wins[position] else 0.0
+        keep = record.get('keep')
+        if keep is not None and keep.any():
+            final = record.get('final', scores[keep])
+            for rule, value in zip([rule for rule, kept in zip(selected, keep.tolist()) if kept], final):
+                rule.score = value
 
 
 class ExploreRuleBases(Problem):
@@ -138,6 +246,8 @@ class ExploreRuleBases(Problem):
                 vtype=int,
                 xl=varbound[:, 0],
                 xu=varbound[:, 1])
+        # The firing strengths of the whole pool, once; a candidate is scored from the columns it selects.
+        self._pool_scorer = _PoolScorer.build(self)
 
 
     def _construct_ruleBase(self, x: np.array, fuzzy_type: fs.FUZZY_SETS, 
@@ -187,11 +297,13 @@ class ExploreRuleBases(Problem):
             x: Gene representing selected rule indices
             out: dict where the F field is the fitness (to be minimized)
         """
-        ruleBase = self._construct_ruleBase(x, self.fuzzy_type)
-        score = self.fitness_func(
-            ruleBase, self.X, self.y, self.tolerance, self.alpha_, self.beta_,
-            precomputed_truth=self._precomputed_truth
-        )
+        score = self._pool_score(x)
+        if score is None:
+            ruleBase = self._construct_ruleBase(x, self.fuzzy_type)
+            score = self.fitness_func(
+                ruleBase, self.X, self.y, self.tolerance, self.alpha_, self.beta_,
+                precomputed_truth=self._precomputed_truth
+            )
         if self.pareto:
             quality, compactness = score
             out["F"] = np.array([1 - quality, compactness])
@@ -199,6 +311,22 @@ class ExploreRuleBases(Problem):
             out["F"] = 1 - score
     
     
+    def _pool_score(self, x: np.ndarray):
+        """
+        The objective of the selection ``x`` from the firing table of the pool, or None where the rule base of the
+        selection is scored (a replaced objective or rule construction, data that is no longer the pool's, or a
+        pool without a table).
+        """
+        scorer = getattr(self, '_pool_scorer', None)
+        if (scorer is None or 'fitness_func' in self.__dict__ or '_construct_ruleBase' in self.__dict__
+                or type(self).fitness_func is not ExploreRuleBases.fitness_func
+                or type(self)._construct_ruleBase is not ExploreRuleBases._construct_ruleBase
+                or self.X is not scorer.X or self.y is not scorer.y
+                or self._precomputed_truth is not scorer.truth):
+            return None
+        return scorer.score(self, x)
+
+
     def fitness_func(self, ruleBase: rules.RuleBase, X:np.array, y:np.array, 
                     tolerance:float, alpha:float=0.0, beta:float=0.0, 
                     precomputed_truth=None) -> float:

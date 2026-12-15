@@ -13,6 +13,7 @@ from sklearn.datasets import load_iris
 from ex_fuzzy import _fitness
 from ex_fuzzy import eval_rules
 from ex_fuzzy import evolutionary_fit as evf
+from ex_fuzzy import evolutionary_search as es
 from ex_fuzzy import fuzzy_sets as fs
 from ex_fuzzy import rules
 from ex_fuzzy import utils
@@ -534,3 +535,241 @@ def test_a_rule_repeated_with_another_consequent_is_kept():
     active = np.ones((1, 6), dtype=bool)
     popfit._drop_repeated_rules(active, consequents, effective)
     assert active.tolist() == [[True, True, False, True, False, True]]
+
+
+# ---------------------------------------------------------------------------------------------------- GA-10
+def _pool(fuzzy='t1', seed=0, per_class=(6, 5, 7), empty=False):
+    """A pool of random rules of the iris data (a few conditions each), with the variables they are over."""
+    X, y = load_iris(return_X_y=True)
+    kind = fs.FUZZY_SETS.t1 if fuzzy == 't1' else fs.FUZZY_SETS.t2
+    base_class = rules.RuleBaseT1 if fuzzy == 't1' else rules.RuleBaseT2
+    partitions = utils.construct_partitions(X, kind)
+    rng = np.random.default_rng(seed)
+    bases = []
+    for klass, size in enumerate(per_class):
+        rule_list = []
+        for _ in range(size):
+            codes = [-1] * 4
+            for feature in rng.choice(4, size=int(rng.integers(0 if empty else 1, 4)), replace=False):
+                codes[int(feature)] = int(rng.integers(0, 3))
+            rule_list.append(rules.RuleSimple(codes, klass))
+        bases.append(base_class(partitions, rule_list))
+    return rules.MasterRuleBase(bases, ['a', 'b', 'c']), X, y, partitions, kind
+
+
+def _pool_problem(fuzzy='t1', seed=0, n_rules=6, empty=False, **options):
+    pool, X, y, _, _ = _pool(fuzzy, seed, empty=empty)
+    options = dict(dict(tolerance=0.01), **options)
+    return es.ExploreRuleBases(X, y, nRules=n_rules, n_classes=3, candidate_rules=pool, **options)
+
+
+def _pool_size(problem):
+    return len(problem.candidate_rules.get_rules())
+
+
+def _by_definition(problem, gene):
+    """The objective of a selection as the problem defined it: the rule base of the selection, scored."""
+    score = problem.fitness_func(problem._construct_ruleBase(gene, problem.fuzzy_type), problem.X, problem.y,
+                                 problem.tolerance, problem.alpha_, problem.beta_,
+                                 precomputed_truth=problem._precomputed_truth)
+    return np.array([1 - score[0], score[1]]) if problem.pareto else 1 - score
+
+
+def _scored(problem, gene):
+    out = {}
+    problem._evaluate(gene.copy(), out)
+    return out['F']
+
+
+def _selections(problem, count, seed):
+    rng = np.random.default_rng(seed)
+    size = _pool_size(problem)
+    genes = [rng.integers(0, size, size=problem.nRules) for _ in range(count)]
+    genes.append(np.full(problem.nRules, 3))                       # one rule, repeated
+    genes.append(np.arange(problem.nRules))                        # the first rules, each once
+    genes.append(np.arange(size)[-problem.nRules:])                # the last ones: only the last class
+    return genes
+
+
+@pytest.mark.parametrize('fuzzy', ['t1', 't2'])
+@pytest.mark.parametrize('settings', [dict(), dict(tolerance=0.0), dict(tolerance=0.03, alpha=0.4, beta=0.7),
+                                      dict(pareto=True), dict(empty=True)])
+def test_a_selection_from_the_pool_scores_as_the_rule_base_of_the_selection(fuzzy, settings, monkeypatch):
+    problem = _pool_problem(fuzzy, seed=3, **settings)
+    assert problem._pool_scorer is not None
+    objects = _Counter(monkeypatch, es, 'score_rulebase')
+    values = set()
+    for gene in _selections(problem, 60, seed=5):
+        before = objects.calls
+        found = _scored(problem, gene)
+        assert objects.calls == before                             # from the table, not through the rule base
+        assert np.array_equal(found, _by_definition(problem, gene))
+        values.add(round(float(np.sum(found)), 9))
+    assert len(values) > 4                                         # the selections are told apart
+
+
+def test_the_pool_is_fired_once_and_a_candidate_fires_nothing(monkeypatch):
+    fired = _Counter(monkeypatch, rules.MasterRuleBase, 'compute_firing_strengths')
+    problem = _pool_problem()
+    assert fired.calls == 1
+    for gene in _selections(problem, 20, seed=1):
+        _scored(problem, gene)
+    assert fired.calls == 1
+    _by_definition(problem, _selections(problem, 1, seed=2)[0])
+    assert fired.calls == 2                                        # the definition fires the rules it builds
+
+
+def test_a_candidate_is_scored_from_the_pool_without_building_its_rule_base(monkeypatch):
+    problem = _pool_problem()
+
+    def refuse(*arguments, **keywords):
+        raise AssertionError('the rule base of the candidate was built')
+    monkeypatch.setattr(es, 'score_rulebase', refuse)
+    monkeypatch.setattr(es.ExploreRuleBases, '_construct_ruleBase', refuse)
+    assert np.isfinite(_scored(problem, np.arange(problem.nRules))).all()
+
+
+@pytest.mark.parametrize('fuzzy', ['t1', 't2'])
+def test_a_pool_above_the_bound_is_scored_through_rule_bases(fuzzy, monkeypatch):
+    sized = _pool_problem(fuzzy)
+    table_bytes = len(sized.X) * _pool_size(sized) * 8 * (2 if fuzzy == 't2' else 1)
+    monkeypatch.setattr(es, 'POOL_TABLE_BYTES', table_bytes)
+    assert _pool_problem(fuzzy)._pool_scorer is not None           # at the bound: a table
+    monkeypatch.setattr(es, 'POOL_TABLE_BYTES', table_bytes - 1)
+    problem = _pool_problem(fuzzy)
+    assert problem._pool_scorer is None                            # above it: none
+    _scores_through_rule_bases(problem, monkeypatch)
+
+
+def _scores_through_rule_bases(problem, monkeypatch):
+    """Every selection is scored through its rule base (once by the problem, once by the definition) and equally."""
+    objects = _Counter(monkeypatch, es, 'score_rulebase')
+    genes = _selections(problem, 4, seed=2)
+    for gene in genes:
+        assert np.array_equal(_scored(problem, gene), _by_definition(problem, gene))
+    assert objects.calls == 2 * len(genes)
+
+
+def test_a_pool_with_a_rule_that_has_modifiers_has_no_table(monkeypatch):
+    problem = _pool_problem()
+    rule = problem.candidate_rules.get_rules()[2]
+    rule.modifiers = np.where(np.asarray(rule.antecedents) >= 0, 1.5, 1.0)
+    assert es._PoolScorer.build(problem) is None
+    problem._pool_scorer = None
+    _scores_through_rule_bases(problem, monkeypatch)
+
+
+def test_a_pool_that_a_rule_base_would_merge_has_no_table(monkeypatch):
+    problem = _pool_problem()
+    first = problem.candidate_rules[0]
+    first.rules.append(first.rules[0])                             # one rule twice: a candidate's rule base keeps one
+    assert es._PoolScorer.build(problem) is None
+    problem._pool_scorer = None
+    _scores_through_rule_bases(problem, monkeypatch)
+
+
+def test_a_replaced_objective_or_construction_or_data_keeps_the_rule_base_route(monkeypatch):
+    seen = []
+
+    def objective(rule_base, X, y, tolerance, alpha=0.0, beta=0.0, precomputed_truth=None):
+        seen.append(len(rule_base.get_rules()))
+        return 0.25
+
+    problem = _pool_problem()
+    problem.fitness_func = objective                               # what ``customized_loss`` does
+    assert _scored(problem, np.arange(problem.nRules)) == 0.75 and seen
+
+    class Subclass(es.ExploreRuleBases):
+        def _construct_ruleBase(self, x, fuzzy_type, ds_mode=0, allow_unknown=False):
+            seen.append('subclass')
+            return super()._construct_ruleBase(x, fuzzy_type, ds_mode, allow_unknown)
+    problem = _pool_problem()
+    problem.__class__ = Subclass
+    seen.clear()
+    _scored(problem, np.arange(problem.nRules))
+    assert seen == ['subclass']
+
+    problem = _pool_problem()
+    construct = problem._construct_ruleBase
+    seen.clear()
+    problem._construct_ruleBase = lambda *arguments, **keywords: (seen.append('instance'),
+                                                                 construct(*arguments, **keywords))[1]
+    _scored(problem, np.arange(problem.nRules))
+    assert seen == ['instance']
+
+    problem = _pool_problem()
+    problem.X = problem.X.copy()                                   # not the data the table was fired on
+    _scores_through_rule_bases(problem, monkeypatch)
+
+
+def test_a_gene_outside_the_pool_is_scored_as_the_rule_base_scores_it(monkeypatch):
+    problem = _pool_problem()
+    gene = np.array([-1, 0, 4, 9, 2, 5])                           # -1 is the last rule of the pool, for a list
+    objects = _Counter(monkeypatch, es, 'score_rulebase')
+    assert np.array_equal(_scored(problem, gene), _by_definition(problem, gene))
+    assert objects.calls == 2
+
+
+@pytest.mark.parametrize('fuzzy', ['t1', 't2'])
+def test_a_fit_on_a_candidate_pool_equals_the_fit_that_scores_rule_bases(fuzzy, monkeypatch):
+    def run(use_table):
+        pool, X, y, partitions, kind = _pool(fuzzy, seed=2)
+        model = evf.BaseFuzzyRulesClassifier(nRules=8, nAnts=2, linguistic_variables=partitions, fuzzy_type=kind,
+                                             random_state=4, patience=None)
+        with monkeypatch.context() as patch:
+            if not use_table:
+                patch.setattr(es._PoolScorer, 'build', classmethod(lambda cls, problem: None))
+            model.fit(X, y, n_gen=6, pop_size=16, candidate_rules=pool)
+        return model, X
+
+    (with_table, X), (without, _) = run(True), run(False)
+    assert with_table.performance == without.performance
+    assert [(rule.antecedents, rule.consequent, rule.score, rule.accuracy)
+            for rule in with_table.rule_base.get_rules()] == \
+           [(rule.antecedents, rule.consequent, rule.score, rule.accuracy) for rule in without.rule_base.get_rules()]
+    assert np.array_equal(with_table.predict(X), without.predict(X))
+    assert np.array_equal(with_table.optimization_result_['X'], without.optimization_result_['X'])
+
+
+def _left_on_rules(problem):
+    """What the scoring left on the rules of the pool: the attributes in the order they were made, and the type and
+    bits of the score and the accuracy."""
+    left = []
+    for rule in problem.candidate_rules.get_rules():
+        entry = [tuple(vars(rule))]
+        for name in ('score', 'accuracy'):
+            value = getattr(rule, name, None)
+            entry.append((name, type(value).__name__, None if value is None else float(value).hex()))
+        left.append(tuple(entry))
+    return left
+
+
+@pytest.mark.parametrize('fuzzy', ['t1', 't2'])
+@pytest.mark.parametrize('tolerance', [0.0, 0.03])
+def test_scoring_from_the_pool_leaves_on_its_rules_what_scoring_their_rule_base_leaves(fuzzy, tolerance):
+    fast, slow = (_pool_problem(fuzzy, seed=3, tolerance=tolerance) for _ in range(2))
+    slow._pool_scorer = None
+    assert fast._pool_scorer is not None
+    for gene in _selections(fast, 25, seed=7):
+        assert np.array_equal(_scored(fast, gene), _scored(slow, gene))
+        assert _left_on_rules(fast) == _left_on_rules(slow)
+    assert any(entry[1][2] is not None for entry in _left_on_rules(fast))       # rules were scored
+
+
+@pytest.mark.parametrize('fuzzy', ['t1', 't2'])
+def test_the_scorer_is_given_the_rules_of_the_rule_base_in_its_order(fuzzy, monkeypatch):
+    problem = _pool_problem(fuzzy, seed=4)
+    given = []
+    for name in ('score_candidate_rule_major', 'score_firing'):
+        original = getattr(es.arrfit, name)
+
+        def spy(decoded, *arguments, _original=original, **keywords):
+            given.append((decoded.consequents.tolist(), decoded.antecedents.counts.tolist()))
+            return _original(decoded, *arguments, **keywords)
+        monkeypatch.setattr(es.arrfit, name, spy)
+    for gene in _selections(problem, 30, seed=9):
+        given.clear()
+        _scored(problem, gene)
+        rule_base = problem._construct_ruleBase(gene, problem.fuzzy_type)
+        assert given == [(rule_base.get_consequents(),
+                          [rules.rule_length(rule) for rule in rule_base.get_rules()])]
