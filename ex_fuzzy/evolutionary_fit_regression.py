@@ -1130,7 +1130,10 @@ class FitRuleBaseRegression(Problem):
 
     def _torch_rule_terms(self, population, torch):
         """Decode a population into rule/feature term matrices on the GPU."""
-        population = torch.round(population).long()
+        return self._torch_terms_of_rounded(torch.round(population).long(), torch)
+
+    def _torch_terms_of_rounded(self, population, torch):
+        """:meth:`_torch_rule_terms` for a population that is rounded and integer already."""
         population_size = population.shape[0]
         n_features = self.X.shape[1]
         slot_count = self.nRules * self.nAnts
@@ -1170,9 +1173,12 @@ class FitRuleBaseRegression(Problem):
         other slots hold feature and code 0).  The same rules as
         :meth:`_torch_rule_terms`, as :func:`_slot_conditions` decodes them.
         """
+        return self._torch_conditions_of_rounded(torch.round(population).long(), torch)
+
+    def _torch_conditions_of_rounded(self, population, torch):
+        """:meth:`_torch_rule_conditions` for a population that is rounded and integer already."""
         from ._torch_fitness import _condition_slots
 
-        population = torch.round(population).long()
         population_size = population.shape[0]
         n_features = self.X.shape[1]
         slot_count = self.nRules * self.nAnts
@@ -1195,8 +1201,11 @@ class FitRuleBaseRegression(Problem):
         cached = self._torch_tensor_cache.get(cache_key)
         if cached is None:
             cached = {
+                # (features, terms + 1, samples): a sample chunk of a (feature, term) row is contiguous, and this
+                # replaces the (samples, features, terms + 1) tensor, so the device holds the same number of bytes.
                 "membership": torch.as_tensor(
-                    np.ascontiguousarray(self._membership_array), dtype=torch.float32, device=device
+                    self._membership_table.reshape(self.X.shape[1], self._table_stride, -1),
+                    dtype=torch.float32, device=device,
                 ),
                 "target": torch.as_tensor(
                     self.y, dtype=torch.float32, device=device
@@ -1305,10 +1314,11 @@ class FitRuleBaseRegression(Problem):
             population_end = min(
                 population_start + population_batch_size, population.shape[0]
             )
-            batch = torch.round(population[population_start:population_end]).long()
+            batch = torch.round(population[population_start:population_end]).long()  # rounded once, here
             batch_size = batch.shape[0]
-            kept, slot_features, slot_codes = self._torch_rule_conditions(batch, torch)
-            active_rules = kept.any(dim=2)
+            if sparse or self.unique_antecedents:
+                kept, slot_features, slot_codes = self._torch_conditions_of_rounded(batch, torch)
+                active_rules = kept.any(dim=2)
             if self.unique_antecedents:
                 # Equal rules have equal condition rows: a sort finds the repeats.
                 from ._torch_fitness import _repeated_rules
@@ -1320,21 +1330,23 @@ class FitRuleBaseRegression(Problem):
             if sparse:
                 slot_codes = torch.where(kept, slot_codes, self._dont_care)
             else:
-                rule_terms = self._torch_rule_terms(batch, torch)
+                rule_terms = self._torch_terms_of_rounded(batch, torch)
+                if not self.unique_antecedents:
+                    # A rule has a condition exactly when one of its slots is valid, and a valid term is never
+                    # the don't-care code (it is below the largest term count): the dense terms say it too.
+                    active_rules = (rule_terms != self._dont_care).any(dim=2)
                 expanded_features = feature_indices.expand(
                     batch_size, self.nRules, self.X.shape[1]
                 )
 
             consequent_start = 2 * self.nRules * self.nAnts
             if self.consequent_type == "fuzzy":
-                consequent_indices = torch.round(
-                    batch[:, consequent_start : consequent_start + self.nRules]
-                ).long().clamp(0, self.n_output_lvs - 1)
+                consequent_indices = batch[:, consequent_start : consequent_start + self.nRules].clamp(
+                    0, self.n_output_lvs - 1
+                )
                 output_curves = self._torch_output_curves(batch, universe, torch)
             else:
-                encoded = torch.round(
-                    batch[:, consequent_start : consequent_start + self.nRules]
-                ).clamp(0, 100).float()
+                encoded = batch[:, consequent_start : consequent_start + self.nRules].clamp(0, 100).float()
                 consequents = self.y_min + (encoded / 100.0) * self.y_range
                 active_min = torch.where(
                     active_rules, consequents, torch.full_like(consequents, torch.inf)
@@ -1344,10 +1356,13 @@ class FitRuleBaseRegression(Problem):
                 ).max(dim=1).values
 
             residual_ss = torch.zeros(batch_size, dtype=torch.float32, device=device)
-            constant_target_match = torch.ones(batch_size, dtype=torch.bool, device=device)
+            # Only a constant target reads whether the prediction matches it.
+            constant_target_match = (
+                torch.ones(batch_size, dtype=torch.bool, device=device) if self._target_ss <= 0 else None
+            )
             for sample_start in range(0, self.X.shape[0], sample_batch_size):
                 sample_end = min(sample_start + sample_batch_size, self.X.shape[0])
-                membership_slice = membership[sample_start:sample_end].permute(1, 2, 0)
+                membership_slice = membership[:, :, sample_start:sample_end]
                 if sparse:
                     # One condition slot at a time, in feature order; empty
                     # slots read the don't-care column of ones.
@@ -1403,9 +1418,10 @@ class FitRuleBaseRegression(Problem):
 
                 expected = target[sample_start:sample_end].unsqueeze(0)
                 residual_ss += ((prediction - expected) ** 2).sum(dim=1)
-                constant_target_match &= torch.isclose(
-                    prediction, expected, rtol=1e-5, atol=1e-8
-                ).all(dim=1)
+                if constant_target_match is not None:
+                    constant_target_match &= torch.isclose(
+                        prediction, expected, rtol=1e-5, atol=1e-8
+                    ).all(dim=1)
 
             if self._target_ss <= 0:
                 r_squared = constant_target_match.float()

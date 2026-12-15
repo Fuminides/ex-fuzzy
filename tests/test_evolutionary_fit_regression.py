@@ -1592,3 +1592,98 @@ class TestPredictGathersItsFiring:
                 call(X[:, :3])
             with pytest.raises(ValueError, match="two-dimensional"):
                 call(X[0])
+
+
+class TestTorchObjectiveSkipsWorkItDoesNotUse:
+    """The PyTorch objective: no unused comparison, one decode per route, one rounding, a contiguous gather source."""
+
+    @staticmethod
+    def _problem(n=60, n_features=6, y=None, **kwargs):
+        rng = np.random.default_rng(n + n_features)
+        X = rng.uniform(size=(n, n_features))
+        target = X[:, 0] + np.sin(4 * X[:, 1]) if y is None else y
+        return evr.FitRuleBaseRegression(X, target, 9, 3, _partitions(X), **kwargs)
+
+    @staticmethod
+    def _population(problem, size=24, seed=0):
+        rng = np.random.default_rng(seed)
+        slots = problem.nRules * problem.nAnts
+        population = rng.integers(problem.xl.astype(int) - 2, problem.xu.astype(int) + 3, size=(size, problem.n_var))
+        population[:, slots:2 * slots][rng.random((size, slots)) < 0.5] = -1
+        population[0, slots:2 * slots] = -1  # no condition at all
+        return population.astype(float) + np.where(rng.random(population.shape) < 0.1, 0.4, 0.0)
+
+    @pytest.mark.parametrize("kwargs", [{}, {"ordinal_conditions": True}, {"rule_format": "sparse"}])
+    def test_the_dense_terms_name_the_rules_with_a_condition_as_the_decoded_conditions_do(self, kwargs):
+        torch = pytest.importorskip("torch")
+        problem = self._problem(**kwargs)
+        population = torch.as_tensor(self._population(problem))
+        terms = problem._torch_rule_terms(population, torch)
+        kept, _, _ = problem._torch_rule_conditions(population, torch)
+        assert torch.equal((terms != problem._dont_care).any(dim=2), kept.any(dim=2))
+        assert not (terms != problem._dont_care).any(dim=2)[0].any()
+
+    def test_the_decoders_of_rounded_genes_are_the_rounding_decoders_without_the_rounding(self):
+        torch = pytest.importorskip("torch")
+        problem = self._problem()
+        population = torch.as_tensor(self._population(problem))
+        rounded = torch.round(population).long()
+        assert torch.equal(problem._torch_rule_terms(population, torch), problem._torch_terms_of_rounded(rounded, torch))
+        for found, expected in zip(problem._torch_rule_conditions(population, torch),
+                                   problem._torch_conditions_of_rounded(rounded, torch)):
+            assert torch.equal(found, expected)
+
+    @pytest.mark.parametrize("rule_format", ["dense", "sparse"])
+    @pytest.mark.parametrize("consequent_type", ["crisp", "fuzzy"])
+    def test_the_batch_is_rounded_once_per_population_batch(self, monkeypatch, rule_format, consequent_type):
+        torch = pytest.importorskip("torch")
+        problem = self._problem(rule_format=rule_format, consequent_type=consequent_type)
+        population = torch.as_tensor(self._population(problem))
+        calls = []
+        original = torch.round
+        monkeypatch.setattr(torch, "round", lambda *a, **k: calls.append(1) or original(*a, **k))
+        problem._evaluate_torch_population(population, device="cpu", population_batch_size=8)
+        # One rounding per batch, and the output curves of a fuzzy consequent round their own breakpoints.
+        assert len(calls) == 3 * (2 if consequent_type == "fuzzy" else 1)
+
+    def test_the_membership_tensor_holds_the_same_values_with_samples_last(self):
+        torch = pytest.importorskip("torch")
+        problem = self._problem(n=50)
+        tensor = problem._torch_tensors(torch.device("cpu"), torch)["membership"]
+        n_samples, n_features, stride = 50, 6, problem._table_stride
+        before = torch.as_tensor(np.ascontiguousarray(problem._membership_array), dtype=torch.float32)
+        assert before.shape == (n_samples, n_features, stride)
+        assert tensor.shape == (n_features, stride, n_samples) and tensor.is_contiguous()
+        assert tensor.numel() * tensor.element_size() == before.numel() * before.element_size()
+        assert torch.equal(tensor, before.permute(1, 2, 0))
+        # A chunk of samples is a window of each row, and gathers the values of the chunk's samples.
+        features, terms = torch.randint(0, n_features, (7, 5)), torch.randint(0, stride, (7, 5))
+        assert torch.equal(tensor[:, :, 10:33][features, terms], before[10:33].permute(1, 2, 0)[features, terms])
+
+    def test_the_match_with_a_constant_target_is_compared_only_for_a_constant_target(self, monkeypatch):
+        torch = pytest.importorskip("torch")
+        calls = []
+        original = torch.isclose
+        monkeypatch.setattr(torch, "isclose", lambda *a, **k: calls.append(1) or original(*a, **k))
+        varying = self._problem()
+        varying._evaluate_torch_population(torch.as_tensor(self._population(varying)), device="cpu",
+                                           sample_batch_size=25)
+        assert calls == []
+
+        constant = self._problem(y=np.full(60, 4.0))
+        scores = constant._evaluate_torch_population(torch.as_tensor(self._population(constant)), device="cpu",
+                                                     sample_batch_size=25)
+        assert len(calls) == 3  # three chunks of samples, one batch
+        assert torch.equal(scores, -torch.ones(24))
+
+    @pytest.mark.parametrize("rule_format", ["dense", "sparse"])
+    def test_chunks_of_any_size_score_the_same_candidates(self, rule_format):
+        torch = pytest.importorskip("torch")
+        problem = self._problem(rule_format=rule_format, unique_antecedents=True)
+        population = torch.as_tensor(self._population(problem))
+        whole = problem._evaluate_torch_population(population, device="cpu")
+        for batch, chunk in ((1, None), (5, 11), (24, 60)):
+            chunked = problem._evaluate_torch_population(
+                population, device="cpu", population_batch_size=batch, sample_batch_size=chunk
+            )
+            np.testing.assert_allclose(chunked.numpy(), whole.numpy(), rtol=1e-5, atol=1e-6)
