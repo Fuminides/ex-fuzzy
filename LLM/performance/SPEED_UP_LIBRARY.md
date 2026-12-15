@@ -424,18 +424,18 @@ log), *decision* (waits for the maintainer).
 | [REG-29](speedup_audit/regression.md) | bit-identical | measured | pandas is imported for one optional `pd.Series` | open |
 | [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | done (with GA-13) |
 | [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | done (with GA-13) |
-| [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | open |
+| [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | done |
 | [RULES-04](speedup_audit/rules_sets.md) | bit-identical | measured | Finalization fuzzifies every feature although the rules use a few | open |
-| [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | open |
-| [RULES-06](speedup_audit/rules_sets.md) | bit-identical | measured | Rule text rebuilds the list of all term names for every condition | open |
-| [RULES-07](speedup_audit/rules_sets.md) | bit-identical | measured | `_winning_rules` reads the association matrix twice | open |
+| [RULES-05](speedup_audit/rules_sets.md) | bit-identical | measured | `R x d` Python scans of the antecedents on every inference call | exact, not faster: dropped |
+| [RULES-06](speedup_audit/rules_sets.md) | bit-identical | measured | Rule text rebuilds the list of all term names for every condition | done |
+| [RULES-07](speedup_audit/rules_sets.md) | bit-identical | measured | `_winning_rules` reads the association matrix twice | exact, not faster: dropped (at most 1.9% of a predict) |
 | [RULES-08](speedup_audit/rules_sets.md) | bit-identical | measured | A deep copy of a `MasterRuleBase` stops sharing memberships between its rule bases | open |
 | [RULES-09](speedup_audit/rules_sets.md) | bit-identical | measured | Rule identity and duplicate removal cost `O(R x d)` for sparse rules | open |
 | [RULES-10](speedup_audit/rules_sets.md) | bit-identical | code reading | Crisp rule bases multiply 0.0/1.0 floats (unmeasured) | open |
 | [RULES-11](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Complexity traps and small wastes on cold paths | open (no change proposed) |
-| [SETS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `trapezoidal_membership` allocates six arrays per call | open |
-| [SETS-02](speedup_audit/rules_sets.md) | bit-identical | measured | `_term_memberships` clips to the domain and stacks on every call | open |
-| [SETS-03](speedup_audit/rules_sets.md) | bit-identical | measured | Interval variables rebuild their bound arrays and compare every term on every call | open |
+| [SETS-01](speedup_audit/rules_sets.md) | bit-identical | measured | `trapezoidal_membership` allocates six arrays per call | done |
+| [SETS-02](speedup_audit/rules_sets.md) | bit-identical | measured | `_term_memberships` clips to the domain and stacks on every call | done |
+| [SETS-03](speedup_audit/rules_sets.md) | bit-identical | measured | Interval variables rebuild their bound arrays and compare every term on every call | exact, not faster on model routes: dropped |
 | [SETS-04](speedup_audit/rules_sets.md) | bit-identical | measured | `pandas` is imported for three `isinstance` checks | open |
 | [SETS-05](speedup_audit/rules_sets.md) | none (no change proposed) | code reading | Per-call overheads of interval Type-2, categorical-on-Series and product sets | open (no change proposed) |
 | [SETS-06](speedup_audit/rules_sets.md) | bit-identical | code reading | General Type-2 sets: per-alpha loops and repeated secondary memberships | open |
@@ -596,6 +596,11 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-14 | FERL-15 | dff3b57 | `ferl3_identity.py` against a8aa72f: 348 cases in 64 slices, all identical; `fit_with_pruning` 22 of 22; ten test files. | `predict_proba` 1.52x to 3.66x by mode and tree, `predict_ds` 1.28x to 1.64x, leaf matrix 1.34x to 1.47x (20,000 rows); 200 rows 1.58x to 2.59x. |
 | 2026-12-14 | FERL-24 (lookup) | 72af962 | As FERL-15. | 3.7 of 35 microseconds per Cython candidate call removed: at most 3% of a fit (20,133 calls in 2.4 s); a 7.8 s fit measured 1.00x; implementer-reported 1.11x. |
 | 2026-12-14 | FERL-14, FERL-17 | not committed | Exact (snapshots `32-FERL-14`, `35-FERL-17`). | Implementer-reported 1.01x to 1.03x and 1.00x to 1.02x: dropped. FERL-14's only sizeable saving (no membership table of the fixed sets in learned mode) would change a test that pins one table build per learned fit. |
+| 2026-12-15 | SETS-01 | ceff870 | `inference_identity.py` against 27242fd on HEAD plus the commit: 565 cases, 54,469 comparisons, 0 differences; the brief's test files. | `trapezoidal_membership` 1.2x on 1,000 values, 1.07x on 40,000, 1.36x to 1.49x on a million. |
+| 2026-12-15 | SETS-02 | 21c8b7d | As SETS-01. | `_term_memberships` over SETS-01: 1.05x to 1.08x on 1,000 values, 1.12x to 1.40x on 5,000, 1.51x to 1.65x on 40,000. |
+| 2026-12-15 | RULES-03 | 6cd3f5a | As SETS-01. | 30-rule bases: T1 dense 1.7x to 2.0x (5,000 x 20), 1.0x (500 x 1,700); T1 sparse 2.9x to 3.9x, 1.2x to 1.3x; IT2 dense 6.6x to 9.5x, 36x to 40x; IT2 sparse 2.2x to 2.9x, 1.3x to 1.4x. Imports, router off: firing 1.8x to 2.4x (20,000 rows), 1.2x to 1.3x (60); predict 1.7x to 2.3x. |
+| 2026-12-15 | RULES-06 | d02dd49 | As SETS-01. | `antecedent_text` 1.6x to 2.9x (tree of 400 leaves), 7.2x to 8.2x (forest of 1,600 rules); `print_rules` 1.4x to 2.1x and 3.2x to 3.5x. |
+| 2026-12-15 | SETS-03, RULES-07, RULES-05 | not committed | Exact (snapshots `03-SETS-03`, `06-RULES-07`, `05-RULES-05`; 565 cases each). | SETS-03 1.00x on model routes (and a global cache with an edit hook on `intervalFS`); RULES-07 at most 1.9% of a predict (`rules05`/`rules07` bounds in `verify/`); RULES-05 alone, i04 against i05 in one process: 0.82x to 0.87x on a forest of 1,600 rules at 60 rows, 1.00x elsewhere, 1.12x to 1.34x only on 1,700 features. All dropped. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:

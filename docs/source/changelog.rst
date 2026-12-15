@@ -125,6 +125,19 @@ Performance
     0.95 to 0.97 times on 3,000 rows with 60 rules and 5 output sets. Timings on idle cores are pending.
   - The class attribute ``condition_gather_elements`` and the method ``_gathers_conditions`` of the regression
     problem are removed: the objective has one gather.
+- **Inference**: memberships, firing strengths, predictions and rule text are identical to the bit, for
+  Type-1 and interval Type-2 rule bases, dense, sparse and mixed, and for imported trees and forests:
+
+  - Type-1 and interval Type-2 rule bases fire through one product of condition rows, left to right in
+    feature order as before, each (feature, term) row read once for all the rules that use it. With 30 rules,
+    Type-1 bases fire 1.7 to 3.9 times faster on 5,000 x 20 (1.0 to 1.3 on 500 x 1,700), interval Type-2
+    bases 2.2 to 9.5 times (36 to 40 for dense rules on 1,700 features); imported trees and forests fire 1.8
+    to 2.4 times faster on 20,000 rows when their leaf router is off.
+  - The trapezoid membership writes its steps into two buffers (1.07 to 1.49 times faster), and a variable
+    of plain trapezoids writes its terms into one table (a further 1.05 to 1.65).
+  - A rule's text reads only the condition it names: printing the rules of an imported forest is 3.2 to 3.5
+    times faster, of a tree 1.4 to 2.1.
+  - Measured in CPU time at background priority; timings on idle cores are pending.
 - **Evaluation and statistics** (``eval_rules``, ``permutation_test``, ``bootstrapping_test``,
   ``pattern_stability``, ``conformal``, ``persistence``, ``vis_rules``, ``eval_tools``). Every result, the
   attributes left on the rules and the draws of the random generators are identical to the bit:
