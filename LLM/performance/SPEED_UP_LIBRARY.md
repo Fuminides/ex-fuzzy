@@ -403,8 +403,8 @@ log), *decision* (waits for the maintainer).
 | [REG-07](speedup_audit/regression.md) | bit-identical / rounding-only | measured | the `firing[covered]` copy before the product | open; part needs a decision |
 | [REG-08](speedup_audit/regression.md) | bit-identical | measured | clip the quotient before the masked assignment | exact, not faster: dropped |
 | [REG-09](speedup_audit/regression.md) | bit-identical | measured | repeated-rule detection for `unique_antecedents` from row keys | done |
-| [REG-10](speedup_audit/regression.md) | bit-identical | measured, code reading | `predict` validates X three times and walks the rules in Python | open |
-| [REG-11](speedup_audit/regression.md) | bit-identical | code reading | the PyTorch objective does work it does not use (code reading only) | open |
+| [REG-10](speedup_audit/regression.md) | bit-identical | measured, code reading | `predict` validates X three times and walks the rules in Python | done |
+| [REG-11](speedup_audit/regression.md) | bit-identical | code reading | the PyTorch objective does work it does not use (code reading only) | done |
 | [REG-12](speedup_audit/regression.md) | bit-identical | code reading | independent candidates on threads | open |
 | [REG-13](speedup_audit/regression.md) | bit-identical | measured | Mamdani output curves: one Python call per output set per candidate | exact, not faster: dropped |
 | [REG-14](speedup_audit/regression.md) | bit-identical | code reading | candidates without an active rule (A09) | exact, not faster: dropped |
@@ -418,11 +418,11 @@ log), *decision* (waits for the maintainer).
 | [REG-22](speedup_audit/regression.md) | bit-identical | measured | winning-rule pruning computes the firing twice and scores a model nobody reads | open |
 | [REG-23](speedup_audit/regression.md) | bit-identical / method change | measured | `consequent_centroid_r` / `_l` do not terminate on ordinary rule bases (hang; recorded, not fixed) | fixed |
 | [REG-24](speedup_audit/regression.md) | rounding-only | measured | one Python call of `consequent_centroid` per sample | decision |
-| [REG-25](speedup_audit/regression.md) | bit-identical | measured | the switch point of `compute_centroid_t2_l` / `_r` by comparison of the whole grid | open |
+| [REG-25](speedup_audit/regression.md) | bit-identical | measured | the switch point of `compute_centroid_t2_l` / `_r` by comparison of the whole grid | done (the closed form had replaced the search; the shared work is done once) |
 | [REG-26](speedup_audit/regression.md) | method change | code reading | the centroid grid length depends on the unit of the consequent (complexity trap) | decision |
-| [REG-27](speedup_audit/regression.md) | bit-identical | measured | every step converts the connections and builds a `pd.Series` that the loops discard | open |
-| [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `study_attractors_FCM` simulates the initial states one at a time | open; part needs a decision |
-| [REG-29](speedup_audit/regression.md) | bit-identical | measured | pandas is imported for one optional `pd.Series` | open |
+| [REG-27](speedup_audit/regression.md) | bit-identical | measured | every step converts the connections and builds a `pd.Series` that the loops discard | done |
+| [REG-28](speedup_audit/regression.md) | bit-identical / rounding-only | measured | `study_attractors_FCM` simulates the initial states one at a time | exact part not faster: dropped; the batched product needs a decision |
+| [REG-29](speedup_audit/regression.md) | bit-identical | measured | pandas is imported for one optional `pd.Series` | done |
 | [RULES-01](speedup_audit/rules_sets.md) | bit-identical | measured | Fire the genetic search's candidates with slot-by-slot products instead of pack + take + prod | done (with GA-13) |
 | [RULES-02](speedup_audit/rules_sets.md) | bit-identical | measured | Fuzzify only the (feature, term) pairs a candidate's rules read, not every term of every used feature | done (with GA-13) |
 | [RULES-03](speedup_audit/rules_sets.md) | bit-identical | measured | One slot-product kernel for inference; today dense rules loop in Python and sparse rules pay more | done |
@@ -459,8 +459,8 @@ log), *decision* (waits for the maintainer).
 | [PROT-11](speedup_audit/protocol.md) | bit-identical | code reading | the stability comparison is O(n x R_a x R_b) per pair of fits over dense firing matrices kept for every fit | done |
 | [IMP-01](speedup_audit/protocol.md) | bit-identical | measured | every public method prepares the inputs and fires the rules on its own; nothing computed can be handed in | done (with PROT-01), except `surrogate_fidelity` |
 | [IMP-02](speedup_audit/protocol.md) | bit-identical | measured | an imported tree is evaluated as R independent rules into an n x R float64 matrix, where a walk gives the leaf of each sample | done |
-| [IMP-03](speedup_audit/protocol.md) | bit-identical | measured | the rule form of a fuzzy tree evaluates every shared test once per term that contains it | open |
-| [IMP-04](speedup_audit/protocol.md) | bit-identical | measured | a one-vs-rest model fires every member for each of `predict`, `predict_proba` and `rule_importance`, beside the union rule base | open |
+| [IMP-03](speedup_audit/protocol.md) | bit-identical | measured | the rule form of a fuzzy tree evaluates every shared test once per term that contains it | done |
+| [IMP-04](speedup_audit/protocol.md) | bit-identical | measured | a one-vs-rest model fires every member for each of `predict`, `predict_proba` and `rule_importance`, beside the union rule base | done for crisp members (linguistic members fire the union) |
 | [IMP-05](speedup_audit/protocol.md) | bit-identical | measured | the rule format is chosen for memory only; on wide data dense rules cost R x d Python operations in every firing, import, size count and save | done |
 | [IMP-06](speedup_audit/protocol.md) | bit-identical | measured | save and load write and parse a code per feature for dense rules, and a one-vs-rest model is serialised twice | done |
 | [IMP-07](speedup_audit/protocol.md) | bit-identical | measured | `as_rule_classifier` rebuilds the rule form on every call, and the fuzzy importers key their terms by formatted text | (a) done; (b), keeping the rule form between calls, open |
@@ -634,10 +634,22 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | MINE-12, -13, -14 | 3b63eaf | 762 cases (evidence, ferl, deep), products formed whole and node by node. | 300 rows, 1,000 nodes: incremental 7.52x, incremental_local 7.47x, hybrid 5.06x, mixture 13.14x, cautious 1.35x (medians); 5,000 rows: Dempster 3.00x, hybrid 3.84x; Dempster below 2**20 elements 0.94x to 1.03x (the same arithmetic). |
 | 2026-12-15 | DEEP-08, -09, -11 | c90a965 | 42 cases (deep). | 3,000 x 8: `predict_credal` 5.21x, `predict_set` 5.42x, `predict_ds` 5.39x, `firing_strength` 3.85x (medians); `predict_proba` 1.05x (unchanged path). |
 | 2026-12-15 | DEEP-05 (d) | 359417c | `deep_identity.py`: 340 whole fits (to 40,000 rows, one class); `mine3_identity.py` on the whole wave: all identical. 21 mutations of the wave: 17 caught, two equivalent, two caught by tests added in 3e0c0b0. | Fits 1.43x (20,000 x 6), 1.15x (60,000 x 6), 1.10x (3,000 x 8), 1.07x (CCI), 1.06x (300 x 5), medians. Whole wave: mining 7.50x, `RuleMineClassifier` 4.99x, hybrid evidence 5.28x, `predict_ds` 6.39x, DeepFERL fit 1.42x. |
+| 2026-12-15 | REG-10 | 4ff2be8 | `reg3_identity.py reg10` against d0b099f on HEAD plus the commit: 105 cases (29 fits, 29 chromosome families, 46 hand-built rule bases, errors on 10 bad inputs). | `predict` 1.31x (one row) to 1.97x (100,000 rows), 1.78x with 100 rules of 6 conditions, fuzzy consequents 1.11x and 1.33x, sparse rules 1.15x (medians; the A/A pair 0.91x to 1.10x). |
+| 2026-12-15 | REG-11 | 5c686c9 | 47 cases (40 objective cases in 4 chunkings, float32 and float64, bytes on CPU tensors; 7 seeded evox fits). | Objective 1.20x to 1.49x on nine shapes. |
+| 2026-12-15 | REG-25 | a6f5730 | 225 cases (grids of 1 to 200,000 points, ties, flat, NaN and infinities, unsorted and descending grids, six RuleBaseT2 seeds). 27242fd differs or hangs on 361 of them (REG-18, REG-23). | `compute_centroid_iv` 1.18x to 1.48x, RuleBaseT2 construction 1.21x to 1.47x, `consequent_centroid` 1.09x; one end point 0.95x to 1.13x. |
+| 2026-12-15 | REG-27 | 8f9c24d | 36 maps, the change equal to d0b099f and to 27242fd. | Maps over a DataFrame 22.6x to 31.1x, over arrays 0.99x to 1.25x. |
+| 2026-12-15 | REG-29 | 92fa9ad | The wave on HEAD plus the last snapshot: 413 cases; whole suite 4,092 passed (the 3 timing tests of `test_equal_time_benchmark` fail as on HEAD); 15 mutations of the wave, all caught. | `import ex_fuzzy.cognitive_maps` 5.5x (1.48 s to 0.27 s of CPU, fresh interpreters). |
+| 2026-12-15 | REG-28 | not committed | The draws of all initial states at once equal the per-state draws (4,800 settings). | 1.00x to 1.02x: dropped. |
+| 2026-12-15 | IMP-03 | d03e272 | `imp2_identity.py fuzzy`: 235 cases. | Rule form of a DeepFERL of depth 12, 10,000 rows: firing 1.81x, `predict_proba` 1.73x; FERL rule forms 0.97x to 1.07x (A/A 0.98x to 1.02x). |
+| 2026-12-15 | IMP-04 | ba1cb29 | `imp2_identity.py fuzzy ovr` 812 cases, `imp_identity.py exact` 276, `prot2_identity.py` 3,615 of 3,630 (the 15 differences of HEAD); 10 mutations: 8 caught, 2 cannot change a result. | `rule_report` 1.17x (trees, 3 classes), 1.31x (5 classes), 1.13x (RuleFit), boosted rules 0.90x median and 1.04x minimum (noise); `rule_evidence` 1.07x to 1.15x. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:
 
+- REG-25: the iterative switch-point search the finding describes had already been replaced by a closed form
+  (`_switch_point_bound`, with the REG-23 repair); what remained was to do the work both end points share once.
+- IMP-04: within a protocol call the members were already fired once (PROT-01); what remained was the union's own
+  firing. `test_rule_protocol.py`'s count of firings in a one-vs-rest report drops by one.
 - Mining wave: the timings of memory-bound calls on the efficiency cores while the grid ran differed by up to 15%
   between two runs of the same code (MINE-15's first 0.79x was such a run, on a shape where its budget never
   binds). The wave's lines were taken again one at a time, in CPU time and shuffled order, with medians.
@@ -721,7 +733,7 @@ Notes on the log:
   alignment and some BLAS builds round differently for it, so each block is copied before the product; and a
   `firing=` matrix that is column-major or cut out of a larger array did change a report in its last digits until
   it was made row-major and contiguous on entry.
-- IMP-04 (one-vs-rest members fired once) and the `surrogate_fidelity` part of IMP-01 were not done in this round.
+- The `surrogate_fidelity` part of IMP-01 was not done in this round. IMP-04 was done in a later one.
 - `tests/test_anytime_search.py::test_a_time_limit_stops_the_search_after_the_generation_that_crosses_it` fails at
   background priority under load on every version (one generation fits in its 0.4 s): rerun with the harness
   timing tests on idle cores.
