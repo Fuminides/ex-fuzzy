@@ -460,13 +460,13 @@ log), *decision* (waits for the maintainer).
 | [IMP-02](speedup_audit/protocol.md) | bit-identical | measured | an imported tree is evaluated as R independent rules into an n x R float64 matrix, where a walk gives the leaf of each sample | done |
 | [IMP-03](speedup_audit/protocol.md) | bit-identical | measured | the rule form of a fuzzy tree evaluates every shared test once per term that contains it | open |
 | [IMP-04](speedup_audit/protocol.md) | bit-identical | measured | a one-vs-rest model fires every member for each of `predict`, `predict_proba` and `rule_importance`, beside the union rule base | open |
-| [IMP-05](speedup_audit/protocol.md) | bit-identical | measured | the rule format is chosen for memory only; on wide data dense rules cost R x d Python operations in every firing, import, size count and save | open |
-| [IMP-06](speedup_audit/protocol.md) | bit-identical | measured | save and load write and parse a code per feature for dense rules, and a one-vs-rest model is serialised twice | open |
-| [IMP-07](speedup_audit/protocol.md) | bit-identical | measured | `as_rule_classifier` rebuilds the rule form on every call, and the fuzzy importers key their terms by formatted text | open |
-| [IMP-08](speedup_audit/protocol.md) | bit-identical | code reading | `predict_proba` of a winning-rule model without rule distributions copies the columns of each class | open |
-| [IMP-09](speedup_audit/protocol.md) | bit-identical | code reading | snapping recomputes a variable's memberships for each distinct interval, though they do not depend on it | open |
-| [IMP-10](speedup_audit/protocol.md) | bit-identical | measured | small per-rule and per-tree overheads of the exact importers | open |
-| [ADAPT-01](speedup_audit/protocol.md) | bit-identical | measured, code reading | per-test and per-condition overheads of the importers | open |
+| [IMP-05](speedup_audit/protocol.md) | bit-identical | measured | the rule format is chosen for memory only; on wide data dense rules cost R x d Python operations in every firing, import, size count and save | done |
+| [IMP-06](speedup_audit/protocol.md) | bit-identical | measured | save and load write and parse a code per feature for dense rules, and a one-vs-rest model is serialised twice | done |
+| [IMP-07](speedup_audit/protocol.md) | bit-identical | measured | `as_rule_classifier` rebuilds the rule form on every call, and the fuzzy importers key their terms by formatted text | (a) done; (b), keeping the rule form between calls, open |
+| [IMP-08](speedup_audit/protocol.md) | bit-identical | code reading | `predict_proba` of a winning-rule model without rule distributions copies the columns of each class | exact, not faster: dropped |
+| [IMP-09](speedup_audit/protocol.md) | bit-identical | code reading | snapping recomputes a variable's memberships for each distinct interval, though they do not depend on it | done |
+| [IMP-10](speedup_audit/protocol.md) | bit-identical | measured | small per-rule and per-tree overheads of the exact importers | done |
+| [ADAPT-01](speedup_audit/protocol.md) | bit-identical | measured, code reading | per-test and per-condition overheads of the importers | exact, not faster on whole imports: dropped |
 | [EVAL-01](speedup_audit/evaluation.md) | bit-identical | measured | support and confidence are reduced 6 times per finalization; once is enough | done (survivors' weights kept for Type-1 only) |
 | [EVAL-02](speedup_audit/evaluation.md) | bit-identical | measured | per-rule accuracy calls sklearn once per rule and computes the winners twice | done |
 | [EVAL-03](speedup_audit/evaluation.md) | bit-identical | measured | finalization fires the rule base 3 times and copies X; 1 firing is enough | the copy of X and one firing done (GA-06); handing the survivors' firing to the scope exact, 1.01x to 1.02x: dropped |
@@ -615,6 +615,12 @@ means background priority on a loaded machine, provisional until measured on idl
 | 2026-12-15 | EVAL-01 | 3aea1ca | 65 cases; survivors' weights bit-equal on 400 random Type-1 rule bases up to n = 9,001 (Type-2: 1 of 338 differs at n = 8,193, so it is weighted again). | 1.05x to 1.09x per finalisation. |
 | 2026-12-15 | EVAL-02 | db2fdaf | 1,800 evaluator runs old against new, the fit groups; on the wave's last state `eval_verify` against d0b099f (1,121 cases), `ga_verify`, `ga_identity` (139), `ga2_identity` (60), inference fits: all identical. | Per finalisation 2.77x (credit-g), 1.50x (heloc), 1.26x (wide); whole anytime fit on credit-g with the wave 1.33x. |
 | 2026-12-15 | EVAL-03 (seeding), EVAL-04, EVAL-08 | not committed | Exact (snapshots `65-EVAL-03`, `66-EVAL-04`). | 1.01x to 1.02x per finalisation and 1.00x on a fit; EVAL-04/08 not faster on a fit path: dropped. |
+| 2026-12-15 | IMP-10 | 529e9b7 | `imp_identity.py` against d0b099f on HEAD plus the commit: 534 cases (every crisp import, saved text byte for byte). | Imports 1.94x / 1.78x (gradient boosting), 1.88x / 1.81x (400-leaf tree), 2.10x / 1.60x (forest) at d = 20 (min / median). |
+| 2026-12-15 | IMP-09 | dc5dd58 | 744 cases, with the snapped imports. | Snapped tree 1.68x / 1.67x, gradient boosting 1.29x / 1.28x, forest 0.93x / 1.24x. |
+| 2026-12-15 | IMP-07 (a) | 9430a7b | 877 cases, with the fuzzy importers (-0.0 against 0.0, NaN, names with ';', products). | `import_deep_ferl` 1.55x / 1.42x, `import_ferl` 1.15x / 1.16x (21 rounds). |
+| 2026-12-15 | IMP-05 | 0eae48e | 1,347 cases at 20 to 1,700 features (outputs identical; format and saved version as specified). | At 1,700 features: condition count 3.95x / 4.15x, save + load 5.91x / 6.36x, `predict_proba` 2.15x / 2.26x, `rule_report` 2.18x / 2.58x; below 500 features unchanged. |
+| 2026-12-15 | IMP-06 | ae91a9e | 1,495 cases, with save and load of every import and the files of versions 1 to 3; the protocol oracle (30 models) and DeepFERL oracle; 18 of 18 mutations of the wave caught. | Save + load at 1,700 features 1.64x / 1.48x dense, 1.77x / 1.79x one-vs-rest; at 20 features 1.40x / 1.02x; dense files 554 kB to 107 kB. |
+| 2026-12-15 | IMP-08, ADAPT-01 | not committed | Exact (snapshots `91-IMP-08`, `93-ADAPT-01`). | IMP-08 0.99x to 1.02x over 21 rounds; ADAPT-01 0.97x to 1.01x on whole imports (implementer): dropped. |
 | 2026-12-14 | FERL-13 | not committed | Exact (snapshot `15-FERL-13`). | Slower (implementer: 1.09 s to 1.53 s): dropped. |
 
 Notes on the log:

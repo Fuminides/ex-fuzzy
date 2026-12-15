@@ -24,6 +24,15 @@ Changed
     tie-break). The default ``criterion='gini'`` is unchanged and still matches ``fuzzy_greedy_tree``.
   - The genetic classifier already optimised macro F1; names and docs that called its objective accuracy now
     say quality or macro F1.
+- **Saved rule classifiers are version 2**: ``rule_import.save_rule_classifier`` writes every model as
+  version 2, with each rule's ``[feature, code]`` pairs and the model's ``rule_format``. A model with dense
+  rules was written as version 1, with a code for every feature. ``load_rule_classifier`` reads versions 1, 2
+  and 3 and gives back the saved format. A one-vs-rest model is still version 3. Versions of the library from
+  before version 2 cannot read the new files of dense models.
+- **Wide imports are sparse**: with ``rule_format='auto'`` (the default), an import with
+  ``rule_import.AUTO_SPARSE_FEATURES`` (500) features or more stores its rules sparse
+  (``rule_import.resolve_import_rule_format``). Firing, predictions and printed rules are unchanged. A
+  version 1 file still loads dense at any width.
 
 Performance
 -----------
@@ -215,6 +224,25 @@ Performance
     its former time for a tree of 30 to 400 leaves, 0.20 to 0.55 for an ensemble of trees, and 0.33 to 0.90
     for the other models (FERL, DeepFERL, Mine+Search, genetic, imodels, one-vs-rest); the evidence takes
     0.22 to 0.63, 0.53 to 0.81 and 0.71 to 0.97. Timings on idle cores are pending.
+- **Rule import** (``as_rule_classifier``, the importers, saving and loading). Imported models, their
+  firing, predictions, printed rules and the models loaded back are identical to the bit, and so is the
+  saved text in its new version 2 form:
+
+  - An exact import walks a tree with one dict of bounds, not a new dict per node. The gradient boosting
+    importer reads each stage through the fitted tree. Importing a tree, a forest or gradient boosting takes
+    0.5 to 0.6 of its former time.
+  - A snapped import computes a variable's memberships once per feature, not once per interval: 0.6 of the
+    time for a 400-leaf tree and 0.8 for gradient boosting.
+  - The fuzzy importers (``import_ferl``, ``import_deep_ferl``, ``additive_fuzzy_rule_classifier``) key
+    their terms by the set's kind and parameters, not by its saved text: 0.65 to 0.7 of the time for
+    DeepFERL and 0.87 for FERL.
+  - Wide imports are sparse (see Changed). At 1,700 features, counting the conditions of a 304-rule model
+    takes a quarter of the time and saving and loading it a sixth; ``predict_proba`` and ``rule_report`` of
+    a 46-rule model take under half.
+  - Saving writes each rule's conditions, not a code per feature. A one-vs-rest model's members are no
+    longer written to text and parsed back. At 1,700 features, saving and loading a dense model takes 0.6
+    to 0.7 of the time, a one-vs-rest model 0.56, and the file of a dense model is a fifth of its size.
+  - Measured in CPU time at background priority. Timings on idle cores are pending.
 - **FuzzyRulesClassifier** (mine, then select): the selected rules, their weights and the predictions are
   identical to the bit, in both rule modes.
 
