@@ -9,6 +9,7 @@ improvement in macro F1, not in accuracy.
 """
 from __future__ import annotations
 import copy
+import os
 
 import numpy as np
 
@@ -187,6 +188,22 @@ def _cci_from_codes(y_codes: np.ndarray, pre_codes: np.ndarray, new_codes: np.nd
     return (after - before) / before
 
 
+def _vote_count_changes(codes: np.ndarray, y_codes: np.ndarray, base_codes: np.ndarray, n_classes: int) -> tuple:
+    """
+    The change each candidate makes to the per-class true positives and predictions (:func:`_f1_counts`) of the baseline
+    predictions ``base_codes``, over the samples given. ``codes`` is ``(candidates, samples)``: each row is a candidate's
+    predicted class codes on those samples. Samples where a candidate keeps the baseline prediction add nothing, so the
+    change equals the one :func:`_cci_from_codes` forms from the changed samples alone. Integer counts: order-safe.
+    """
+    n_candidates = codes.shape[0]
+    shape = (n_candidates, n_classes)
+    flat = codes + (np.arange(n_candidates) * n_classes)[:, None]
+    predicted = np.bincount(flat.ravel(), minlength=n_candidates * n_classes).reshape(shape)
+    true_positive = np.bincount(flat[codes == y_codes], minlength=n_candidates * n_classes).reshape(shape)
+    return (true_positive - np.bincount(y_codes[base_codes == y_codes], minlength=n_classes),
+            predicted - np.bincount(base_codes, minlength=n_classes))
+
+
 def compute_purity(thresholded_truth_values: np.array, y: np.array) -> float:
     """
     Compute the purity of a dataset split using the Gini index (crisp/hard split case).
@@ -357,6 +374,9 @@ def _rows_sum_like_1d() -> bool:
 _ROWS_SUM_LIKE_1D = _rows_sum_like_1d()
 # Elements (candidates x samples) of one block of candidates in the batched scans: a few megabytes.
 _SCAN_BLOCK = 1 << 18
+# Debug mode, read once: every scan of a fixed CCI fit also scores each candidate from scratch and asserts that its
+# incrementally kept counts and its CCI are equal (FERL's incremental re-scoring, ``_incremental_candidates``).
+_CHECK_INCREMENTAL = os.environ.get('EXFUZZY_FERL_CHECK_INCREMENTAL', '') not in ('', '0')
 
 
 def _row_sums(block: np.ndarray) -> np.ndarray:
@@ -1258,7 +1278,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         skeleton_codes = None if skeleton_yhat is None else self._label_codes(skeleton_yhat)
         base_codes = np.argmax(base_votes, axis=1) if consistent else None
 
-        return {
+        context = {
             'sample_indices': sample_indices,
             'X_sample': X_sample,
             'y_sample': y_sample,
@@ -1274,6 +1294,45 @@ class FERL(BaseEstimator, ClassifierMixin):
             'base_codes': base_codes,
             'base_counts': None if base_codes is None else _f1_counts(y_codes, base_codes, n_classes),
         }
+        # Sampled scans draw new rows at every iteration: nothing can be carried over.
+        incremental = getattr(self, '_cci_incr', None)
+        if incremental is not None and consistent and sample_indices is None:
+            context['incremental'] = self._advance_incremental(incremental, base_votes, base_codes)
+        return context
+
+    def _advance_incremental(self, incremental: dict, base_votes: np.ndarray, base_codes: np.ndarray) -> dict:
+        """
+        Start one scan of the incremental re-scoring (:meth:`_incremental_candidates`): find the samples whose soft votes
+        differ from the previous scan's, and keep these votes for the next one.
+
+        A split adds the new child's membership-weighted class distribution to the votes (a node's own vote is not
+        withdrawn when it gets children). Where the child's membership is 0 the sum adds ``0 * p = 0.0`` and the votes
+        keep their bits, so the votes change only on the support of the nodes created since the previous scan. The
+        changed samples are read from the votes themselves, whatever the reason they changed (a NaN counts as changed).
+        """
+        incremental['iteration'] += 1
+        previous = incremental['votes']
+        if previous is None or previous.shape != base_votes.shape:
+            changed = None
+        else:
+            changed = np.flatnonzero((base_votes != previous).any(axis=1))
+        if _CHECK_INCREMENTAL:
+            self._check_changed_rows(incremental, changed)
+        scan = {'iteration': incremental['iteration'], 'changed': changed, 'previous_votes': previous,
+                'previous_codes': incremental['codes'], 'nodes': incremental['nodes']}
+        incremental['votes'], incremental['codes'] = base_votes, base_codes
+        return scan
+
+    def _check_changed_rows(self, incremental: dict, changed) -> None:
+        """Debug mode: the samples whose votes changed lie in the support of the nodes made since the previous scan."""
+        names = set(self.node_dict_access)
+        known = incremental['names']
+        if known is not None and changed is not None:
+            support = np.zeros(len(self._root['existing_membership']), dtype=bool)
+            for name in names - known:
+                support |= self.node_dict_access[name]['existing_membership'] > 0
+            assert support[changed].all(), 'a vote changed outside the support of the nodes created by the last split'
+        incremental['names'] = names
 
 
     def _stored_votes(self, sample_indices, n_rows: int) -> tuple:
@@ -1388,6 +1447,202 @@ class FERL(BaseEstimator, ClassifierMixin):
                     for position, j in enumerate(wanted):
                         made[j].class_sums, made[j].probabilities = sums[position], probabilities[position]
 
+    def _vote_codes_block(self, votes, memberships, probabilities):
+        """
+        :meth:`_candidate_vote_codes` for a block of candidates over the same samples: ``votes`` is ``(samples, classes)``,
+        ``memberships`` ``(candidates, samples)`` and ``probabilities`` ``(candidates, classes)``. Each candidate's codes
+        are those of its own call: the same elementwise product, sum and first-maximum argmax.
+        """
+        if self.backend == "cython":
+            kernels = getattr(self, '_native_kernels', None) or self._load_native_kernels()
+            return np.stack([kernels.added_vote_argmax(votes, m, p) for m, p in zip(memberships, probabilities)])
+        return np.argmax(votes[None, :, :] + memberships[:, :, None] * probabilities[:, None, :], axis=2)
+
+    def _block_count_changes(self, table, candidates, rows, existing_membership, probabilities, votes, base_codes,
+                             y_codes) -> tuple:
+        """
+        Per candidate (``candidates``: rows of the membership table), the change it makes to the true positives and the
+        predictions of ``base_codes`` over the samples ``rows`` (``None``: all), in blocks of candidates.
+        ``votes``, ``base_codes`` and ``y_codes`` are already restricted to ``rows``.
+        """
+        n_classes = len(self.classes_)
+        existing_rows = existing_membership if rows is None else existing_membership[rows]
+        step = max(1, _SCAN_BLOCK // max(1, len(y_codes) * n_classes))
+        true_positive = np.empty((len(candidates), n_classes), dtype=np.int64)
+        predicted = np.empty_like(true_positive)
+        for lo in range(0, len(candidates), step):
+            block = candidates[lo:lo + step]
+            memberships = table[block] if rows is None else table[np.ix_(block, rows)]   # copies
+            memberships *= existing_rows
+            codes = self._vote_codes_block(votes, memberships, probabilities[lo:lo + step])
+            true_positive[lo:lo + step], predicted[lo:lo + step] = _vote_count_changes(
+                codes, y_codes, base_codes, n_classes)
+        return true_positive, predicted
+
+    def _incremental_candidates(self, node, ctx: dict, existing_membership: np.ndarray, flat: np.ndarray,
+                                statics: dict) -> tuple:
+        """
+        The candidates of ``node`` that the scan visits, with the CCI of those it scores (coverage reached, membership
+        total above 0), kept between iterations as counts instead of rescored from the votes. Returns the keys, the
+        rows of the membership table and the ``{key: CCI}`` of the candidates to visit, in the table's order.
+
+        For a candidate, the change it makes to the per-class true positives and predictions is a sum over the
+        samples of a term that depends on the sample's baseline vote, the candidate's membership there and its class
+        distribution. Of these, only the baseline votes change from one scan to the next, and only on the samples
+        whose votes changed (:meth:`_advance_incremental`). So a candidate scored in the previous scan has its counts
+        corrected on the changed samples of the node's support, by the term with the new votes minus the term with the
+        previous ones; any other candidate is counted on the whole support. Counts are integers, so the corrected
+        counts are those of a full rescan, and the CCI follows from them with the arithmetic of
+        :func:`_cci_from_codes` (the class codes of the baseline add to the counts of the baseline).
+
+        Without a coverage term the scan's best split is the first of the candidates that tie for the best score and
+        have the lowest purity: one below the best score never sets ``best_*`` (it would need a score at least the
+        running best, which is at most the best score, and strictly less, so it never wins by a purity tie), and
+        among the ones at it the selection keeps the first with a strictly lower purity than those before it. Only
+        that candidate is returned: the selection loop then reaches the same ``best_*`` (it takes it unless its score
+        is below the starting best, or equals it with a purity of infinity, as the full loop would) and a node costs
+        a few array operations, not a pass over its candidates.
+        """
+        scan = ctx['incremental']
+        iteration = scan['iteration']
+        n_classes = len(self.classes_)
+        cached = ctx['cached_memberships']
+        table = cached.table
+        n_table = table.shape[0]
+        state = scan['nodes'].get(node['name'])
+        # The kept counts go with the node's kept statics: a scan that starts from fresh statics starts from nothing.
+        if state is None or state['stamp'].shape[0] != n_table or state['statics'] is not statics:
+            state = scan['nodes'][node['name']] = {
+                'statics': statics,
+                'stamp': np.full(n_table, -1, dtype=np.int64),
+                'true_positive': np.zeros((n_table, n_classes), dtype=np.int64),
+                'predicted': np.zeros((n_table, n_classes), dtype=np.int64),
+                'probabilities': np.zeros((n_table, n_classes)),
+                'known': np.zeros(n_table, dtype=bool),
+                'total': np.zeros(n_table),
+                'coverage': np.zeros(n_table),
+                'purity': np.full(n_table, np.nan),
+            }
+        unknown = flat[~state['known'][flat]]
+        if unknown.size:
+            keys = list(zip(cached.feature[unknown].tolist(), cached.term[unknown].tolist()))
+            missing = [p for p, key in enumerate(keys) if key not in statics]
+            if missing:
+                self._new_candidate_statics(ctx, existing_membership, unknown[missing], [keys[p] for p in missing],
+                                            statics)
+            made = [statics[key] for key in keys]
+            state['total'][unknown] = [candidate.total for candidate in made]
+            state['coverage'][unknown] = [candidate.coverage for candidate in made]
+            state['known'][unknown] = True
+
+        considered = state['coverage'][flat] >= self.coverage_threshold
+        scored = considered & (state['total'][flat] != 0)
+        scores = np.zeros(len(flat))
+        index = flat[scored]
+        if index.size:
+            y_codes, base_codes, votes = ctx['y_codes'], ctx['base_codes'], ctx['base_votes']
+            stamp = state['stamp'][index]
+            changed = scan['changed']
+            reusable = (stamp == iteration - 1) if changed is not None else np.zeros(len(index), dtype=bool)
+            fresh = ~(reusable | (stamp == iteration))      # a second scan of the node in one iteration reuses its counts
+
+            if fresh.any():
+                positions = index[fresh]
+                probabilities = np.empty((len(positions), n_classes))
+                for i, position in enumerate(positions.tolist()):
+                    candidate = statics[(int(cached.feature[position]), int(cached.term[position]))]
+                    if candidate.probabilities is None:
+                        self._candidate_class_sums(ctx, candidate, table[position] * existing_membership)
+                        candidate.probabilities = _class_probabilities_from_sums(
+                            candidate.class_sums[None, :], ctx['class_groups'][1], n_classes)[0]
+                    probabilities[i] = candidate.probabilities
+                rows = np.flatnonzero(existing_membership > 0)
+                if rows.size == len(existing_membership):
+                    rows = None
+                part = slice(None) if rows is None else rows
+                state['true_positive'][positions], state['predicted'][positions] = self._block_count_changes(
+                    table, positions, rows, existing_membership, probabilities, votes[part], base_codes[part],
+                    y_codes[part])
+                state['probabilities'][positions] = probabilities
+
+            if reusable.any():
+                touched = changed[existing_membership[changed] > 0]
+                if touched.size:
+                    positions = index[reusable]
+                    probabilities = state['probabilities'][positions]
+                    after = self._block_count_changes(table, positions, touched, existing_membership, probabilities,
+                                                      votes[touched], base_codes[touched], y_codes[touched])
+                    before = self._block_count_changes(table, positions, touched, existing_membership, probabilities,
+                                                       scan['previous_votes'][touched],
+                                                       scan['previous_codes'][touched], y_codes[touched])
+                    state['true_positive'][positions] += after[0] - before[0]
+                    state['predicted'][positions] += after[1] - before[1]
+
+            state['stamp'][index] = iteration
+            base_true_positive, base_predicted = ctx['base_counts']
+            after = _macro_f1(base_true_positive + state['true_positive'][index],
+                              base_predicted + state['predicted'][index], ctx['class_counts'])
+            before = self._baseline_f1(ctx, 'base')
+            scores[scored] = after if before == 0.0 else (after - before) / before
+            if _CHECK_INCREMENTAL:
+                self._check_incremental_scores(ctx, existing_membership, table, index, state, scores[scored].tolist())
+
+        if getattr(self, 'coverage_weight', 0.0) == 0.0 and considered.any():
+            positions = np.flatnonzero(considered & (scores == scores[considered].max()))
+            positions = positions[[self._first_lowest_purity(
+                ctx, existing_membership, state, statics, flat[positions])]]
+        else:
+            positions = np.flatnonzero(considered)
+        visited = flat[positions]
+        keys = list(zip(cached.feature[visited].tolist(), cached.term[visited].tolist()))
+        ccis = {key: score for key, score, is_scored in zip(keys, scores[positions].tolist(), scored[positions].tolist())
+                if is_scored}
+        return keys, visited, ccis
+
+    def _first_lowest_purity(self, ctx, existing_membership, state, statics, rows) -> int:
+        """
+        Of the candidates ``rows`` (rows of the membership table), the position of the first with the lowest Gini purity
+        (:func:`_purity_from_sums`: a static of the candidate, kept in ``state``).
+        """
+        cached = ctx['cached_memberships']
+        purity = state['purity'][rows]
+        for i in np.flatnonzero(np.isnan(purity)).tolist():
+            position = int(rows[i])
+            candidate = statics[(int(cached.feature[position]), int(cached.term[position]))]
+            if candidate.purity is None:
+                if candidate.total == 0:
+                    candidate.purity = float('inf')
+                else:
+                    if candidate.class_sums is None:
+                        self._candidate_class_sums(ctx, candidate, cached.table[position] * existing_membership)
+                    candidate.purity = _purity_from_sums(
+                        candidate.class_sums, candidate.total, len(existing_membership), self.coverage_threshold)
+            state['purity'][position] = purity[i] = candidate.purity
+        return int(np.argmin(purity))
+
+    def _check_incremental_scores(self, ctx, existing_membership, table, index, state, scores) -> None:
+        """Debug mode: score each candidate from scratch, as the full scan does, and compare counts and CCI."""
+        y_codes, base_codes, votes = ctx['y_codes'], ctx['base_codes'], ctx['base_votes']
+        rows = np.flatnonzero(existing_membership > 0)
+        if rows.size == len(existing_membership):
+            rows = slice(None)
+        before = self._baseline_f1(ctx, 'base')
+        for i, (position, score) in enumerate(zip(index.tolist(), scores)):
+            membership = table[position][rows] * existing_membership[rows]
+            probabilities = state['probabilities'][position]
+            codes = self._candidate_vote_codes(votes[rows], membership, probabilities)
+            y_rows, base_rows = y_codes[rows], base_codes[rows]
+            moved = np.flatnonzero(base_rows != codes)
+            n_classes = len(self.classes_)
+            truth, old, new = y_rows[moved], base_rows[moved], codes[moved]
+            predicted = np.bincount(new, minlength=n_classes) - np.bincount(old, minlength=n_classes)
+            true_positive = (np.bincount(truth[truth == new], minlength=n_classes)
+                             - np.bincount(truth[truth == old], minlength=n_classes))
+            assert np.array_equal(state['predicted'][position], predicted), 'incremental predictions differ'
+            assert np.array_equal(state['true_positive'][position], true_positive), 'incremental true positives differ'
+            expected = _cci_from_codes(y_rows, base_rows, codes, ctx['class_counts'], ctx['base_counts'], before)
+            assert score == expected and type(score) is type(expected), 'incremental CCI differs'
+
     def _node_cci_checks(self, node, X: np.array, y: np.array, ctx: dict = None) -> float:
         """
         Evaluate all possible fuzzy splits for a node using Complete Classification Index (CCI).
@@ -1458,7 +1713,9 @@ class FERL(BaseEstimator, ClassifierMixin):
         if sample_indices is None and scans is not None:
             known = scans.setdefault(node['name'], {})
 
-        if consistent:
+        # A fixed scan of the soft votes keeps its counts from one iteration to the next (_incremental_candidates).
+        incremental = consistent and known is not None and ctx.get('incremental') is not None
+        if consistent and not incremental:
             # Where the node's membership is 0 a candidate adds 0 to the votes and no prediction changes, so its
             # CCI is scored on the rows with a membership above 0 (strictly: no tolerance). The products, the
             # votes and the argmax of those rows are the elementwise operations of the full scan, and the counts
@@ -1486,11 +1743,16 @@ class FERL(BaseEstimator, ClassifierMixin):
         # candidates of the membership table (feature order, then fuzzy-set order).
         legal = np.concatenate(node['father_path']) & np.concatenate(node['child_splits'])
         flat = np.flatnonzero(legal)
-        keys = list(zip(cached_memberships.feature[flat].tolist(), cached_memberships.term[flat].tolist()))
         statics = known if known is not None else {}
-        missing = [position for position, key in enumerate(keys) if key not in statics]
-        if missing:
-            self._new_candidate_statics(ctx, existing_membership, flat[missing], [keys[p] for p in missing], statics)
+        if incremental:
+            keys, flat, ccis = self._incremental_candidates(node, ctx, existing_membership, flat, statics)
+        else:
+            ccis = None
+            keys = list(zip(cached_memberships.feature[flat].tolist(), cached_memberships.term[flat].tolist()))
+            missing = [position for position, key in enumerate(keys) if key not in statics]
+            if missing:
+                self._new_candidate_statics(ctx, existing_membership, flat[missing], [keys[p] for p in missing],
+                                            statics)
 
         for (feature, fz_index), index in zip(keys, flat.tolist()):
             memberships = cached_memberships.table[index]
@@ -1506,6 +1768,8 @@ class FERL(BaseEstimator, ClassifierMixin):
                 # Memberships are never negative, so a zero total means every product is 0: the votes do
                 # not change and the three scores are the constants the full computation returns.
                 cci = float(0.0)
+            elif ccis is not None:
+                cci = ccis[(feature, fz_index)]
             elif consistent:
                 # Simulate adding this candidate node in the soft-vote space:
                 # add its membership-weighted class distribution and re-argmax.
@@ -2061,6 +2325,10 @@ class FERL(BaseEstimator, ClassifierMixin):
         bad_cuts = 0
         # Per node, what the fixed CCI scan keeps from one iteration to the next (_node_cci_checks); dropped below.
         self._cci_static = {} if index == 'cci' and self.split_mode == 'fixed' else None
+        # Per node, the counts the fixed CCI scan of the soft votes keeps between iterations (_incremental_candidates), the
+        # votes of the previous scan and the iteration number; dropped below.
+        self._cci_incr = ({'iteration': 0, 'votes': None, 'codes': None, 'names': None, 'nodes': {}}
+                          if self._cci_static is not None else None)
         # Per node, what the Gini scan keeps after the node's first scan (_node_purity_checks); dropped below.
         self._gini_scans = {} if index == 'purity' else None
 
@@ -2115,7 +2383,7 @@ class FERL(BaseEstimator, ClassifierMixin):
         self._prediction_cache = None
         for node in [self._root, *self.node_dict_access.values()]:
             node.pop('_purity_scan', None)
-        del self._cci_static, self._gini_scans
+        del self._cci_static, self._cci_incr, self._gini_scans
 
 
     def _majority_class(self, y: np.array, membership: np.array = None):
