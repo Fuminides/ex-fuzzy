@@ -98,6 +98,16 @@ Performance
     the bound.
   - MDLP partitions find their cuts from one prefix count of the classes per feature: 1.6 to 2.9 times faster
     on binary or tied features and real tasks, as before on continuous ones.
+- **FERL**, fourth round. Every tree and prediction is identical to the bit:
+
+  - With ``split_mode='fixed'`` and the CCI, each node keeps, per candidate, the change the candidate makes to
+    the per-class counts of the tree's predictions, and corrects it only on the samples whose votes the last
+    split changed, instead of rescoring every candidate of every node at every growth step. Without a
+    coverage term, only the candidate the selection would end on goes through it.
+  - Measured in CPU time at background priority, a fit takes 0.16 to 0.78 of its time with the benchmark's
+    default settings (six tasks) and 0.09 to 0.26 with larger trees (six fits of 13 to 67 rules).
+  - ``EXFUZZY_FERL_CHECK_INCREMENTAL=1`` makes every scan also rescore each candidate in full and assert that
+    both agree: a check for debugging, off by default.
 - **DeepFERL**: fits and predictions are identical to the bit, with both criteria, bootstrap and fixed widths,
   ties, string labels and missing values.
 
