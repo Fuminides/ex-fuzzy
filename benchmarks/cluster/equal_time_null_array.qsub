@@ -1,0 +1,27 @@
+#!/bin/bash
+#$ -cwd
+#$ -j y
+#$ -S /bin/bash
+#$ -N etnull
+#$ -q all.q
+
+# One array task = one unit of the grid submit_equal_time_null.sh describes, in its own process (what --isolate
+# does on one machine). A unit that already has a result is skipped, so resubmitting fills the gaps.
+# No `set -euo pipefail`: it misbehaves under the cluster's shell wrapper.
+
+export MAMBA_EXE="${MAMBA_EXE:-$HOME/bin/micromamba}"
+export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba_env}"
+eval "$("${MAMBA_EXE}" shell hook --shell bash --root-prefix "${MAMBA_ROOT_PREFIX}")"
+micromamba activate "${BENCH_ENV}"
+
+# Each task owns one core; the scheduler provides the parallelism.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+
+cd "${REPO_ROOT}" || exit 2
+echo "unit ${SGE_TASK_ID}/${UNITS} on $(hostname) ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)) at $(date -u +%FT%TZ)"
+# METHODS is a space-separated list, split on purpose.
+python -u benchmarks/benchmark_tabarena.py --equal-time "${BUDGET}" --protocol lite --null-draws "${DRAWS}" \
+  --methods ${METHODS} --shard "${SGE_TASK_ID}/${UNITS}" --output-dir "${OUTPUT_DIR}"
+STATUS=$?
+echo "unit ${SGE_TASK_ID} finished with status ${STATUS} at $(date -u +%FT%TZ)"
+exit ${STATUS}
