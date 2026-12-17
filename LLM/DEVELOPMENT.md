@@ -215,7 +215,12 @@ generation's end plus every finalization and validation up to it) and tunes 26 c
 keep the whole trajectory, every configuration scored on test off the clock (any of them can be the TabArena
 column of a shorter budget, whose cuts differ), and `best_within` / `best_of_first` / `best_under_size` read any
 budget, the TabArena column or a size cap back from it; the aggregation of the stated protocol refuses these
-results. `labels_and_probabilities` scores a `OneVsRestRules` model with one pass of `predict_proba`, and
+results. `benchmarks/aggregate_equal_time.py` publishes them
+(`docs/performance/tabarena_equal_time.*`), with the output of `benchmarks/equal_time_stability.py`, which compares
+the stored rule forms of different splits: it encodes the same raw rows with each split's own preprocessing, because
+columns and category codes differ between splits and `model_set_stability` takes one matrix.
+`benchmarks/cluster/submit_equal_time_null.sh` submits the shuffled-label runs (Lite splits), real labels included: a
+wall-clock budget compares only fits made on the same machines. `labels_and_probabilities` scores a `OneVsRestRules` model with one pass of `predict_proba`, and
 `OneVsRestRules` gets a wittgenstein member's probabilities from `ruleset_probabilities`: the library's own
 numbers (mean smoothed class frequencies of the covering rules, the uncovered frequencies otherwise), bit for
 bit, with one vectorised mask per rule instead of the library's per-row slicing (3.6 s against 0.02 s on heloc's
