@@ -148,6 +148,23 @@ def test_rulefit_linear_terms_are_refused_unless_dropped():
     assert imported.source_ == 'imodels.RuleFitClassifier'
 
 
+@pytest.mark.parametrize('name', ['RuleFit', 'SkopeRules'])
+def test_a_rule_that_always_holds_is_a_constant(name):
+    """imodels writes the only leaf of a tree that did not split as ``X_0 == X_0``."""
+    from imodels.util.rule import Rule
+
+    X, y = list(_binary_sets())[0][1:]
+    model = _fit(name, X, y)
+    n_rules = len(ri.as_rule_classifier(model).rule_base.get_rules())
+    always = Rule('X_0 == X_0', args=(0.25,) + tuple(model.rules_without_feature_names_[0].args[1:]))
+    model.rules_without_feature_names_ = list(model.rules_without_feature_names_) + [always]
+    if name == 'RuleFit':
+        model.coef = np.append(model.coef, 0.25)
+    imported = ri.as_rule_classifier(model)
+    assert len(imported.rule_base.get_rules()) == n_rules
+    np.testing.assert_allclose(imported.predict_proba(X), _source_probabilities(name, model, X), atol=1e-9)
+
+
 def test_models_without_a_rule_form_are_refused():
     X, y = load_breast_cancer(return_X_y=True)
     model = imodels.C45TreeClassifier(max_rules=5).fit(X[:, :4], y)

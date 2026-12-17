@@ -373,6 +373,8 @@ Performance
 
 Fixed
 -----
+- **imodels rules that always hold**: importing a RuleFit or SkopeRules model with a tree that did not split
+  (imodels writes its only leaf as ``X_0 == X_0``) raised ``TypeError``. Its weight now goes to the intercept.
 - **Stability of fits on shared partitions**: ``pattern_stability.check_shared_variables`` (and with it
   ``rule_set_stability_summary`` and the symbolic level of the stability protocol) took categorical sets,
   whose parameters read as NaN, as different from themselves, so fits on the same partitions of a task with
