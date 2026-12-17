@@ -119,11 +119,14 @@ def _placeholder_index(model) -> dict:
 
 
 def _rule_set_tests(rule, columns: dict) -> list:
-    """The ``(feature, operator, value)`` tests of an imodels ``Rule`` (its ``agg_dict``)."""
+    """The ``(feature, operator, value)`` tests of an imodels ``Rule`` (its ``agg_dict``): none for the rule
+    that always holds, which imodels writes as ``X_0 == X_0`` (the only leaf of a tree that did not split)."""
     tests = []
     for (name, operator), value in rule.agg_dict.items():
         if name not in columns:
             raise ValueError(f'The rule {rule} tests {name!r}, which is not a feature of the model.')
+        if operator == '==' and value == name:
+            continue
         try:
             number = float(value)
         except ValueError:
@@ -151,12 +154,14 @@ def _import_rulefit(model, drop_linear: bool) -> rule_import.RuleBasedClassifier
                          'drop_linear=True to import its rules alone (an approximation).')
     columns = _placeholder_index(model)
     weighted = []
+    bias = float(np.ravel(model.intercept)[0])
     for rule in model.rules_without_feature_names_:
         weight = float(rule.args[0])
         conditions = conjunction(_rule_set_tests(rule, columns))
-        if weight != 0 and conditions is not None:
+        if conditions == {}:  # it fires on every sample: a constant, not a rule
+            bias += weight
+        elif weight != 0 and conditions is not None:
             weighted.append((conditions, np.array([-weight, weight])))
-    bias = float(np.ravel(model.intercept)[0])
     # predict_proba is softmax((1 - f, f)) with f = bias + the weights of the rules that fire (+ linear terms).
     imported = rule_import.additive_rule_classifier(
         weighted, [1.0 - bias, bias], n_features, classes=classes, link='softmax',
@@ -171,16 +176,18 @@ def _import_skope(model) -> rule_import.RuleBasedClassifier:
     columns = _placeholder_index(model)
     rules_list = list(model.rules_without_feature_names_)
     total = float(np.sum([rule.args[0] for rule in rules_list])) if rules_list else 0.0
-    weighted = []
+    weighted, constant = [], 0.0
     if total != 0:
         for rule in rules_list:
             share = float(rule.args[0]) / total
             conditions = conjunction(_rule_set_tests(rule, columns))
-            if share != 0 and conditions is not None:
+            if conditions == {}:  # it fires on every sample: a constant, not a rule
+                constant += share
+            elif share != 0 and conditions is not None:
                 weighted.append((conditions, np.array([-share, share])))
     # predict_proba is (1 - s, s), s the summed weights of the rules that fire over all the weights.
     return rule_import.additive_rule_classifier(
-        weighted, [1.0, 0.0], n_features, classes=classes, link='identity',
+        weighted, [1.0 - constant, constant], n_features, classes=classes, link='identity',
         feature_names=_feature_names(model, n_features))
 
 
