@@ -1188,6 +1188,9 @@ def _equal_time_registry() -> dict:
                              n_discretize_bins=et.Int(5, 20), max_rules=et.Choice((None, 5, 10, 20, 40))),
                         'wittgenstein, one model per class; ' + near, requires='wittgenstein'),
     ]
+    # The standard references and FRRnew's rule learners, through FRRnew's adapters (external_learners.py).
+    import external_learners
+    learners += external_learners.learners(SearchedLearner)
     return {learner.name: learner for learner in learners}
 
 

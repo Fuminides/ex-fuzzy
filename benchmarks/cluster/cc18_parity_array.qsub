@@ -1,0 +1,26 @@
+#!/bin/bash
+#$ -cwd
+#$ -j y
+#$ -S /bin/bash
+#$ -N cc18exfz
+#$ -q all.q
+
+# One line of the CC18 job list (benchmarks/cc18_parity.py manifest) per array task: one Ex-Fuzzy learner x mode x
+# dataset x seed, its 5 folds. A line whose rows are complete is reused by FRRnew's run.py, so resubmitting fills gaps.
+#   mkdir -p logs/cc18_parity
+#   qsub -t 1-$(wc -l < LIST) -tc 150 -o logs/cc18_parity -v FRRNEW_ROOT,PARITY_OUT,LIST benchmarks/cluster/cc18_parity_array.qsub
+
+export MAMBA_EXE="${MAMBA_EXE:-$HOME/bin/micromamba}"
+export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba_env}"
+eval "$("${MAMBA_EXE}" shell hook --shell bash --root-prefix "${MAMBA_ROOT_PREFIX}")"
+micromamba activate "${BENCH_ENV:-exfuzzy_bench}"
+export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=
+export FRRNEW_ROOT="${FRRNEW_ROOT:-$HOME/Github/FRRnew}"
+export OPENML_CACHE_DIR="${OPENML_CACHE_DIR:-$HOME/Github/openml_cache}"
+
+echo "start=$(date --iso-8601=seconds) host=$(hostname) task=${SGE_TASK_ID} line=$(sed -n "${SGE_TASK_ID}p" "${LIST}")"
+python -u -W ignore benchmarks/cc18_parity.py line --file "${LIST}" --index "${SGE_TASK_ID}" ${PARITY_ARGS:-}
+STATUS=$?
+echo "end=$(date --iso-8601=seconds) exit_status=${STATUS}"
+exit ${STATUS}
