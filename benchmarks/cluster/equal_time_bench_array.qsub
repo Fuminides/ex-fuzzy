@@ -1,0 +1,32 @@
+#!/bin/bash
+#$ -cwd
+#$ -j y
+#$ -S /bin/bash
+#$ -N etbench
+#$ -q all.q
+
+# One array task = one unit of the grid submit_equal_time_bench.sh describes, in its own process. A unit that already
+# has a result is skipped, so resubmitting fills the gaps. No `set -euo pipefail`: it misbehaves under the cluster's
+# shell wrapper.
+
+# "<task> <method> r<repeat>f<fold>" of this unit: leave at once if its result is there, before loading anything.
+if [ -f "${UNIT_LIST}" ]; then
+  read -r TASK METHOD SPLIT _ <<< "$(sed -n "${SGE_TASK_ID}p" "${UNIT_LIST}")"
+  if [ -n "${TASK}" ] && [ -f "${OUTPUT_DIR}/${TASK}/${METHOD}__${SPLIT}.json" ]; then exit 0; fi
+fi
+
+eval "$("${MAMBA_EXE}" shell hook --shell bash --root-prefix "${MAMBA_ROOT_PREFIX}")"
+micromamba activate "${BENCH_ENV}"
+export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+
+# Each task owns one core; the scheduler provides the parallelism.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=
+
+cd "${REPO_ROOT}" || exit 2
+echo "unit ${SGE_TASK_ID}/${UNITS} (${TASK} ${METHOD} ${SPLIT}) on $(hostname) ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)) at $(date -u +%FT%TZ)"
+# METHODS is a space-separated list, split on purpose.
+python -u benchmarks/benchmark_tabarena.py --equal-time "${BUDGET}" --protocol "${PROTOCOL}" \
+  --methods ${METHODS} --shard "${SGE_TASK_ID}/${UNITS}" --output-dir "${OUTPUT_DIR}"
+STATUS=$?
+echo "unit ${SGE_TASK_ID} finished with status ${STATUS} at $(date -u +%FT%TZ)"
+exit ${STATUS}
