@@ -99,6 +99,57 @@ def _make(frr_name: str, params: dict, seed: int, n_classes: int):
     return _frrnew().build(frr_name, params, seed, n_classes)
 
 
+#: Learners fitted in a forked child. CORELS searches inside one C call, which the harness's SIGALRM cutoff cannot
+#: interrupt (fits of more than 17 hours on hiva_agnostic), and it can crash the process (segmentation fault on
+#: Bioresponse). In a child the cutoff fires in the parent, which kills the child; a crash fails one configuration.
+IN_CHILD = frozenset({'CORELS'})
+
+
+def _fit_in_child(fit):
+    """``fit()`` in a forked child; its result, unpickled. The child is killed if the parent leaves early (the
+    cutoff's :class:`equal_time.FitCut`, raised while the parent waits). cloudpickle, because FRRnew's CORELS adapter
+    keeps local functions."""
+    import pickle
+
+    import cloudpickle
+    import signal as _signal
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child: fit, send the pickled model (or the error), and leave without cleanup
+        os.close(read)
+        code = 0
+        try:
+            _signal.setitimer(_signal.ITIMER_REAL, 0)
+            _signal.signal(_signal.SIGALRM, _signal.SIG_DFL)
+            try:
+                payload = cloudpickle.dumps(('ok', fit()))
+            except BaseException as error:
+                payload, code = cloudpickle.dumps(('error', f'{type(error).__name__}: {error}')), 1
+            with os.fdopen(write, 'wb') as pipe:
+                pipe.write(payload)
+        finally:
+            os._exit(code)
+    os.close(write)
+    try:
+        with os.fdopen(read, 'rb') as pipe:
+            payload = pipe.read()
+        _, status = os.waitpid(pid, 0)
+        pid = None
+    finally:
+        if pid is not None:
+            try:
+                os.kill(pid, _signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+    if not payload:
+        raise RuntimeError(f'the fit in the child process died (wait status {status})')
+    kind, value = pickle.loads(payload)
+    if kind != 'ok':
+        raise RuntimeError(f'the fit in the child process failed: {value}')
+    return value
+
+
 class FrrnewLearner:
     """One FRRnew learner on standardized inputs, with labels and probabilities over ``0..n_classes - 1``."""
 
@@ -114,8 +165,12 @@ class FrrnewLearner:
         _frrnew()
         X = np.asarray(X, dtype=np.float64)
         self.scaler_ = StandardScaler().fit(X)
-        self.model_ = _make(self.frr_name, self.params, self.seed, self.n_classes)
-        self.model_.fit(self.scaler_.transform(X), np.asarray(y).astype(int))
+        Z, y = self.scaler_.transform(X), np.asarray(y).astype(int)
+        if self.frr_name in IN_CHILD:
+            self.model_ = _fit_in_child(lambda: _make(self.frr_name, self.params, self.seed, self.n_classes).fit(Z, y))
+        else:
+            self.model_ = _make(self.frr_name, self.params, self.seed, self.n_classes)
+            self.model_.fit(Z, y)
         return self
 
     def _x(self, X):
