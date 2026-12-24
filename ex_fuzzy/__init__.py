@@ -15,7 +15,7 @@ _SUBMODULES = (
     'eval_tools', 'evolutionary_backends', 'evolutionary_fit', 'evolutionary_fit_regression',
     'evolutionary_search', 'ferl', 'ferl_deep', 'ferl_partitions', 'fuzzy_sets', 'pattern_stability',
     'permutation_test', 'persistence', 'rule_import', 'rule_mining', 'rule_mixture', 'rule_protocol', 'rules',
-    'utils', 'vis_rules',
+    'surrogate', 'utils', 'vis_rules',
 )
 
 #: Top-level names and the submodule that defines each of them.
@@ -37,6 +37,7 @@ _EXPORTS = {
     'RuleBasedClassifier': 'rule_import',
     'as_rule_classifier': 'rule_import',
     'fit_surrogate': 'rule_import',
+    'fit_rule_surrogate': 'surrogate',
     'import_tree': 'rule_import',
     'import_ensemble': 'rule_import',
     'rule_report': 'rule_protocol',
