@@ -304,6 +304,7 @@ class Cutoff:
 
     def __init__(self, seconds: float | None):
         self.seconds = seconds
+        self.fired = False
         self.active = seconds is not None and hasattr(signal, 'SIGALRM') \
             and threading.current_thread() is threading.main_thread()
 
@@ -313,6 +314,7 @@ class Cutoff:
                 raise RuntimeError('Another interval timer is running: cutoffs cannot nest.')
 
             def expire(signum, frame):
+                self.fired = True
                 raise FitCut(f'cut after {self.seconds:.1f} s')
             self.previous = signal.signal(signal.SIGALRM, expire)
             signal.setitimer(signal.ITIMER_REAL, max(float(self.seconds), 1e-3))
@@ -379,13 +381,19 @@ def _attempt(entry: dict, call: Callable[[], object], cut: float | None,
     """Fit (``call``) under the cutoff and validate, timing both into ``entry``; the model, or None."""
     wall, cpu = time.perf_counter(), time.process_time()
     model, fitted = None, None
+    cutoff = Cutoff(cut)
     try:
-        with Cutoff(cut):
+        with cutoff:
             model = call()
         fitted = time.perf_counter()
         entry.update(validate(model))
     except FitCut as error:
         entry.update(status='cut', error=str(error))
+    except KeyboardInterrupt:
+        # CatBoost turns the exception raised by the cutoff's signal handler into a KeyboardInterrupt.
+        if not cutoff.fired:
+            raise
+        entry.update(status='cut', error=f'cut after {cut:.1f} s (reported by the library as KeyboardInterrupt)')
     except Exception as error:  # a configuration that fails is a result, not the end of the search
         entry.update(status='failed', error=f'{type(error).__name__}: {error}', traceback=traceback.format_exc())
     now = time.perf_counter()
