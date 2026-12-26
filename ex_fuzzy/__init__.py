@@ -14,8 +14,8 @@ _SUBMODULES = (
     'bootstrapping_test', 'centroid', 'classifiers', 'cognitive_maps', 'conformal', 'eval_rules',
     'eval_tools', 'evolutionary_backends', 'evolutionary_fit', 'evolutionary_fit_regression',
     'evolutionary_search', 'ferl', 'ferl_deep', 'ferl_partitions', 'fuzzy_sets', 'pattern_stability',
-    'permutation_test', 'persistence', 'rule_import', 'rule_mining', 'rule_mixture', 'rule_protocol', 'rules',
-    'surrogate', 'utils', 'vis_rules',
+    'permutation_test', 'persistence', 'rule_card', 'rule_import', 'rule_mining', 'rule_mixture', 'rule_protocol',
+    'rules', 'surrogate', 'utils', 'vis_rules',
 )
 
 #: Top-level names and the submodule that defines each of them.
@@ -45,6 +45,8 @@ _EXPORTS = {
     'spatial_similarity': 'rule_protocol',
     'rule_evidence': 'rule_protocol',
     'label_null_report': 'rule_protocol',
+    'random_rule_base': 'rule_protocol',
+    'RuleCard': 'rule_card',
     'FERL': 'ferl',
     'DeepFERL': 'ferl_deep',
     'learn_partitions_mdlp': 'ferl_partitions',

@@ -18,6 +18,9 @@ and returns plain data: dicts of Python floats, ints, strings and lists, which `
   calibrates the naive evidence for that search (a null model in the sense of Méloux et al., "The Dead Salmons
   of AI Interpretability", arXiv 2512.18792); :func:`calibrated_p_values` does the comparison from stored
   numbers.
+- :func:`random_rule_base`: a rule model of the same shape with random conditions, the control of what a rule
+  base of that size and form scores without having learned anything; :func:`random_rule_vocabulary` says how
+  many conditions it can draw from.
 
 Definitions used throughout
 ---------------------------
@@ -1314,3 +1317,174 @@ def stability_report(fit: Callable, X, y, n_resamples: int = 10, reference_X=Non
     if resample == 'subsample':
         report['subsample_fraction'] = float(subsample_fraction)
     return report
+
+
+# ----------------------------------------------------------------------------------------------------------
+# A random rule base of the same shape: the rule-model version of a randomly initialised network.
+# ----------------------------------------------------------------------------------------------------------
+
+#: Points at which a term that holds everywhere (an imported ``(-inf, inf)`` placeholder) is recognised.
+_EVERYWHERE = np.array([-1e300, -1e6, -1.0, 0.0, 1.0, 1e6, 1e300])
+
+#: Draws of the conditions of one random rule before it is given up as impossible to make new.
+_RULE_DRAWS = 1000
+
+#: Attempts at a random rule base that loads (a draw can make a rule the loader rejects, such as a condition that
+#: covers a whole domain in a one-vs-rest member).
+RANDOM_RULE_BASE_ATTEMPTS = 20
+
+
+def _restricting_codes(document: dict) -> list:
+    """
+    For every linguistic variable of a saved (single, version 2) rule classifier, the codes of its terms that
+    restrict something. A term whose membership is 1 everywhere (the ``Any`` placeholder of an imported member)
+    would make a condition that always holds, which is no condition.
+    """
+    from . import persistence
+
+    out = []
+    for variable in persistence.load_fuzzy_variables(document['variables']):
+        codes = []
+        for code in range(len(variable)):
+            try:
+                everywhere = bool(np.all(np.asarray(variable[code].membership(_EVERYWHERE), dtype=float) >= 1.0))
+            except Exception:  # a term that cannot be evaluated at these points is kept
+                everywhere = False
+            if not everywhere:
+                codes.append(code)
+        out.append(codes)
+    return out
+
+
+def _random_rule_document(document: dict, rng: np.random.Generator) -> dict:
+    """A copy of a saved rule classifier (as a dict) whose rules keep their class, length, scores, weights and
+    modifiers but get random features (distinct within a rule) and a random restricting term of each. A rule
+    without conditions (a default rule) is kept as it is. The members of a one-vs-rest document are randomised
+    one by one."""
+    if document.get('version') == 3:
+        return dict(document, members=[_random_rule_document(member, rng) for member in document['members']])
+    codes = _restricting_codes(document)
+    usable = np.array([feature for feature, allowed in enumerate(codes) if allowed], dtype=int)
+    seen, bases = set(), []  # the loader merges identical rules, so every random rule must be new
+    for base in document['rule_bases']:
+        rules_list = []
+        for rule in base:
+            k = min(len(rule['conditions']), len(usable))
+            if k == 0:
+                rules_list.append(rule)
+                continue
+            for _ in range(_RULE_DRAWS):
+                features = np.sort(rng.choice(usable, size=k, replace=False))
+                conditions = tuple((int(f), int(rng.choice(codes[f]))) for f in features)
+                if conditions not in seen:
+                    break
+            else:
+                raise ValueError(f'No new random rule with {k} conditions after {_RULE_DRAWS} draws.')
+            seen.add(conditions)
+            rules_list.append(dict(rule, conditions=[list(condition) for condition in conditions]))
+        bases.append(rules_list)
+    return dict(document, rule_bases=bases)
+
+
+def _with_variables(document: dict, variables: list) -> dict:
+    """A saved rule classifier (as a dict) whose linguistic variables are ``variables``; its rules are unchanged."""
+    from . import persistence
+
+    if document.get('version') == 3:
+        return dict(document, members=[_with_variables(member, variables) for member in document['members']])
+    n_features = len(persistence.load_fuzzy_variables(document['variables']))
+    if len(variables) != n_features:
+        raise ValueError(f'variables has {len(variables)} linguistic variables; the model has {n_features} features.')
+    kinds = {variable.fuzzy_type().name for variable in variables}
+    if kinds != {document['fuzzy_type']}:
+        raise ValueError(f"variables are of type {sorted(kinds)}; the model's are {document['fuzzy_type']}.")
+    return dict(document, variables=persistence.save_fuzzy_variables(variables))
+
+
+def random_rule_vocabulary(model, variables: list = None) -> dict:
+    """
+    How much room a random rule base of ``model`` has: the ``(feature, term)`` conditions it can draw from.
+
+    A rule form can hold only the terms its rules use (FERL's, or an exact import's interval per leaf); then
+    :func:`random_rule_base` can only give the model's own conditions to other rules, and the control says less.
+
+    Args:
+        model: anything :func:`ex_fuzzy.rule_import.as_rule_classifier` accepts.
+        variables: linguistic variables to draw terms from instead of the model's, as in :func:`random_rule_base`.
+
+    Returns:
+        dict with ``n_conditions_available`` (restricting ``(feature, term)`` pairs, summed over the members of a
+        one-vs-rest model), ``n_conditions_used`` (distinct pairs in the model's rules) and ``n_conditions_new``
+        (available pairs the model does not use; 0 means the random bases only reassign the model's conditions).
+    """
+    document = rule_import._classifier_document(rule_import.as_rule_classifier(model))
+    if variables is not None:
+        document = _with_variables(document, variables)
+    available = used = new = 0
+    for single in (document['members'] if document.get('version') == 3 else [document]):
+        pairs = {(feature, code) for feature, codes in enumerate(_restricting_codes(single)) for code in codes}
+        if variables is None:
+            in_rules = {tuple(condition) for base in single['rule_bases'] for rule in base
+                        for condition in rule['conditions']}
+        else:
+            in_rules = set()  # other variables: no term of the model's rules is among them
+        available += len(pairs)
+        used += len({tuple(condition) for base in single['rule_bases'] for rule in base
+                     for condition in rule['conditions']})
+        new += len(pairs - in_rules)
+    return dict(n_conditions_available=int(available), n_conditions_used=int(used), n_conditions_new=int(new))
+
+
+def random_rule_base(model, random_state=None, variables: list = None,
+                     max_attempts: int = RANDOM_RULE_BASE_ATTEMPTS) -> rule_import.RuleBasedClassifier:
+    """
+    A rule model of the same shape as ``model`` whose rules say nothing learned: a control for its evidence.
+
+    It is the rule-model version of a randomly initialised network (the null models of Méloux et al., "The Dead
+    Salmons of AI Interpretability", arXiv 2512.18792). Kept from ``model``: its linguistic variables (unless
+    ``variables`` is given), the number of rules of each class, the number of conditions of every rule, the rule
+    scores, weights and modifiers, the inference (winning rule, additive with its coefficients and intercept,
+    one-vs-rest), the class priors and labels.
+    Drawn at random: the features of every rule (distinct within the rule, uniformly among the features that have a
+    term that restricts something) and the term of each (uniformly among that feature's restricting terms; a term
+    that holds everywhere, as an imported placeholder, is never drawn). Every random rule differs from the others.
+    A rule without conditions is kept as it is.
+
+    What such a rule base scores on coverage, overlap, accuracy and :func:`rule_evidence` is what a model of that
+    size and form gets without having learned anything from the labels.
+
+    Args:
+        model: anything :func:`ex_fuzzy.rule_import.as_rule_classifier` accepts, whose rule form
+            :func:`ex_fuzzy.rule_import.save_rule_classifier` can write (not general Type-2).
+        random_state: seed or ``numpy.random.Generator`` of the draws.
+        variables: optional linguistic variables, one per feature and of the model's fuzzy type (as
+            ``utils.construct_partitions`` gives), whose terms the random rules use instead of the model's own. A
+            rule form that holds only the terms its rules use (see :func:`random_rule_vocabulary`) otherwise lets
+            the random bases only reassign the model's own conditions.
+        max_attempts: random rule bases drawn until one loads; a draw can make a rule the loader rejects.
+
+    Returns:
+        a :class:`ex_fuzzy.rule_import.RuleBasedClassifier`, with ``random_attempts_``: the number of draws that
+        did not load before it.
+
+    Raises:
+        ValueError: if no random rule base of this shape loads in ``max_attempts`` draws (as when a model has more
+            rules of some length than distinct conditions of that length exist), for a general Type-2 model, for
+            ``variables`` that do not match the model's features or fuzzy type, or for ``max_attempts`` below 1.
+    """
+    if int(max_attempts) < 1:
+        raise ValueError(f'max_attempts must be at least 1, got {max_attempts}.')
+    rng = np.random.default_rng(random_state)
+    document = rule_import._classifier_document(rule_import.as_rule_classifier(model))
+    if variables is not None:
+        document = _with_variables(document, variables)
+    last_error = None
+    for attempt in range(int(max_attempts)):
+        try:
+            randomised = rule_import._classifier_of(_random_rule_document(document, rng))
+        except ValueError as error:
+            last_error = error
+            continue
+        randomised.random_attempts_ = attempt
+        return randomised
+    raise ValueError(f'No random rule base of this shape loaded in {max_attempts} attempts: {last_error}')
