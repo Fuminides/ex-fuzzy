@@ -619,6 +619,34 @@ def test_evidence_counts_the_samples_covered_by_significant_rules_in_every_pass_
         assert rp.rule_evidence(tree, *wine, max_kept_entries=entries) == exact
 
 
+def test_holm_adjusts_step_down_and_is_never_below_benjamini_hochberg():
+    p = np.array([0.01, 0.04, 0.03, 0.005])
+    # Sorted 0.005, 0.01, 0.03, 0.04 times 4, 3, 2, 1 is 0.02, 0.03, 0.06, 0.04; the running maximum keeps the order.
+    assert np.allclose(rp._holm(p), [0.03, 0.06, 0.06, 0.02])
+    assert np.allclose(rp._holm(np.array([0.5, 0.9])), [1.0, 1.0]) and len(rp._holm(np.array([]))) == 0
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        values = rng.uniform(size=rng.integers(1, 30)) ** 3
+        assert np.all(rp._holm(values) >= rp._benjamini_hochberg(values) - 1e-12)
+
+
+def test_evidence_reports_holm_as_a_sensitivity_analysis(wine, partitions):
+    tree = ri.as_rule_classifier(DecisionTreeClassifier(max_leaf_nodes=12, random_state=0).fit(*wine))
+    snapped = ri.import_tree(_tree(*wine), X=wine[0], y=wine[1], partitions=partitions)
+    for model, kwargs in ((tree, {}), (snapped, dict(n_permutations=99, random_state=0))):
+        e = rp.rule_evidence(model, *wine, **kwargs)
+        holm = [index for index, row in enumerate(e['rules'])
+                if row['holm_value'] is not None and row['holm_value'] <= e['alpha']]
+        bh = {index for index, row in enumerate(e['rules']) if row['q_value'] is not None and row['q_value'] <= e['alpha']}
+        assert set(holm) <= bh and e['n_significant_holm'] == len(holm) <= e['n_significant']
+        assert e['share_significant_holm'] == len(holm) / e['n_rules']
+        firing = model.firing(wine[0])
+        expected = float((firing[:, holm] > 0).any(axis=1).mean()) if holm else 0.0
+        assert e['coverage_significant_holm'] == pytest.approx(expected)
+        tested = [row for row in e['rules'] if row['q_value'] is not None]
+        assert all(row['holm_value'] >= row['q_value'] - 1e-12 for row in tested)
+
+
 def _count_firings(monkeypatch):
     calls = []
     original = rl.MasterRuleBase.compute_firing_strengths

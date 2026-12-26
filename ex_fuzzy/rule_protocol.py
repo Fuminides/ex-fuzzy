@@ -567,6 +567,18 @@ def _benjamini_hochberg(p_values: np.ndarray) -> np.ndarray:
     return out
 
 
+def _holm(p_values: np.ndarray) -> np.ndarray:
+    """Holm's step-down adjusted p-values: ``max_{j <= i} (m - j + 1) p_(j)`` for the ``i``-th smallest, capped at 1."""
+    m = len(p_values)
+    if m == 0:
+        return p_values
+    order = np.argsort(p_values)
+    ranked = p_values[order] * (m - np.arange(m))
+    out = np.empty(m)
+    out[order] = np.clip(np.maximum.accumulate(ranked), 0.0, 1.0)
+    return out
+
+
 def _monte_carlo_log10_p(kept: np.ndarray, kept_classes: np.ndarray, kept_for_class: np.ndarray,
                          observed: np.ndarray, y_index: np.ndarray, n_permutations: int,
                          rng: np.random.Generator) -> np.ndarray:
@@ -646,6 +658,9 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
         - ``n_significant``: rules whose Benjamini--Hochberg adjusted p-value (``q_value``) is at most ``alpha``
           among the rules tested; ``share_significant``: that count over ``n_rules``;
           ``coverage_significant``: share of samples that fire at least one of those rules.
+        - ``n_significant_holm``, ``share_significant_holm``, ``coverage_significant_holm``: the same with Holm's
+          step-down adjusted p-values (``holm_value``), which bound the chance of any false rule (family-wise
+          error) instead of their expected share among those found: a sensitivity analysis of the default.
         - ``max_z``: the largest ``z`` of any rule (None without rules); the statistic that
           :func:`label_null_report` compares with refits on shuffled labels.
         - ``monte_carlo_skipped``: why fuzzy rules got no p-value, or None.
@@ -657,7 +672,7 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
           ``confidence`` (``S_r / firing_total``), ``base_rate`` (share of class ``c`` in ``y``), ``lift``
           (``confidence / base_rate``), ``z`` (``S_r`` standardised with its exact mean and variance under
           permutation), ``log10_p_value``, ``p_value``, ``p_method`` ('exact', 'monte_carlo', or 'none' for a
-          rule that never fires) and ``q_value``. Values that do not exist are None.
+          rule that never fires), ``q_value`` and ``holm_value``. Values that do not exist are None.
 
     Raises:
         ValueError: if ``X`` and ``y`` disagree in length or are empty, or for a bad argument.
@@ -724,15 +739,25 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
     q_values = np.full(n_rules, np.nan)
     q_values[tested] = _benjamini_hochberg(np.power(10.0, log10_p[tested]))
     significant = tested[q_values[tested] <= alpha]
-    coverage_significant = 0.0
-    if len(significant):
+    holm_values = np.full(n_rules, np.nan)
+    holm_values[tested] = _holm(np.power(10.0, log10_p[tested]))
+    significant_holm = tested[holm_values[tested] <= alpha]
+
+    def coverage_of(rules: np.ndarray) -> float:
+        """Share of samples that fire at least one of ``rules``."""
+        if not len(rules):
+            return 0.0
         if fired_matrix is not None:
-            fired = fired_matrix[:, significant].any(axis=1)
-        else:
-            fired = np.zeros(n_samples, dtype=bool)
-            for start, stop, block in _firing_blocks(model, X, firing):
-                fired[start:stop] = (block[:, significant] > 0).any(axis=1)
-        coverage_significant = float(fired.mean())
+            return float(fired_matrix[:, rules].any(axis=1).mean())
+        fired = np.zeros(n_samples, dtype=bool)
+        for start, stop, block in _firing_blocks(model, X, firing):
+            fired[start:stop] = (block[:, rules] > 0).any(axis=1)
+        return float(fired.mean())
+
+    coverage_significant = coverage_of(significant)
+    # Holm's rules are a subset of Benjamini--Hochberg's: the same coverage when both sets are equal.
+    coverage_significant_holm = coverage_significant if len(significant_holm) == len(significant) \
+        else coverage_of(significant_holm)
 
     def number(value):
         return None if value is None or not np.isfinite(value) else float(value)
@@ -751,11 +776,15 @@ def rule_evidence(model, X, y, alpha: float = 0.05, n_permutations: int = EVIDEN
             lift=number(confidence / base_rates[index]) if confidence is not None and base_rates[index] > 0 else None,
             z=float(z[index]), log10_p_value=number(log10_p[index]),
             p_value=number(np.power(10.0, log10_p[index])) if np.isfinite(log10_p[index]) else None,
-            p_method=str(method[index]), q_value=number(q_values[index])))
+            p_method=str(method[index]), q_value=number(q_values[index]),
+            holm_value=number(holm_values[index])))
     return dict(n_samples=int(n_samples), n_rules=int(n_rules), n_rules_firing=int(len(tested)), alpha=float(alpha),
                 n_permutations=int(n_permutations), n_significant=int(len(significant)),
                 share_significant=float(len(significant) / n_rules) if n_rules else 0.0,
                 coverage_significant=coverage_significant,
+                n_significant_holm=int(len(significant_holm)),
+                share_significant_holm=float(len(significant_holm) / n_rules) if n_rules else 0.0,
+                coverage_significant_holm=coverage_significant_holm,
                 max_z=float(z.max()) if n_rules else None, monte_carlo_skipped=skipped, rules=rows)
 
 
