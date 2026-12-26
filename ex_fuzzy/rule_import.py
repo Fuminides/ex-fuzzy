@@ -1981,5 +1981,7 @@ def _classifier_of(document, rule_format: str = None) -> RuleBasedClassifier:
     distributions = document['rule_distributions']
     return RuleBasedClassifier(
         master, classes=np.array(document['classes']), mixture=mixture, link=document['link'],
-        rule_distributions=None if distributions is None else np.array(distributions, dtype=float),
+        # reshaped: a base with no rules is saved as [], which would read back with shape (0,)
+        rule_distributions=None if distributions is None else np.array(distributions, dtype=float).reshape(
+            -1, len(document['rule_bases'])),
         input_dtype=None if document['input_dtype'] is None else np.dtype(document['input_dtype']).type)
