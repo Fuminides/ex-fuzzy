@@ -32,7 +32,7 @@ _ORDINAL_LINE = 'Ordinal conditions'
 # ``Compound;<name>;<term index>,<term index>...`` after the header: a named compound term (only if there are any).
 _COMPOUND_PREFIX = 'Compound;'
 #: Sets written on one line without a domain, as ``name;;<kind>;<parameters>`` (see :func:`print_fuzzy_variable`).
-_EXACT_KINDS = ('interval', 'ramp', 'support', 'product')
+_EXACT_KINDS = ('interval', 'ramp', 'support', 'product', 'union')
 _IF_PREFIX = re.compile(r'^IF\s+')
 _THEN_SPLIT = re.compile(r'\sTHEN\s')
 _STATISTIC = {key: re.compile(rf'(?:^|[\s,]){key}\s+([^\s,]+)') for key in ('DS', 'ACC', 'WGHT')}
@@ -393,9 +393,11 @@ def _factor_from_text(text: str):
 
 
 def _exact_set_line(fuzzy_set) -> str:
-    """A set without a domain (interval, ramp, support or product) as ``name;;<kind>;<parameters>``."""
+    """A set without a domain (interval, ramp, support, product or union) as ``name;;<kind>;<parameters>``."""
     if isinstance(fuzzy_set, fs.productFS):
         return f"{fuzzy_set.name};;product;{'|'.join(_factor_text(factor) for factor in fuzzy_set.factors)}\n"
+    if isinstance(fuzzy_set, fs.unionFS):
+        return f"{fuzzy_set.name};;union;{'|'.join(_factor_text(member) for member in fuzzy_set.members)}\n"
     kind, parameters = _factor_text(fuzzy_set).split(':', 1)
     return f'{fuzzy_set.name};;{kind};{parameters}\n'
 
@@ -403,6 +405,8 @@ def _exact_set_line(fuzzy_set) -> str:
 def _exact_set_from_line(name: str, kind: str, parameters: str):
     if kind == 'product':
         return fs.productFS(name, [_factor_from_text(text) for text in parameters.split('|')])
+    if kind == 'union':
+        return fs.unionFS(name, [_factor_from_text(text) for text in parameters.split('|')])
     fuzzy_set = _factor_from_text(f'{kind}:{parameters}')
     fuzzy_set.name = name
     return fuzzy_set
@@ -561,7 +565,8 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
         - Supports trapezoidal, triangular, and gaussian membership functions
         - A crisp interval set (``fuzzy_sets.intervalFS``) is ``name;;interval;low,high``, with no domain;
           a ramp set ``name;;ramp;center,h,below|above``, a support set ``name;;support;low,high,margin`` and a
-          product set ``name;;product;<factor>|<factor>...``, each factor ``kind:parameters[:domain]``
+          product set ``name;;product;<factor>|<factor>...`` (a union set ``name;;union;<member>|...``), each
+          factor or member ``kind:parameters[:domain]``
           (``trap``, ``tri``, ``gauss``, ``cat``, ``interval``, ``ramp`` or ``support``). Floats are written
           exactly.
     """
@@ -577,13 +582,13 @@ def print_fuzzy_variable(fuzzy_variable: fs.fuzzyVariable) -> str:
         for fuzzy_set in fuzzy_variable:
             fuzzy_variable_printed += fuzzy_set.name + ','
         fuzzy_variable_printed += '\n'
-    elif isinstance(fuzzy_variable[0], (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)):
+    elif isinstance(fuzzy_variable[0], (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS, fs.unionFS)):
         fuzzy_variable_printed = '$$$ Linguistic variable: ' + fuzzy_variable.name
         if fuzzy_variable.units is not None:
             fuzzy_variable_printed += ' : ' + fuzzy_variable.units
         fuzzy_variable_printed += '\n'
         for fuzzy_set in fuzzy_variable.linguistic_variables:
-            if not isinstance(fuzzy_set, (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)):
+            if not isinstance(fuzzy_set, (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS, fs.unionFS)):
                 raise ValueError(f'Variable {fuzzy_variable.name} mixes sets without a domain with a '
                                  f'{type(fuzzy_set).__name__}, which the text format does not hold.')
             fuzzy_variable_printed += _exact_set_line(fuzzy_set)
