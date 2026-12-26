@@ -660,6 +660,75 @@ class productFS(FS):
         return 'product'
 
 
+class unionFS(FS):
+    """
+    A disjunction of conditions on one variable: the membership is the largest of the members' memberships.
+
+    It is the condition of a rule that accepts several separate ranges of a feature, such as a Fuzzy-UCS condition
+    that lists non-adjacent terms of its partition (each contiguous run of terms is a trapezoid; runs whose supports
+    do not overlap have the maximum as their union, whatever the t-conorm). The members are Type-1 sets, as for
+    :class:`productFS`; a union given as a member contributes its own members. No domain: the variable does not clip
+    its inputs, and the members are evaluated on the raw values.
+    """
+
+    def __init__(self, name: str, members: list) -> None:
+        """
+        Args:
+            name: text of the condition.
+            members: the Type-1 sets whose maximum is the membership, in order.
+
+        Raises:
+            ValueError: without members, or for a member that is not a Type-1 set.
+        """
+        flat = []
+        for member in members:
+            flat.extend(member.members if isinstance(member, unionFS) else [member])
+        if not flat:
+            raise ValueError('A union set needs at least one member.')
+        for member in flat:
+            if not isinstance(member, FS) or isinstance(member, (IVFS, GT2)):
+                raise ValueError(f'The members of a union set are Type-1 sets, got {type(member).__name__}.')
+        self.name = name
+        self.members = tuple(flat)
+        self.domain = None
+        # What describes the set to code that compares sets by their parameters: the members' own, in order.
+        self.membership_parameters = [value for member in flat for value in member.membership_parameters]
+
+
+    def membership(self, x: np.array) -> np.array:
+        """
+        Computes the membership of a point or vector of elements: the largest of the members' memberships.
+
+        Args:
+            x: input values in the referencial domain.
+        """
+        res = None
+        for member in self.members:
+            value = member.membership(x)
+            if _is_torch_tensor(value):
+                res = value if res is None else _get_torch().maximum(res, value)
+                continue
+            value = np.asarray(value, dtype=float)
+            res = value if res is None else np.maximum(res, value)
+        if _is_torch_tensor(res):
+            return res
+        return res if res.ndim else float(res)
+
+
+    def __str__(self) -> str:
+        return f'Union set: {self.name}, ' + ' or '.join(type(member).__name__ for member in self.members)
+
+
+    def shape(self) -> str:
+        """
+        Returns the shape of the fuzzy set.
+
+        Returns:
+            string.
+        """
+        return 'union'
+
+
 class IVFS(FS):
     """
     Interval-Valued Fuzzy Set (Type-2 Fuzzy Set) class.

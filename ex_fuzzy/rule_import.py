@@ -31,6 +31,7 @@ of those tests (:class:`ex_fuzzy.fuzzy_sets.productFS`).
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import warnings
@@ -268,6 +269,136 @@ def rule_base_from_intervals(interval_rules: list, n_features: int, n_classes: i
     return master, order
 
 
+#: Evidential inference: a combination of two masses whose total (before normalisation) is at most this, or whose
+#: conflict is at least ``1 - EVIDENCE_EPS``, leaves the sample with the vacuous mass (Fuzzy-UCS's ``EPS``).
+EVIDENCE_EPS = 1e-12
+
+
+class RuleMasses:
+    """
+    The evidence of every rule for evidential (Dempster-Shafer) inference, as Fuzzy-UCS combines its rules.
+
+    A rule ``r`` that fires with strength ``mu > 0`` is a mass function on the classes and the frame (all the
+    classes, ignorance): ``w_rc * mu`` on each class ``c`` and ``max(1 - mu * sum_c w_rc, 0)`` on the frame, divided by
+    their sum (by ``EVIDENCE_EPS`` if that is smaller). The masses of the rules that fire on a sample are combined by
+    Dempster's rule, normalised, in ``order``, each rule ``numerosity_r`` times; the first one met is taken as it is.
+    When the classes' weights add up to 1, the commonalities ``Q(c) = m(c) + m(frame)`` multiply, so the combined
+    ``Q(c)`` is proportional to ``prod_r (1 - mu_r * (1 - w_rc)) ** numerosity_r``: the class score is
+    ``sum_r numerosity_r * log(1 - mu_r * (1 - w_rc))``.
+
+    Vacuous fallback: a sample that no rule fires on, or one at which a combination step is void (its total mass at
+    most ``EVIDENCE_EPS``, or its conflict ``1 - total`` at least ``1 - EVIDENCE_EPS``), gets the vacuous mass, all of
+    it on the frame. The probabilities are ``m(c) + m(frame) / n_classes``, raised to at least ``EVIDENCE_EPS`` and
+    divided by their sum; the label is the most probable class, the first one on ties (so the vacuous mass predicts
+    the first class).
+
+    Attributes:
+        class_weights: ``(n_rules, n_classes)`` non-negative weights, in the order of ``rule_base.get_rules()``.
+        numerosity: ``(n_rules,)`` how many times each rule's mass is combined, at least 1.
+        order: ``(n_rules,)`` the rules (positions in ``get_rules()``) in the order their masses are combined.
+    """
+
+    def __init__(self, class_weights, numerosity=None, order=None) -> None:
+        """
+        Args:
+            class_weights: ``(n_rules, n_classes)`` weights of the classes in each rule's mass; non-negative and finite.
+            numerosity: positive integer per rule; 1 for every rule by default.
+            order: a permutation of the rules; their order in ``get_rules()`` by default. Dempster's rule is
+                associative and commutative, so the order changes only rounding and where the fallback starts.
+
+        Raises:
+            ValueError: for weights that are not a finite, non-negative matrix, a numerosity that is not a positive
+                integer per rule, or an order that is not a permutation of the rules.
+        """
+        weights = np.array(class_weights, dtype=float)
+        if weights.ndim != 2 or not np.all(np.isfinite(weights)) or np.any(weights < 0):
+            raise ValueError('class_weights must be a finite, non-negative (n_rules, n_classes) matrix.')
+        n_rules = weights.shape[0]
+        counts = np.ones(n_rules, dtype=np.int64) if numerosity is None else np.asarray(numerosity)
+        if counts.shape != (n_rules,) or not np.all(np.equal(np.mod(counts, 1), 0)) or np.any(counts < 1):
+            raise ValueError(f'numerosity must be a positive integer per rule ({n_rules} rules).')
+        sequence = np.arange(n_rules) if order is None else np.asarray(order)
+        if sequence.shape != (n_rules,) or not np.array_equal(np.sort(sequence), np.arange(n_rules)):
+            raise ValueError(f'order must be a permutation of the {n_rules} rules.')
+        self.class_weights = weights
+        self.numerosity = counts.astype(np.int64)
+        self.order = sequence.astype(np.int64)
+
+
+    def combine(self, firing: np.ndarray) -> np.ndarray:
+        """
+        The combined mass of each sample, ``(n_samples, n_classes + 1)``, the frame last (see the class).
+
+        Args:
+            firing: ``(n_samples, n_rules)`` firing strengths, in the order of ``get_rules()``.
+        """
+        firing = np.asarray(firing, dtype=float)
+        n_samples, n_classes = firing.shape[0], self.class_weights.shape[1]
+        combined = np.zeros((n_samples, n_classes + 1))
+        combined[:, -1] = 1.0
+        started = np.zeros(n_samples, dtype=bool)
+        void = np.zeros(n_samples, dtype=bool)
+        for rule in self.order:
+            strength = firing[:, rule]
+            rows = np.flatnonzero((strength > 0) & ~void)
+            if not rows.size:
+                continue
+            # The rule's mass, as Fuzzy-UCS writes it: w * mu on the classes, what is left on the frame, normalised.
+            mass = np.empty((rows.size, n_classes + 1))
+            mass[:, :-1] = self.class_weights[rule][None, :] * strength[rows, None]
+            mass[:, -1] = np.maximum(1.0 - mass[:, :-1].sum(axis=1), 0.0)
+            mass /= np.maximum(mass.sum(axis=1), EVIDENCE_EPS)[:, None]
+            for _ in range(int(self.numerosity[rule])):
+                first = ~started[rows]
+                if first.any():
+                    combined[rows[first]] = mass[first]
+                    started[rows[first]] = True
+                    if first.all():
+                        continue
+                    later = ~first
+                    rows_later, mass_later = rows[later], mass[later]
+                else:
+                    rows_later, mass_later = rows, mass
+                merged, failed = _dempster(combined[rows_later], mass_later)
+                combined[rows_later] = merged
+                if failed.any():
+                    void[rows_later[failed]] = True
+                    keep = ~void[rows]
+                    rows, mass = rows[keep], mass[keep]
+                    if not rows.size:
+                        break
+        combined[void] = 0.0
+        combined[void, -1] = 1.0
+        return combined
+
+
+    @staticmethod
+    def probabilities(combined: np.ndarray) -> np.ndarray:
+        """Class probabilities of combined masses: ``m(c) + m(frame) / n_classes``, at least ``EVIDENCE_EPS``, divided
+        by their sum."""
+        n_classes = combined.shape[1] - 1
+        proba = combined[:, :-1] + combined[:, [-1]] / n_classes
+        proba = np.clip(proba, EVIDENCE_EPS, None)
+        return proba / proba.sum(axis=1, keepdims=True)
+
+
+def _dempster(left: np.ndarray, right: np.ndarray) -> tuple:
+    """
+    Dempster's rule, normalised, for rows of singleton-plus-frame masses (the frame last), with Fuzzy-UCS's arithmetic.
+
+    Returns ``(combined, void)``: ``void`` marks the rows whose total mass is at most ``EVIDENCE_EPS`` or whose
+    conflict is at least ``1 - EVIDENCE_EPS`` (their ``combined`` row is not meaningful).
+    """
+    combined = np.empty_like(left)
+    combined[:, :-1] = left[:, :-1] * right[:, [-1]] + left[:, [-1]] * right[:, :-1] + left[:, :-1] * right[:, :-1]
+    combined[:, -1] = left[:, -1] * right[:, -1]
+    total = combined.sum(axis=1)
+    empty = total <= EVIDENCE_EPS
+    conflict = np.maximum(0.0, 1.0 - total)
+    combined /= np.where(empty, 1.0, total)[:, None]
+    return combined, empty | (conflict >= 1.0 - EVIDENCE_EPS)
+
+
 class _Firing:
     """
     One model's firing strengths on one set of samples, and what is derived from them, each computed once.
@@ -366,9 +497,11 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 
     #: Set by an exact import of scikit-learn trees (:class:`_LeafRouter`); not part of the saved form.
     _leaf_router = None
+    #: Class default, so that classifiers pickled before evidential inference existed load as they were.
+    masses = None
 
     def __init__(self, rule_base: rl.MasterRuleBase, classes=None, rule_distributions=None, input_dtype=None,
-                 mixture: rule_mixture.RuleMixture = None, link: str = 'softmax'):
+                 mixture: rule_mixture.RuleMixture = None, link: str = 'softmax', masses: RuleMasses = None):
         """
         Args:
             rule_base: the rules.
@@ -383,11 +516,16 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
                 ``intercept_``. Given, inference is additive instead of winning-rule: the class scores are
                 ``intercept_ + firing @ coef_`` and the largest one is predicted.
             link: with ``mixture``, how scores become probabilities (see :data:`LINKS`).
+            masses: a :class:`RuleMasses`. Given, inference is evidential instead of winning-rule: the masses of the
+                rules that fire are combined by Dempster's rule (see :class:`RuleMasses`), as Fuzzy-UCS does.
         """
         if link not in LINKS:
             raise ValueError(f'Unknown link {link!r}; use one of {list(LINKS)}.')
         if mixture is not None and rule_distributions is not None:
             raise ValueError('rule_distributions belong to winning-rule inference; do not pass them with a mixture.')
+        if masses is not None and (mixture is not None or rule_distributions is not None):
+            raise ValueError('masses make inference evidential; do not pass them with a mixture or rule_distributions.')
+        self.masses = masses
         self.mixture = mixture
         self.link = link
         self.rule_base = rule_base
@@ -405,6 +543,9 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
                                  f'{(len(rule_base.get_rules()), self.nclasses_)}.')
         if mixture is not None and np.shape(mixture.coef_) != (len(rule_base.get_rules()), self.nclasses_):
             raise ValueError(f'The mixture has weights of shape {np.shape(mixture.coef_)}; expected '
+                             f'{(len(rule_base.get_rules()), self.nclasses_)}.')
+        if masses is not None and masses.class_weights.shape != (len(rule_base.get_rules()), self.nclasses_):
+            raise ValueError(f'The masses have class weights of shape {masses.class_weights.shape}; expected '
                              f'{(len(rule_base.get_rules()), self.nclasses_)}.')
 
 
@@ -465,6 +606,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         0 takes the most probable class of the priors)."""
         if self.mixture is not None:
             return self._labels_from_scores(self.decision_scores(X))
+        if self.masses is not None:
+            return self._labels_from_proba(self.predict_proba(X))
         prepared = self._inputs(X)
         winners = self._routed_winners(prepared)
         if winners is not None:
@@ -482,6 +625,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         """
         if self.mixture is not None:
             return self._proba_from_scores(self.decision_scores(X))
+        if self.masses is not None:
+            return RuleMasses.probabilities(self.evidential_masses(X))
         X = self._inputs(X)
         if len(self.rule_base.get_rules()) == 0:
             return np.tile(self._priors(), (X.shape[0], 1))
@@ -503,10 +648,32 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
                                            getattr(self.rule_base, 'proba_weights', None))
 
 
+    def evidential_masses(self, X) -> np.ndarray:
+        """
+        Combined mass of each sample under evidential inference, ``(n_samples, n_classes + 1)``: one column per class,
+        then the frame (see :class:`RuleMasses`). The rules are fired in blocks of samples, as in
+        :meth:`decision_scores`; every sample is combined alone, so blocks change nothing.
+        """
+        if self.masses is None:
+            raise ValueError('Only an evidential model (one with masses) has combined masses.')
+        X = self._inputs(X)
+        rows = rl.FIRING_BLOCK_BYTES // (8 * max(len(self.rule_base.get_rules()), 1))
+        if rows >= X.shape[0]:
+            return self.masses.combine(self._firing_matrix(X))
+        return np.concatenate([self.masses.combine(self._firing_matrix(X[start:stop]))
+                               for start, stop in rl._block_bounds(X.shape[0], rows)])
+
+
+    def _labels_from_proba(self, proba: np.ndarray) -> np.ndarray:
+        return self.classes_[np.argmax(proba, axis=1)]
+
+
     def explainable_predict(self, X) -> rl.ExplainedPrediction:
         """Predictions with the winning rule of each sample and its association degree."""
         if self.mixture is not None:
             raise ValueError('No single rule decides a prediction of an additive model; use contributions(X).')
+        if self.masses is not None:
+            raise ValueError('No single rule decides a prediction of an evidential model; use evidential_masses(X).')
         prediction, winners, association, confidence = self.rule_base.explainable_predict(self._inputs(X))
         return rl.ExplainedPrediction(self.classes_[prediction], winners, association, confidence)
 
@@ -626,6 +793,13 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         return fired.derived['degrees']
 
 
+    def _masses_of(self, fired: _Firing) -> np.ndarray:
+        """``evidential_masses`` from a firing."""
+        if 'masses' not in fired.derived:
+            fired.derived['masses'] = self.masses.combine(fired.matrix)
+        return fired.derived['masses']
+
+
     def _winners_of(self, fired: _Firing) -> np.ndarray:
         """Index of the winning rule of each sample, -1 where none fires (what ``MasterRuleBase._winning_rules``
         returns first, from the firing already computed). Only for a model that has rules."""
@@ -641,6 +815,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         """``predict`` from a firing."""
         if self.mixture is not None:
             return self._labels_from_scores(self._scores_of(fired))
+        if self.masses is not None:
+            return self._labels_from_proba(self._proba_of(fired))
         winners = self._winners_of(fired) if self.rule_base.get_rules() else np.full(fired.matrix.shape[0], -1)
         return self.classes_[self.rule_base._winning_consequents(winners, False)]
 
@@ -649,6 +825,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
         """``predict_proba`` from a firing."""
         if self.mixture is not None:
             return self._proba_from_scores(self._scores_of(fired))
+        if self.masses is not None:
+            return RuleMasses.probabilities(self._masses_of(fired))
         if len(self.rule_base.get_rules()) == 0:
             return np.tile(self._priors(), (fired.matrix.shape[0], 1))
         if self.rule_distributions is not None:
@@ -667,7 +845,21 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 
 
     def print_rules(self, return_rules: bool = False, bootstrap_results: bool = False):
-        """Prints the rules, or returns their text; an additive model lists each rule with its class weights."""
+        """Prints the rules, or returns their text; an additive model lists each rule with its class weights, an
+        evidential one with the class weights and numerosity of its mass."""
+        if self.masses is not None:
+            names = [str(label) for label in self.classes_]
+            lines = []
+            for rule, weights, count in zip(self.rule_base.get_rules(), self.masses.class_weights,
+                                            self.masses.numerosity):
+                shares = ', '.join(f'{name}: {weight:.4g}' for name, weight in zip(names, weights))
+                lines.append(f'{rl.antecedent_text(rule, self.rule_base.antecedents)} THEN mass ({shares}) '
+                             f'x {int(count)}')
+            text = '\n'.join(lines)
+            if return_rules:
+                return text
+            print(text)
+            return None
         if self.mixture is not None:
             text = self.mixture.describe(self.rule_base, class_names=[str(label) for label in self.classes_])
             if return_rules:
@@ -695,7 +887,8 @@ class RuleBasedClassifier(ClassifierMixin, BaseEstimator):
 def _relabeled(model: RuleBasedClassifier, classes) -> RuleBasedClassifier:
     """``model`` (sharing its rules) with other labels for its classes."""
     out = RuleBasedClassifier(model.rule_base, classes=np.asarray(classes), rule_distributions=model.rule_distributions,
-                              input_dtype=model.input_dtype, mixture=model.mixture, link=model.link)
+                              input_dtype=model.input_dtype, mixture=model.mixture, link=model.link,
+                              masses=model.masses)
     for name in ('source_', 'fidelity_', 'dropped_linear_terms_', '_leaf_router'):
         if hasattr(model, name):
             setattr(out, name, getattr(model, name))
@@ -1232,7 +1425,7 @@ def _additive_with_origin(weighted_rules: list, intercept, n_features: int, clas
 
 
 #: Sets a rule-form variable holds as they are: they have no domain, so the variable does not clip its inputs.
-_UNCLIPPED_SETS = (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS)
+_UNCLIPPED_SETS = (fs.intervalFS, fs.rampFS, fs.supportFS, fs.productFS, fs.unionFS)
 
 
 def _unclipped(fuzzy_set) -> fs.FS:
@@ -1280,6 +1473,8 @@ def _term_key(fuzzy_set) -> tuple:
     """
     if isinstance(fuzzy_set, fs.productFS):
         body = ('product',) + tuple(_factor_key(factor) for factor in fuzzy_set.factors)
+    elif isinstance(fuzzy_set, fs.unionFS):
+        body = ('union',) + tuple(_factor_key(member) for member in fuzzy_set.members)
     else:
         body = _factor_key(fuzzy_set)
     name = f'{fuzzy_set.name}'
@@ -1368,6 +1563,94 @@ def additive_fuzzy_rule_classifier(weighted_rules: list, n_features: int, classe
     coef = np.array(list(merged.values()), dtype=float).reshape(len(merged), n_classes)[order]
     return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, link=link,
                                mixture=_given_mixture(coef, intercept, master))
+
+
+def evidential_rule_classifier(evidential_rules: list, n_features: int, classes=None, feature_names: list = None,
+                               input_dtype=None, rule_format: str = 'auto') -> RuleBasedClassifier:
+    """
+    Builds an exact evidential rule model (Dempster-Shafer inference, :class:`RuleMasses`) from fuzzy rules.
+
+    The firing of a rule is the product of its conditions' memberships (product t-norm), each evaluated on the raw
+    feature value (a set with a domain is wrapped in a :class:`ex_fuzzy.fuzzy_sets.productFS` of it alone, as in
+    :func:`additive_fuzzy_rule_classifier`). The masses are combined in the order of ``evidential_rules``.
+
+    Args:
+        evidential_rules: one ``(conditions, class_weights, numerosity)`` per rule, in the order their masses are
+            combined: ``conditions`` maps a feature index to a Type-1 fuzzy set (one per feature), ``class_weights``
+            has one non-negative entry per class and ``numerosity`` is a positive integer.
+        n_features: number of input features.
+        classes: label of each class; their indexes by default.
+        feature_names: names of the features.
+        input_dtype: see :class:`RuleBasedClassifier`.
+        rule_format: how the rules store their antecedents, ``'auto'``, ``'dense'`` or ``'sparse'``.
+
+    Returns:
+        a :class:`RuleBasedClassifier` with evidential inference. Each rule is filed under the class of its largest
+        weight (the first on ties). Rules are never merged: a rule with the same conditions and class as an earlier
+        one gets a copy of the term of its first condition, named ``'<term> #k'``, so that the rule base keeps both
+        masses; a rule without conditions, which holds everywhere, gets the condition ``any`` on the first feature,
+        an interval set that holds for every finite value.
+
+    Raises:
+        ValueError: for a feature outside ``0..n_features - 1``, weights of the wrong length, or a bad numerosity.
+    """
+    if not evidential_rules and classes is None:
+        raise ValueError('Give the classes for a model without rules.')
+    n_classes = len(classes) if classes is not None else len(evidential_rules[0][1])
+    if n_features < 1:
+        raise ValueError('An evidential rule model needs at least one feature.')
+    terms = [dict() for _ in range(n_features)]
+    keyed_rules, weights_list, counts = [], [], []
+    for conditions, class_weights, numerosity in evidential_rules:
+        class_weights = np.asarray(class_weights, dtype=float)
+        if class_weights.shape != (n_classes,):
+            raise ValueError(f'A rule has class weights of shape {class_weights.shape}; expected {(n_classes,)}.')
+        keyed = {}
+        for feature, fuzzy_set in dict(conditions).items():
+            feature = int(feature)
+            if not 0 <= feature < n_features:
+                raise ValueError(f'Feature {feature} is outside 0..{n_features - 1}.')
+            fuzzy_set = _unclipped(fuzzy_set)
+            key = _term_key(fuzzy_set)
+            terms[feature].setdefault(key, fuzzy_set)
+            keyed[feature] = key
+        if not keyed:
+            key = ('evidential-any',)
+            terms[0].setdefault(key, fs.intervalFS('any'))
+            keyed[0] = key
+        keyed_rules.append(keyed)
+        weights_list.append(class_weights)
+        counts.append(numerosity)
+    # A rule equal to an earlier one (conditions and class) would be dropped by the rule base: give it its own term.
+    seen = {}
+    for keyed, class_weights in zip(keyed_rules, weights_list):
+        identity = (tuple(sorted(keyed.items())), int(np.argmax(class_weights)))
+        copies = seen.get(identity, 0)
+        seen[identity] = copies + 1
+        if copies:
+            feature = min(keyed)
+            original = terms[feature][keyed[feature]]
+            key = ('evidential-copy', keyed[feature], copies)
+            duplicate = copy.copy(original)
+            duplicate.name = f'{original.name} #{copies + 1}'
+            terms[feature][key] = duplicate
+            keyed[feature] = key
+    names = list(feature_names) if feature_names is not None else [f'x{ix}' for ix in range(n_features)]
+    if len(names) != n_features:
+        raise ValueError(f'{len(names)} feature names for {n_features} features.')
+    antecedents = [fs.fuzzyVariable(str(name), list(keyed_sets.values()) or [fs.intervalFS('any')])
+                   for name, keyed_sets in zip(names, terms)]
+    codes_of = [{key: code for code, key in enumerate(keyed_sets)} for keyed_sets in terms]
+    coded = [({feature: codes_of[feature][key] for feature, key in keyed.items()}, int(np.argmax(class_weights)), None)
+             for keyed, class_weights in zip(keyed_rules, weights_list)]
+    class_names = list(range(n_classes)) if classes is None else _plain_labels(classes)
+    master, origin = _master_rule_base(antecedents, coded, n_classes, class_names, ds_mode=1, rule_format=rule_format)
+    if len(origin) != len(coded):
+        raise ValueError('Two evidential rules are the same rule.')   # cannot happen: duplicates got their own term
+    weights = np.array(weights_list, dtype=float).reshape(len(coded), n_classes)
+    masses = RuleMasses(weights[origin], np.asarray(counts)[origin] if counts else np.zeros(0, dtype=np.int64),
+                        np.argsort(origin, kind='stable'))
+    return RuleBasedClassifier(master, classes=classes, input_dtype=input_dtype, masses=masses)
 
 
 def _short(value: float) -> str:
@@ -1875,7 +2158,10 @@ def save_rule_classifier(model) -> str:
     format (``rule_format``, ``'dense'`` or ``'sparse'``, see ``ex_fuzzy.rules.RULE_FORMATS``) is written with them
     and :func:`load_rule_classifier` gives it back. Versions of the library before 2 reject the text with a clear
     error. A :class:`OneVsRestRuleClassifier` is written as version 3, its members as documents of their own
-    (each as a version 2 document, written and read as a dict, not as text).
+    (each as a version 2 document, written and read as a dict, not as text). An evidential model (one with
+    :class:`RuleMasses`) is written as version 4: a version 2 document with ``evidence`` (the class weights,
+    numerosities and order of the masses), so that a library that does not know evidential inference rejects it
+    instead of reading a winning-rule model.
 
     Raises:
         ValueError: for general Type-2 variables, which the text format does not hold.
@@ -1913,6 +2199,10 @@ def _classifier_document(model) -> dict:
         mixture=None if mixture is None else dict(coef=_plain(mixture.coef_), intercept=_plain(mixture.intercept_),
                                                   C=float(mixture.C), non_negative=bool(mixture.non_negative)))
     document['rule_format'] = rule_format
+    if model.masses is not None:
+        document['version'] = 4
+        document['evidence'] = dict(class_weights=_plain(model.masses.class_weights),
+                                    numerosity=_plain(model.masses.numerosity), order=_plain(model.masses.order))
     return document
 
 
@@ -1937,7 +2227,7 @@ def _classifier_of(document, rule_format: str = None) -> RuleBasedClassifier:
     """The classifier that a document written by :func:`save_rule_classifier` (read as a dict) holds."""
     if not isinstance(document, dict) or document.get('format') != 'ex_fuzzy.rule_classifier':
         raise ValueError('Not a rule classifier written by save_rule_classifier.')
-    if document.get('version') not in (1, 2, 3):
+    if document.get('version') not in (1, 2, 3, 4):
         raise ValueError(f"Unknown rule classifier version {document.get('version')!r}.")
     if document['version'] == 3:
         if document.get('kind') != 'one_vs_rest':
@@ -1979,8 +2269,13 @@ def _classifier_of(document, rule_format: str = None) -> RuleBasedClassifier:
                                  master)
         mixture.C, mixture.non_negative = saved['C'], saved['non_negative']
     distributions = document['rule_distributions']
+    masses = None
+    if document['version'] == 4:
+        saved = document['evidence']
+        masses = RuleMasses(np.array(saved['class_weights'], dtype=float).reshape(-1, len(document['rule_bases'])),
+                            np.array(saved['numerosity'], dtype=np.int64), np.array(saved['order'], dtype=np.int64))
     return RuleBasedClassifier(
-        master, classes=np.array(document['classes']), mixture=mixture, link=document['link'],
+        master, classes=np.array(document['classes']), mixture=mixture, link=document['link'], masses=masses,
         # reshaped: a base with no rules is saved as [], which would read back with shape (0,)
         rule_distributions=None if distributions is None else np.array(distributions, dtype=float).reshape(
             -1, len(document['rule_bases'])),

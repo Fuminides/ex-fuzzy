@@ -122,6 +122,8 @@ def _target_matrix(y_index: np.ndarray, class_indexes: np.ndarray, for_class: np
 def _inference_kind(model: rule_import.RuleBasedClassifier) -> str:
     if isinstance(model, rule_import.OneVsRestRuleClassifier):
         return 'one_vs_rest'
+    if getattr(model, 'masses', None) is not None:
+        return 'evidential'
     return 'winning_rule' if model.mixture is None else 'additive'
 
 
@@ -321,6 +323,11 @@ def _rule_rows(model: rule_import.RuleBasedClassifier, fired, y_index: np.ndarra
     elif additive:
         importance = coverage * np.abs(np.asarray(model.mixture.coef_, dtype=float)).mean(axis=1)
         importance_name = 'mean_abs_contribution'
+    elif getattr(model, 'masses', None) is not None:
+        # The mass a rule puts on its own class, w_rc * mu, before combination: mean firing times that weight.
+        weights = model.masses.class_weights[np.arange(len(rules_list)), class_indexes]
+        importance = coverage * weights
+        importance_name = 'mean_class_mass'
     else:
         winners = model._winners_of(fired)
         importance = np.bincount(winners[winners >= 0], minlength=len(rules_list)) / firing.shape[0]
@@ -362,7 +369,9 @@ def rule_report(model, X, y, per_rule: bool = True, firing=None) -> dict:
         dict with:
 
         - ``inference``: ``'winning_rule'`` (the rule with the largest association degree decides),
-          ``'additive'`` (class scores are a bias plus the weighted firing of every rule) or ``'one_vs_rest'``
+          ``'additive'`` (class scores are a bias plus the weighted firing of every rule), ``'evidential'``
+          (the masses of the rules that fire are combined by Dempster's rule, ``rule_import.RuleMasses``) or
+          ``'one_vs_rest'``
           (one binary rule model per class, see ``rule_import.OneVsRestRuleClassifier``; the class of a rule is
           the class whose model holds it, and its importance is measured within that model); ``link``: for an
           additive model, how scores become probabilities, else None; ``terms``: ``'crisp'`` when every term
@@ -406,6 +415,8 @@ def rule_report(model, X, y, per_rule: bool = True, firing=None) -> dict:
             (they add up to ``coverage`` at most);
           - additive models: ``mean_abs_contribution``, the mean over samples and classes of
             ``|contributions(X)[n, rule, class]|``, that is mean firing times the mean absolute weight.
+          - evidential models: ``mean_class_mass``, the mean over samples of the mass the rule puts on its class
+            before combination, mean firing times its weight of that class.
 
     Raises:
         ValueError: if ``X`` and ``y`` disagree in length or are empty.
