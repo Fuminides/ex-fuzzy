@@ -7,7 +7,7 @@ below replaces `LICENSE` and `pyproject.toml` declares `license = "MIT"`.
 ```
 MIT License
 
-Copyright (c) 2023-2026 Javier Fumanal Idocin and the Ex-Fuzzy contributors
+Copyright (c) 2024-2026 Javier Fumanal Idocin and the Ex-Fuzzy contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
